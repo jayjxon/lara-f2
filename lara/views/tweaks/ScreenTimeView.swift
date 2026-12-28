@@ -10,11 +10,22 @@ struct ScreenTimeRestrictionItem: Identifiable {
     var id: String { "\(identifier)|\(type)" }
 }
 
+struct ScreenTimeEyeReliefItem: Identifiable {
+    let entity: String
+    let uniqueIdentifier: String
+    var isEnabled: Bool
+
+    var id: String { "\(entity)|\(uniqueIdentifier)" }
+}
+
 struct ScreenTimeView: View {
     @ObservedObject var mgr: laramgr
     @State private var items: [ScreenTimeRestrictionItem] = []
+    @State private var eyeItems: [ScreenTimeEyeReliefItem] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
+    @State private var eyeErrorMessage: String?
+    @State private var eyeBusyKey: String?
     @State private var hasLoaded = false
 
     private var isAvailable: Bool {
@@ -28,7 +39,7 @@ struct ScreenTimeView: View {
                     Label("EXPERIMENTAL", systemImage: "exclamationmark.triangle.fill")
                         .font(.headline)
                         .foregroundColor(.red)
-                    Text("This editor modifies private Screen Time blueprint payloads through ScreenTimeAgent's private API. It can alter ANY restriction key or blueprint configuration. Changes apply immediately and there is no validation. Incorrect edits can break Screen Time or system behavior. Old payloads are backed up in Documents/ScreenTimeBackups before saving.")
+                    Text("This editor modifies private Screen Time blueprint payloads and Eye Relief / Screen Distance settings through ScreenTimeAgent's private API. It can alter ANY restriction key, blueprint configuration, or eye-relief organization setting. Changes apply immediately and there is no validation. Incorrect edits can break Screen Time or system behavior. Old payloads are backed up in Documents/ScreenTimeBackups before saving.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -41,6 +52,52 @@ struct ScreenTimeView: View {
                         .foregroundColor(.secondary)
                 }
             } else {
+                Section(header: HeaderLabel(text: "Eye Relief / Screen Distance", icon: "eye")) {
+                    Text("Toggles isEyeReliefEnabled on OrganizationSettings rows and applies the change through ScreenTimeAgent's Eye Relief state writer (ManagedSettings eyeRelief.forceScreenDistanceOn).")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    if let err = eyeErrorMessage {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                    }
+                    if eyeItems.isEmpty && !isLoading && eyeErrorMessage == nil {
+                        Text("No Eye Relief / Screen Distance settings rows returned.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+                    ForEach(eyeItems) { item in
+                        Toggle(isOn: Binding(
+                            get: {
+                                self.eyeItems.first(where: { $0.id == item.id })?.isEnabled ?? false
+                            },
+                            set: { newValue in
+                                self.setEyeRelief(item, enabled: newValue)
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.entity)
+                                    .font(.system(.footnote, design: .monospaced))
+                                Text(item.uniqueIdentifier.isEmpty ? "(no uniqueIdentifier)" : item.uniqueIdentifier)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Text("isEyeReliefEnabled = \(item.isEnabled ? "true" : "false")")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .disabled(isLoading || eyeBusyKey != nil)
+                    }
+                    if let busy = eyeBusyKey {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Updating \(busy)…")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
                 Section(header: HeaderLabel(text: "Blueprint Configurations", icon: "list.bullet.rectangle")) {
                     if let err = errorMessage {
                         Text(err)
@@ -114,6 +171,7 @@ struct ScreenTimeView: View {
         }
         isLoading = true
         errorMessage = nil
+        eyeErrorMessage = nil
         hasLoaded = true
         DispatchQueue.global(qos: .userInitiated).async {
             var err: NSError?
@@ -137,14 +195,59 @@ struct ScreenTimeView: View {
                 }
                 return $0.identifier.localizedCaseInsensitiveCompare($1.identifier) == .orderedAscending
             }
+
+            var eyeErr: NSError?
+            let eyeRaw = screentime_eye_relief_list(proc, &eyeErr)
+            let eyeRows = (eyeRaw as? [[String: Any]]) ?? []
+            let mappedEye: [ScreenTimeEyeReliefItem] = eyeRows.compactMap { dict in
+                let entity = (dict["entity"] as? String) ?? ""
+                if entity.isEmpty { return nil }
+                let uid = (dict["uniqueIdentifier"] as? String) ?? ""
+                let enabled = (dict["isEyeReliefEnabled"] as? NSNumber)?.boolValue ?? (dict["isEyeReliefEnabled"] as? Bool) ?? false
+                return ScreenTimeEyeReliefItem(entity: entity,
+                                               uniqueIdentifier: uid,
+                                               isEnabled: enabled)
+            }.sorted {
+                if $0.entity == $1.entity {
+                    return $0.uniqueIdentifier < $1.uniqueIdentifier
+                }
+                return $0.entity < $1.entity
+            }
+
             DispatchQueue.main.async {
                 self.items = mapped
+                self.eyeItems = mappedEye
                 self.isLoading = false
                 if let e = err {
                     self.errorMessage = e.localizedDescription
                 }
-                if mapped.isEmpty && err == nil {
-                    self.errorMessage = nil
+                if let e = eyeErr {
+                    self.eyeErrorMessage = e.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func setEyeRelief(_ item: ScreenTimeEyeReliefItem, enabled: Bool) {
+        guard isAvailable, let proc = mgr.sbProc else {
+            eyeErrorMessage = "Screen Time editing is unavailable. Run Exploit, Initialize System, and initialize SpringBoard RemoteCall first."
+            return
+        }
+        eyeErrorMessage = nil
+        eyeBusyKey = item.id
+        let entity = item.entity
+        let uid = item.uniqueIdentifier
+        DispatchQueue.global(qos: .userInitiated).async {
+            var err: NSError?
+            let ok = screentime_eye_relief_set(proc, entity, uid, enabled, &err)
+            DispatchQueue.main.async {
+                self.eyeBusyKey = nil
+                if ok {
+                    if let idx = self.eyeItems.firstIndex(where: { $0.id == item.id }) {
+                        self.eyeItems[idx].isEnabled = enabled
+                    }
+                } else {
+                    self.eyeErrorMessage = err?.localizedDescription ?? "Failed to update eye-relief setting"
                 }
             }
         }

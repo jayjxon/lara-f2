@@ -406,10 +406,22 @@ as SHA-1 hex of the sorted-key XML plist of `Payload`, preserves the root
 unchanged). Before saving, the old binary payload is copied to
 `Documents/ScreenTimeBackups/`.
 
+The editor also exposes **Eye Relief / Screen Distance** (`isEyeReliefEnabled`) on the
+concrete OrganizationSettings CoreData entities (`LocalOrganizationSettings`,
+`FamilyOrganizationSettings`, `CloudOrganizationSettings`). That setting is not a
+`BlueprintConfiguration` row. Toggling it sets the row's `isEyeReliefEnabled`, saves the
+daemon view context, verifies the refetched value, and calls
+`STConcreteEyeReliefStateWriter writeEyeReliefState:` so ScreenTimeAgent writes/clears
+ManagedSettings `eyeRelief.forceScreenDistanceOn` (through `MOLocalSettingsStore` named
+`EyeRelief`). Note `CoreOrganizationSettings` is the parent entity, so querying it alone
+duplicates Local/Family rows; the bridge queries the concrete subentities.
+
 Bridge functions exposed through `lara/kexploit/screentime.h`:
 
 - `screentime_restrictions_list(RemoteCall *sbProc, NSError **err)`
 - `screentime_restrictions_save(RemoteCall *sbProc, NSString *identifier, NSString *payloadXML, NSError **err)`
+- `screentime_eye_relief_list(RemoteCall *sbProc, NSError **err)`
+- `screentime_eye_relief_set(RemoteCall *sbProc, NSString *entity, NSString *uniqueIdentifier, bool enabled, NSError **err)`
 
 The bridge attaches a short-lived `RemoteCall` session to `ScreenTimeAgent` (waking it if
 needed and pulsing `com.apple.ScreenTimeSettingsAgent.StartAppMonitorNotification` during
