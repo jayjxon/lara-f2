@@ -66,6 +66,7 @@ final class USBDebugServer: ObservableObject {
         // so a synthetic thread is not left parked in remotemanagementd.
         NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
                                                object: nil, queue: nil) { [weak self] _ in
+            if LaraDaemon.shared.enabled { return }
             self?.destroyDaemonSession()
         }
         NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification,
@@ -357,6 +358,15 @@ final class USBDebugServer: ObservableObject {
         let readHeaders = sensitiveWarning.map { ["X-Lara-Danger": $0] } ?? [:]
 
         switch (req.method, path) {
+        case ("GET", "/v1/status"):
+            return .json(200, "OK", v1StatusObject())
+
+        case ("GET", "/v1/capabilities"):
+            return .json(200, "OK", v1CapabilitiesObject())
+
+        case ("POST", "/v1/rpc"):
+            return handleV1RPC(req)
+
         case ("GET", "/status"):
             let mgr = laramgr.shared
             return .json(200, "OK", [
@@ -372,6 +382,8 @@ final class USBDebugServer: ObservableObject {
                 "mutationsAllowed": USBDebugServer.mutationsAllowed(),
                 "twoStepConfirmation": true,
                 "rcDaemonAlive": rcSession(process: "remotemanagementd") != nil,
+                "daemon": LaraDaemon.shared.status(),
+                "uiAutomation": lara_automation_is_available(),
             ])
 
         case ("GET", "/danger"):
@@ -1526,6 +1538,255 @@ private func usbParseArgs(_ json: String) -> [UInt64]? {
 }
 
 extension USBDebugServer {
+    private func v1StatusObject() -> [String: Any] {
+        let mgr = laramgr.shared
+        return [
+            "apiVersion": "1.0",
+            "time": ISO8601DateFormatter().string(from: Date()),
+            "device": deviceStateObject(),
+            "daemon": LaraDaemon.shared.status(),
+            "exploit": [
+                "dsready": mgr.dsready,
+                "vfsready": mgr.vfsready,
+                "sbxready": mgr.sbxready,
+                "rcready": mgr.rcready,
+                "hasOffsets": mgr.hasOffsets,
+            ],
+            "transport": [
+                "port": Int(USBDebugServer.configuredPort()),
+                "lan": USBDebugServer.allowLAN(),
+                "dangerousWrites": USBDebugServer.mutationsAllowed(),
+                "uiAutomationEnabled": LaraDaemon.isUIAutomationEnabled,
+            ],
+            "capabilities": [
+                "touchInjection": lara_automation_is_available(),
+                "appControl": true,
+                "clipboard": true,
+            ],
+        ]
+    }
+
+    private func v1CapabilitiesObject() -> [String: Any] {
+        let methods: [[String: Any]] = [
+            ["name": "system.status", "mutating": false, "params": []],
+            ["name": "system.capabilities", "mutating": false, "params": []],
+            ["name": "system.logs", "mutating": false, "params": ["lines"]],
+            ["name": "daemon.status", "mutating": false, "params": []],
+            ["name": "daemon.enable", "mutating": true, "params": []],
+            ["name": "daemon.disable", "mutating": true, "params": []],
+            ["name": "device.state", "mutating": false, "params": []],
+            ["name": "ui.capabilities", "mutating": false, "params": []],
+            ["name": "ui.tap", "mutating": true, "params": ["x", "y"]],
+            ["name": "ui.longPress", "mutating": true, "params": ["x", "y", "duration"]],
+            ["name": "ui.swipe", "mutating": true, "params": ["x1", "y1", "x2", "y2", "duration"]],
+            ["name": "ui.typeText", "mutating": true, "params": ["text"]],
+            ["name": "ui.pressHome", "mutating": true, "params": []],
+            ["name": "ui.setClipboard", "mutating": true, "params": ["text"]],
+            ["name": "ui.getClipboard", "mutating": false, "params": []],
+            ["name": "app.launch", "mutating": true, "params": ["bundleId"]],
+            ["name": "app.openURL", "mutating": true, "params": ["url"]],
+        ]
+        return [
+            "apiVersion": "1.0",
+            "transport": ["http": "/v1/rpc", "authHeader": "X-Lara-Token"],
+            "methods": methods,
+            "notes": "Coordinates are screen points. UI/app methods require daemon UI Automation toggle.",
+        ]
+    }
+
+    private func deviceStateObject() -> [String: Any] {
+        let read: () -> [String: Any] = {
+            let device = UIDevice.current
+            let screen = UIScreen.main
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            var out: [String: Any] = [
+                "model": device.model,
+                "name": device.name,
+                "systemName": device.systemName,
+                "systemVersion": device.systemVersion,
+                "screenWidth": Double(screen.bounds.width),
+                "screenHeight": Double(screen.bounds.height),
+                "screenScale": Double(screen.scale),
+                "brightness": Double(screen.brightness),
+                "appState": self.appStateString(UIApplication.shared.applicationState),
+            ]
+            if let scene {
+                out["interfaceOrientation"] = self.orientationString(scene.interfaceOrientation)
+            }
+            let wasMonitoring = device.isBatteryMonitoringEnabled
+            device.isBatteryMonitoringEnabled = true
+            out["batteryLevel"] = Double(device.batteryLevel)
+            out["batteryState"] = self.batteryStateString(device.batteryState)
+            device.isBatteryMonitoringEnabled = wasMonitoring
+            return out
+        }
+        if Thread.isMainThread { return read() }
+        return DispatchQueue.main.sync(execute: read)
+    }
+
+    private func appStateString(_ state: UIApplication.State) -> String {
+        switch state {
+        case .active: return "active"
+        case .inactive: return "inactive"
+        case .background: return "background"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private func batteryStateString(_ state: UIDevice.BatteryState) -> String {
+        switch state {
+        case .unknown: return "unknown"
+        case .unplugged: return "unplugged"
+        case .charging: return "charging"
+        case .full: return "full"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private func orientationString(_ o: UIInterfaceOrientation) -> String {
+        switch o {
+        case .portrait: return "portrait"
+        case .portraitUpsideDown: return "portraitUpsideDown"
+        case .landscapeLeft: return "landscapeLeft"
+        case .landscapeRight: return "landscapeRight"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private func rpcResponse(id: Any, result: Any) -> Response {
+        .json(200, "OK", ["jsonrpc": "2.0", "id": id, "result": result])
+    }
+
+    private func rpcError(id: Any, code: Int, message: String, data: Any? = nil) -> Response {
+        var err: [String: Any] = ["code": code, "message": message]
+        if let data { err["data"] = data }
+        return .json(200, "OK", ["jsonrpc": "2.0", "id": id, "error": err])
+    }
+
+    private func rpcDouble(_ params: [String: Any], _ key: String) -> Double? {
+        if let n = params[key] as? NSNumber { return n.doubleValue }
+        if let d = params[key] as? Double { return d }
+        return nil
+    }
+
+    private func rpcString(_ params: [String: Any], _ key: String) -> String? {
+        params[key] as? String
+    }
+
+    private func automationAllowed() -> Bool {
+        LaraDaemon.isUIAutomationEnabled
+    }
+
+    private func handleV1RPC(_ req: Request) -> Response {
+        let idNull = NSNull()
+        guard let raw = try? JSONSerialization.jsonObject(with: req.body),
+              let obj = raw as? [String: Any] else {
+            return rpcError(id: idNull, code: -32700, message: "Parse error: body must be a JSON object")
+        }
+        let id = obj["id"] ?? idNull
+        guard let method = obj["method"] as? String, !method.isEmpty else {
+            return rpcError(id: id, code: -32600, message: "Invalid Request: missing method")
+        }
+        let params = obj["params"] as? [String: Any] ?? [:]
+
+        switch method {
+        case "system.status":
+            return rpcResponse(id: id, result: v1StatusObject())
+        case "system.capabilities":
+            return rpcResponse(id: id, result: v1CapabilitiesObject())
+        case "system.logs":
+            let n = Int(rpcDouble(params, "lines") ?? 100)
+            let logs = globallogger.logs
+            let tail = Array(logs.suffix(max(0, min(n, logs.count))))
+            return rpcResponse(id: id, result: ["lines": tail])
+        case "daemon.status":
+            return rpcResponse(id: id, result: LaraDaemon.shared.status())
+        case "daemon.enable":
+            LaraDaemon.shared.setEnabled(true)
+            return rpcResponse(id: id, result: LaraDaemon.shared.status())
+        case "daemon.disable":
+            LaraDaemon.shared.setEnabled(false)
+            return rpcResponse(id: id, result: LaraDaemon.shared.status())
+        case "device.state":
+            return rpcResponse(id: id, result: deviceStateObject())
+        case "ui.capabilities":
+            return rpcResponse(id: id, result: [
+                "available": lara_automation_is_available(),
+                "enabled": automationAllowed(),
+                "coordinateSpace": "screenPoints",
+            ])
+        case "ui.tap", "ui.longPress", "ui.swipe", "ui.typeText", "ui.pressHome",
+             "ui.setClipboard", "ui.getClipboard", "app.launch", "app.openURL":
+            guard automationAllowed() else {
+                return rpcError(id: id, code: -32001, message: "UI automation is disabled; enable Daemon UI Automation in lara settings")
+            }
+            switch method {
+            case "ui.tap":
+                guard let x = rpcDouble(params, "x"), let y = rpcDouble(params, "y") else {
+                    return rpcError(id: id, code: -32602, message: "ui.tap requires numeric x and y")
+                }
+                let ok = lara_automation_tap(x, y)
+                return ok ? rpcResponse(id: id, result: ["performed": true])
+                          : rpcError(id: id, code: -32002, message: "UI input provider unavailable")
+            case "ui.longPress":
+                guard let x = rpcDouble(params, "x"), let y = rpcDouble(params, "y") else {
+                    return rpcError(id: id, code: -32602, message: "ui.longPress requires numeric x and y")
+                }
+                let duration = rpcDouble(params, "duration") ?? 0.8
+                let ok = lara_automation_long_press(x, y, duration)
+                return ok ? rpcResponse(id: id, result: ["performed": true])
+                          : rpcError(id: id, code: -32002, message: "UI input provider unavailable")
+            case "ui.swipe":
+                guard let x1 = rpcDouble(params, "x1"), let y1 = rpcDouble(params, "y1"),
+                      let x2 = rpcDouble(params, "x2"), let y2 = rpcDouble(params, "y2") else {
+                    return rpcError(id: id, code: -32602, message: "ui.swipe requires numeric x1,y1,x2,y2")
+                }
+                let duration = rpcDouble(params, "duration") ?? 0.35
+                let ok = lara_automation_swipe(x1, y1, x2, y2, duration)
+                return ok ? rpcResponse(id: id, result: ["performed": true])
+                          : rpcError(id: id, code: -32002, message: "UI input provider unavailable")
+            case "ui.typeText":
+                guard let text = rpcString(params, "text") else {
+                    return rpcError(id: id, code: -32602, message: "ui.typeText requires string text")
+                }
+                let ok = text.withCString { lara_automation_type_text($0) }
+                return ok ? rpcResponse(id: id, result: ["performed": true])
+                          : rpcError(id: id, code: -32002, message: "UI input provider unavailable")
+            case "ui.pressHome":
+                let ok = lara_automation_press_home()
+                return ok ? rpcResponse(id: id, result: ["performed": true])
+                          : rpcError(id: id, code: -32002, message: "UI input provider unavailable")
+            case "ui.setClipboard":
+                guard let text = rpcString(params, "text") else {
+                    return rpcError(id: id, code: -32602, message: "ui.setClipboard requires string text")
+                }
+                let ok = text.withCString { lara_automation_set_clipboard($0) }
+                return rpcResponse(id: id, result: ["ok": ok])
+            case "ui.getClipboard":
+                return rpcResponse(id: id, result: ["text": lara_automation_get_clipboard() ?? ""])
+            case "app.launch":
+                guard let bundle = rpcString(params, "bundleId"), !bundle.isEmpty else {
+                    return rpcError(id: id, code: -32602, message: "app.launch requires non-empty bundleId")
+                }
+                let ok = bundle.withCString { lara_automation_open_app($0) }
+                return ok ? rpcResponse(id: id, result: ["launched": true])
+                          : rpcError(id: id, code: -32002, message: "Could not launch app")
+            case "app.openURL":
+                guard let url = rpcString(params, "url"), !url.isEmpty else {
+                    return rpcError(id: id, code: -32602, message: "app.openURL requires non-empty url")
+                }
+                let ok = url.withCString { lara_automation_open_url($0) }
+                return ok ? rpcResponse(id: id, result: ["opened": true])
+                          : rpcError(id: id, code: -32002, message: "Could not open URL")
+            default:
+                break
+            }
+            return rpcError(id: id, code: -32601, message: "Unknown UI/app method")
+        default:
+            return rpcError(id: id, code: -32601, message: "Method not found: \(method)")
+        }
+    }
+
     private func installJS<T>(_ name: String, _ block: T, in ctx: JSContext) {
         ctx.setObject(unsafeBitCast(block, to: AnyObject.self), forKeyedSubscript: name as NSString)
     }
