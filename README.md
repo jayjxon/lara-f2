@@ -114,7 +114,7 @@ Deep dives:
 * SpringBoard Customizer, Liquid Glass tweaks, dirtyZero tweak collection
 * Passcode Themes (import `.passthm`/`.zip`, gallery/repos), Card Overwrite, Font Overwrite
 * MobileGestalt editor, SystemColor Patcher, Show Hidden Icons, App Decrypt, JIT Enabler
-* 3 App Bypass, Unblacklist, VarClean, Custom Overwrite, OTA Updates, Screen Time, Extra Tools
+* 3 App Bypass, Unblacklist, VarClean, Custom Overwrite, OTA Updates, Screen Time (Experimental), Extra Tools
 * DarkBoard (experimental, marked Broken/disabled)
 * [Tweak Loader](docs/TWEAK_LOADER.md) — edit and preview recipes, apply Home Layout, SBCustomizer, Gravity Lite, Snow, IconBounce and static Cylinder effects, and copy or apply SnowBoard Lite themes.
 

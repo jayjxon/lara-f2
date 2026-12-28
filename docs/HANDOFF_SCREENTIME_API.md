@@ -388,3 +388,32 @@ Runtime introspection (`tools/research/st_introspect*.js`) shows these classes:
 - lara binary for symbol offsets:
   `/tmp/opencode/lara_bin_extract/Payload/lara.app/lara`
 - Token/credentials are intentionally omitted from this document.
+
+## Experimental in-app Screen Time restrictions editor (2026-12-28)
+
+The old Tweaks → Screen Time UI (daemon disable/enable via `screentime_disable` /
+`screentime_enable`) was replaced by an **experimental** restriction editor. The old C
+functions still exist for USB debug and autorun compatibility; they are no longer wired
+to the Screen Time tweak screen.
+
+The editor (`lara/views/tweaks/ScreenTimeView.swift`) lists every live
+`BlueprintConfiguration` row from `ScreenTimeAgent` and lets the user edit the row's
+`Payload` as XML plist text. It can change any payload key/type, warns clearly that the
+feature is experimental with no validation and immediate application, saves via
+`screentime_restrictions_save` in `lara/kexploit/screentime.m`, recomputes `ServerHash`
+as SHA-1 hex of the sorted-key XML plist of `Payload`, preserves the root
+`Identifier`/`Type` fields, and verifies the refetched bytes (and that other rows are
+unchanged). Before saving, the old binary payload is copied to
+`Documents/ScreenTimeBackups/`.
+
+Bridge functions exposed through `lara/kexploit/screentime.h`:
+
+- `screentime_restrictions_list(RemoteCall *sbProc, NSError **err)`
+- `screentime_restrictions_save(RemoteCall *sbProc, NSString *identifier, NSString *payloadXML, NSError **err)`
+
+The bridge attaches a short-lived `RemoteCall` session to `ScreenTimeAgent` (waking it if
+needed and pulsing `com.apple.ScreenTimeSettingsAgent.StartAppMonitorNotification` during
+init), uses the existing controller if found by writable-memory isa scan or creates one
+via `DaemonFactory makeDaemon`/`start`, invokes all object-returning methods through
+target-side `NSMethodSignature`/`NSInvocation`, and destroys the RC session on return.
+This code intentionally does not depend on `USBDebugServer.swift` or any USB debug files.

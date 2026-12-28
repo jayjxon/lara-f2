@@ -103,7 +103,7 @@ struct TweaksView: View {
             NavigationLink("Custom Overwrite", destination: CustomView(mgr: mgr))
                 .disabled(!mgr.vfsready)
             NavigationLink("OTA Updates", destination: OTAView(mgr: mgr))
-            NavigationLink("Screen Time", destination: ScreenTimeView(mgr: mgr))
+            NavigationLink("Screen Time (Experimental)", destination: ScreenTimeView(mgr: mgr))
         }
 
         Section(header: HeaderLabel(text: "Cyanide Ports", icon: "shippingbox")) {
