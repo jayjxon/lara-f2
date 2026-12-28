@@ -1,11 +1,149 @@
 # Handoff — Screen Time restrictions: API route
 
-Last updated: 2026-12-28 (after device reboot). **No RMAdminStore / Screen Time
-writes have been made.** Scope approved for the next write: **only**
-`allowAppRemoval` → true (config PK 3). `allowAccountModification` stays false.
+Last updated: 2026-12-28 (write completed). **The approved write is done:**
+`allowAppRemoval` → true on `digital_health_restrictions.18610590672.application.store`
+(BlueprintConfiguration). `allowAccountModification` and all other restrictions
+were left unchanged (25 other rows verified identical). See "Completed write"
+below for details and rollback payloads.
 
 See also `docs/RMADMINSTORE_SCREENTIME.md` for the full restriction inventory,
 Store paths, `remotemanagementd` access details, and ServerHash notes.
+
+## Completed write — 2026-12-28
+
+- Target row: `BlueprintConfiguration` identifier
+  `digital_health_restrictions.18610590672.application.store`
+  (`type = application.store`).
+- Old payload: 314 bytes, `Payload = { allowAppRemoval: false,
+  forceITunesStorePasswordEntry: true }`,
+  `ServerHash = eef0f53a4a94616af5dedf8c7c84db3c6a61c255`.
+- New payload: same 314 bytes; byte 211 (`0xd3`) `0x08` → `0x09`;
+  `Payload = { allowAppRemoval: true, forceITunesStorePasswordEntry: true }`;
+  recomputed `ServerHash = 8d2b6f92348ae237e9be9a821f78191de363f79d`
+  (SHA-1 of the XML plist of `Payload`).
+- Rollback/new payload blobs: `.jj-opencode/artifacts/allowAppRemoval-old-payload.bin`
+  and `.jj-opencode/artifacts/allowAppRemoval-new-payload.bin`.
+
+How it was done (all inside ScreenTimeAgent via lara RC):
+
+1. The live ScreenTimeAgent process had no `Daemon`/`STDaemonPersistenceController`
+   instance. Created one with `+[ScreenTimeAgent.DaemonFactory makeDaemon]`,
+   called `-[Daemon start]`, then read the `ConcreteDependencyFactory`
+   `$__lazy_storage_$_persistenceController` ivar (`STDaemonPersistenceController`)
+   and called `-viewContext`.
+2. Fetched `BlueprintConfiguration` (note: actual CoreData entity name is
+   **`BlueprintConfiguration`**, *not* `STBlueprintConfiguration`; 26 rows).
+3. Built an `NSData` from the patched 314-byte bplist and called
+   `-[row setPayloadPlist:]`.
+4. Saved via `-[STDaemonPersistenceController saveContext:error:]`
+   (signature `B32@0:8@16^@24`); returned YES with `error = NULL`.
+5. Called `-[NSManagedObjectContext refreshAllObjects]`, fetched again:
+   target row read back the new payload byte-for-byte (`314` bytes,
+   `targetAfterMatchesNew = true`), and all 25 other rows' payloads were
+   identical. 26 rows before/after.
+6. Sent the user the "you're good to leave foreground" ntfy.
+
+Important implementation notes:
+- Direct new `NSPersistentStoreCoordinator` + `addPersistentStoreWithType:`
+  against `RMAdminStore-Local.sqlite` throws an uncaught CoreData NSException
+  and aborts ScreenTimeAgent (crash log 14:18/14:23). Do **not** do that.
+- NSXPCStore client route (`com.apple.ScreenTimeAgent.persistence`) fails with
+  `NSCocoaErrorDomain 134070` `insufficient permission`.
+- `NSInvocation` path validated; method type encodings can begin with
+  qualifiers (`r*`) — strip `[rnoONRVA]+`.
+- `mach_vm_region` can return a zero-size submap entry; skip it by advancing
+  +0x1000 when enumerating memory regions.
+- Checking leftover lara ScreenTime disable state: `disabled.plist` had no
+  ScreenTimeAgent/UsageTrackingAgent entries; `com.apple.ScreenTimeAgent.plist`
+  and `.bak` both existed with the same key set and `ScreenTimeEnabled = true`
+  (only dynamic fields differed).
+
+## Continued research — RemoteCall object-return fault root cause
+
+The earlier `objc_msgSend` return fault is **not CoreData-specific**. It is
+`objc_autoreleaseReturnValue` (libobjc, `0x19a413ef0`) inspecting the caller's
+instruction at the return address. lara's RemoteCall sets `LR = 0x401` for
+every call; page 0 is unmapped, so any ObjC method returning an object through
+ARC's `objc_autoreleaseReturnValue` faults reading address `0x401`
+(`pc≈0x19a413f7c`, `lr≈0x19a413f24`, `EXC_BAD_ACCESS 0x1/0x401`).
+
+- Confirmed with `-[NSPersistentStoreDescription type]` after
+  `+[STPersistenceConfiguration localPersistentXPCStoreDescription]` succeeded.
+  `localPersistentXPCStoreDescription` and `description` work because they do
+  not go through that return path.
+- The fault kills/restarts `ScreenTimeAgent` (observed pid 266 replaced by 765
+  on the next attach). It did not reboot the phone.
+- `localPersistentXPCStoreDescription` returned
+  `<NSPersistentStoreDescription: ...> (type: NSXPCStore, url: file:///dev/null)`.
+
+Workaround being tested: call ObjC through a tiny target-process trampoline
+that uses `BLR` so the method's `LR` points at valid executable memory inside
+the trampoline (a `NOP` return site), then restores `LR=0x401` for lara's return
+trap. `mprotect(PROT_EXEC)` on an anonymous target mapping works in
+`ScreenTimeAgent`.
+
+Important constraint: `callAddr` applies `nativestrip()` to the function
+address. With the 39-bit VA profile, anonymous `mmap` returned high user
+addresses like `0x797ff78000`, which `nativestrip` sign-extends to
+`0xfffffff97ff78000` and jumps to a fault. The trampoline page must live below
+`0x4000000000` (e.g. via `mach_vm_allocate` at a fixed low free address) or the
+call must avoid sign-extension.
+
+Device/lara was backgrounded during the next probe (Tailscale up, port 4712
+connection refused); bring lara foreground/unlocked to continue.
+
+### Working invocation path (validated)
+
+- `+[NSMethodSignature signatureWithObjCTypes:]` and
+  `+[NSInvocation invocationWithMethodSignature:]` can be called directly via
+  `objc_msgSend` in ScreenTimeAgent; they return usable objects (their raw
+  pointers may carry tag/PAC bits — pass the raw value back to ObjC, do not
+  remote-read it).
+- Build an invocation per call:
+  1. Get exact type encoding with `class_getInstanceMethod`/`class_getClassMethod`
+     (or the meta class) + `method_getTypeEncoding`.
+  2. Create `NSMethodSignature` -> `NSInvocation`, then `setTarget:`,
+     `setSelector:`, `setArgument:atIndex:` (indices start at 2),
+     `invoke`, `getReturnValue:`.
+- Pitfall: type encodings can start with type qualifiers (`r*` for
+  `const char *`). Strip `[rnoONRVA]+` before classifying the return type.
+- Reading C strings from target memory: shared-cache addresses fail
+  `remote_read` (`vmmapfindentry failed`). Use target `strlen` + `memcpy` into
+  a target malloc buffer, then read that buffer.
+- Validated: invoked `-[NSMutableString description]` via `NSInvocation`,
+  captured the returned NSString and read `"invHi"`.
+
+### Local store facts
+
+- `STPersistenceConfiguration` `localPersistentXPCStoreDescription`:
+  - `type` = `NSXPCStore`
+  - `URL` = `file:///dev/null`
+  - `configuration` = `Local`
+  - options: `NSXPCStoreServiceName = "com.apple.ScreenTimeAgent.persistence"`,
+    `NSXPCStoreDaemonize = 1`, history tracking + remote-change options on.
+- `persistentStoreURLForConfigurationName:@"Local"` =
+  `file:///var/mobile/Library/Application%20Support/com.apple.remotemanagementd/RMAdminStore-Local.sqlite`
+- `persistentStoreDescriptionForConfigurationName:@"Local" type:@"NSSQLiteStoreType"`
+  returns an SQLiteStore description for that same URL.
+- Building a **client** `NSPersistentStoreCoordinator` in ScreenTimeAgent with
+  the NSXPCStore description and calling
+  `addPersistentStoreWithType:configuration:URL:options:error:` fails with
+  `NSCocoaErrorDomain` code `134070`, `UserInfo={Problem=request failed,
+  insufficient permission}` (XPC store server rejects the client).
+- Next test: open the same SQLite store directly with `NSSQLiteStoreType`
+  inside ScreenTimeAgent and fetch `STBlueprintConfiguration` rows.
+- Also validated: direct `objc_msgSend` works for `alloc`, `init...` family
+  methods, and primitive/void-returning methods; 0-arg object-returning getters
+  also work via `pthread_create` + `pthread_join` (valid LR inside pthread
+  wrapper), though newly autoreleased objects can die at thread exit.
+- `bsearch` passes `x0=key`, `x1=element ptr`, `x2=nel`, `x3=width` to its
+  comparator; `qsort_r` skips callbacks when `width == 0`. bsearch can invoke
+  a 2-extra-arg method IMP safely once but discards the return value.
+- Code-page patching is blocked by code signing: writing bytes into `__TEXT`
+  padding via `remote_write` is visible to the target (`memchr` sees them) but
+  instruction fetch faults; `mprotect` adding write on `__TEXT` returns
+  `EINVAL`/`mach_vm_protect` returns `KERN_PROTECTION_FAILURE`. Anonymous
+  `mach_vm_allocate` + `mprotect RX` also faults on execute.
 
 ## Current device / lara state
 
