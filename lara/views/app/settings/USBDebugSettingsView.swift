@@ -9,10 +9,12 @@ import SwiftUI
 
 struct USBDebugSettingsView: View {
     @StateObject private var server = USBDebugServer.shared
+    @ObservedObject private var daemon = LaraDaemon.shared
     @AppStorage("lara.usbdebug.enabled") private var enabled: Bool = false
     @AppStorage("lara.usbdebug.port") private var port: Int = Int(USBDebugServer.defaultPort)
     @AppStorage("lara.usbdebug.lan") private var allowLAN: Bool = false
     @AppStorage("lara.usbdebug.mutateAllowed") private var allowDangerousWrites: Bool = false
+    @AppStorage(LaraDaemon.uiAutomationKey) private var allowUIAutomation: Bool = false
     @State private var token: String = USBDebugServer.currentToken()
     @State private var copied: Bool = false
 
@@ -53,6 +55,37 @@ struct USBDebugSettingsView: View {
                 if let err = server.lastError {
                     Text("Error: \(err)").foregroundColor(.red).font(.caption)
                 }
+            }
+
+            Section(
+                header: HeaderLabel(text: "Daemon Mode", icon: "gearshape.2"),
+                footer: Text("Keeps the debug server and RemoteCall state alive while lara is backgrounded using the silent-audio Keep Alive loop. Experimental: force-quitting lara while a session is active can leave SpringBoard/kernel state wedged. The daemon is in-process only and is not auto-started after a reboot.")
+            ) {
+                Toggle("Persistent Background Daemon", isOn: Binding(
+                    get: { daemon.enabled },
+                    set: { daemon.setEnabled($0) }
+                ))
+
+                HStack {
+                    Text("Daemon")
+                    Spacer()
+                    Text(daemon.running ? "Running" : (daemon.enabled ? "Starting" : "Stopped"))
+                        .monospaced()
+                        .foregroundColor(daemon.running ? .green : .secondary)
+                }
+
+                Toggle("Allow UI Automation RPC", isOn: $allowUIAutomation)
+                    .foregroundColor(allowUIAutomation ? .orange : .primary)
+
+                if let err = daemon.lastError {
+                    Text("Daemon error: \(err)")
+                        .foregroundColor(.red)
+                        .font(.caption)
+                }
+
+                Text("POST /v1/rpc · GET /v1/capabilities · GET /v1/status")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundColor(.secondary)
             }
 
             Section(header: HeaderLabel(text: "Auth Token", icon: "key"),
