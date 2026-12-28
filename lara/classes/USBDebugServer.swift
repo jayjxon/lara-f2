@@ -2279,6 +2279,11 @@ extension USBDebugServer {
         return respToJS(runCommand(action, obj: obj))
     }
 
+    private func scriptToolkit() -> String? {
+        guard let url = Bundle.main.url(forResource: "USBDebugToolkit", withExtension: "js") else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
+
     private func scriptPrelude() -> String {
         return #"""
         var __logs = [];
@@ -2726,6 +2731,12 @@ extension USBDebugServer {
         _ = ctx.evaluateScript(scriptPrelude())
         if let ex = ctx.exception {
             return .json(500, "Error", ["ok": false, "error": "prelude: \(ex.toString() ?? "exception")"])
+        }
+        if let toolkit = scriptToolkit() {
+            _ = ctx.evaluateScript(toolkit)
+            if let ex = ctx.exception {
+                return .json(500, "Error", ["ok": false, "error": "toolkit: \(ex.toString() ?? "exception")"])
+            }
         }
         var result = "undefined"
         if let val = ctx.evaluateScript(code), !val.isUndefined, !val.isNull {

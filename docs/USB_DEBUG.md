@@ -159,6 +159,7 @@ lara.cmd(action, params)   // same actions as POST /cmd
 lara.sleep(ms); print(...)/console.log(...); lara.b64encode/decode(str)
 ```
 
+- Every `/script` context auto-loads `lara.x` from bundled `lara/classes/USBDebugToolkit.js` (also mirrored at `tools/research/lara_research_toolkit.js`). It adds script-side research wrappers on top of the primitives above: host `dlsym`/call helpers and `dladdr`, PAC-safe `dispatch_after_f` notification wake helpers, original-thread RemoteCall attach (`rc.init`), target symbol/slide/offset calls, ObjC class/method/property/ivar introspection, Mach-O image/symbol/offset resolution, target chunked file reads, kernel helpers, and SHA-1/SHA-256. See `docs/HANDOFF_SCREENTIME_API.md` and the toolkit header for usage.
 - Addresses/values are hex strings (or numbers for small ints); use `BigInt("0x...")` in JS for arithmetic.
 - Scripts run with lara's full privileges: no per-write confirmation inside the script; the two-step
   `Allow Dangerous Writes` + confirm gate at `POST /script` launch is the control point.
