@@ -1,152 +1,301 @@
 import SwiftUI
 
+struct ScreenTimeRestrictionItem: Identifiable {
+    let identifier: String
+    let type: String
+    let payloadXML: String
+    let payloadSize: Int
+    let errorText: String?
+
+    var id: String { "\(identifier)|\(type)" }
+}
+
 struct ScreenTimeView: View {
     @ObservedObject var mgr: laramgr
-    @AppStorage("lara.screentime.disabled") private var screenTimeDisabled: Bool = false
-    @State private var killScreenTimeAgent: Bool = true
-    @State private var killUsageTrackingAgent: Bool = true
-    @State private var killHomed: Bool = false
-    @State private var killFamilycircled: Bool = false
-    @State private var isWorking: Bool = false
-    @State private var lastResult: String? = nil
+    @State private var items: [ScreenTimeRestrictionItem] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var hasLoaded = false
 
-    private var backupExists: Bool {
-        FileManager.default.fileExists(atPath: "/var/mobile/Library/Preferences/com.apple.ScreenTimeAgent.plist.bak")
+    private var isAvailable: Bool {
+        mgr.dsready && mgr.sbProc != nil
     }
 
     var body: some View {
         List {
-            Section(header: HeaderLabel(text: "Status", icon: "hourglass")) {
-                HStack {
-                    Text("Screen Time")
-                    Spacer()
-                    Text(L(screenTimeDisabled ? "Disabled" : "Enabled"))
-                        .foregroundColor(screenTimeDisabled ? .red : .green)
-                        .monospaced()
-                }
-                HStack {
-                    Text("Preferences backup")
-                    Spacer()
-                    Text(L(backupExists ? "Found" : "Not found"))
-                        .foregroundColor(backupExists ? .green : .secondary)
-                        .monospaced()
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("EXPERIMENTAL", systemImage: "exclamationmark.triangle.fill")
+                        .font(.headline)
+                        .foregroundColor(.red)
+                    Text("This editor modifies private Screen Time blueprint payloads through ScreenTimeAgent's private API. It can alter ANY restriction key or blueprint configuration. Changes apply immediately and there is no validation. Incorrect edits can break Screen Time or system behavior. Old payloads are backed up in Documents/ScreenTimeBackups before saving.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
                 }
             }
 
-            Section(
-                header: HeaderLabel(text: "Daemons", icon: "gearshape.2"),
-                footer: Text("Select which daemons to disable. ScreenTimeAgent and UsageTrackingAgent are the minimum required to fully disable Screen Time.")
-            ) {
-                Toggle("ScreenTimeAgent", isOn: $killScreenTimeAgent)
-                    .disabled(isWorking || screenTimeDisabled)
-                Toggle("UsageTrackingAgent", isOn: $killUsageTrackingAgent)
-                    .disabled(isWorking || screenTimeDisabled)
-                Toggle("Homed", isOn: $killHomed)
-                    .disabled(isWorking || screenTimeDisabled)
-                Toggle("Familycircled", isOn: $killFamilycircled)
-                    .disabled(isWorking || screenTimeDisabled)
-            }
-
-            Section(
-                header: HeaderLabel(text: "Actions", icon: "wrench.and.screwdriver"),
-                footer: Text("Kills selected daemons, removes Screen Time preferences, and marks them as disabled in launchd's disabled.plist. A reboot is required for changes to take effect.")
-            ) {
-                Button {
-                    applyDisable()
-                } label: {
-                    if isWorking && !screenTimeDisabled {
-                        HStack {
-                            Text("Disabling…")
-                            Spacer()
+            if !isAvailable {
+                Section(header: HeaderLabel(text: "Unavailable", icon: "exclamationmark.triangle")) {
+                    Text("Screen Time restriction editing is unavailable. Run Exploit and Initialize System, then initialize the SpringBoard RemoteCall session first.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            } else {
+                Section(header: HeaderLabel(text: "Blueprint Configurations", icon: "list.bullet.rectangle")) {
+                    if let err = errorMessage {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                    }
+                    if isLoading {
+                        HStack(spacing: 8) {
                             ProgressView()
+                            Text("Loading BlueprintConfiguration rows from ScreenTimeAgent…")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
                         }
-                    } else {
-                        Text("Disable Screen Time")
+                    }
+                    Button {
+                        load()
+                    } label: {
+                        Label("Reload Rows", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(isLoading)
+
+                    if items.isEmpty && !isLoading && errorMessage == nil {
+                        Text("No BlueprintConfiguration rows returned.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+
+                    ForEach(items) { item in
+                        NavigationLink {
+                            ScreenTimeRestrictionEditorView(mgr: mgr, item: item)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.identifier)
+                                    .font(.system(.footnote, design: .monospaced))
+                                    .foregroundColor(item.errorText == nil ? .primary : .orange)
+                                Text(item.type.isEmpty ? "(unknown type)" : item.type)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                if let err = item.errorText {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundColor(.red)
+                                } else if item.payloadSize > 0 {
+                                    Text("\(item.payloadSize) bytes")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
                     }
                 }
-                .disabled(isWorking || screenTimeDisabled)
-
-                Button {
-                    applyEnable()
-                } label: {
-                    if isWorking && screenTimeDisabled {
-                        HStack {
-                            Text("Enabling…")
-                            Spacer()
-                            ProgressView()
-                        }
-                    } else {
-                        Text("Enable Screen Time")
-                    }
-                }
-                .disabled(isWorking || !screenTimeDisabled)
             }
         }
-        .navigationTitle("Screen Time")
+        .navigationTitle(L("Screen Time (Experimental)"))
         .onAppear {
-            if !screenTimeDisabled {
-                syncStateFromPlist()
+            if isAvailable && !hasLoaded {
+                load()
             }
         }
-        .alert("Result", isPresented: .constant(lastResult != nil)) {
-            Button("OK") { lastResult = nil }
-        } message: {
-            Text(L(lastResult ?? ""))
+        .onChange(of: isAvailable) { available in
+            if available && !hasLoaded {
+                load()
+            }
         }
     }
 
-    private func syncStateFromPlist() {
+    private func load() {
+        guard isAvailable, let proc = mgr.sbProc else {
+            errorMessage = "Screen Time editing is unavailable. Run Exploit, Initialize System, and initialize SpringBoard RemoteCall first."
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        hasLoaded = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let plistPath = "/private/var/db/com.apple.xpc.launchd/disabled.plist"
-            let daemonLabels = [
-                "com.apple.ScreenTimeAgent",
-                "com.apple.UsageTrackingAgent",
-            ]
-            guard let data = NSData(contentsOfFile: plistPath) as Data?,
-                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
-                return
-            }
-            let allDisabled = daemonLabels.allSatisfy { (plist[$0] as? Bool) == true }
-            if allDisabled {
-                DispatchQueue.main.async {
-                    screenTimeDisabled = true
+            var err: NSError?
+            let raw = screentime_restrictions_list(proc, &err)
+            let rows = (raw as? [[String: Any]]) ?? []
+            let mapped: [ScreenTimeRestrictionItem] = rows.compactMap { dict in
+                let identifier = (dict["identifier"] as? String) ?? ""
+                if identifier.isEmpty { return nil }
+                let type = (dict["type"] as? String) ?? ""
+                let xml = (dict["payloadXML"] as? String) ?? ""
+                let size = (dict["payloadSize"] as? NSNumber)?.intValue ?? (dict["payloadSize"] as? Int) ?? 0
+                let rowError = dict["error"] as? String
+                return ScreenTimeRestrictionItem(identifier: identifier,
+                                                 type: type,
+                                                 payloadXML: xml,
+                                                 payloadSize: size,
+                                                 errorText: rowError)
+            }.sorted {
+                if $0.identifier == $1.identifier {
+                    return $0.type < $1.type
                 }
+                return $0.identifier.localizedCaseInsensitiveCompare($1.identifier) == .orderedAscending
             }
-        }
-    }
-
-    private func applyDisable() {
-        isWorking = true
-        let agent = killScreenTimeAgent
-        let usage = killUsageTrackingAgent
-        let homed = killHomed
-        let family = killFamilycircled
-        DispatchQueue.global(qos: .userInitiated).async {
-            let ok = screentime_disable(agent, usage, homed, family)
             DispatchQueue.main.async {
-                isWorking = false
+                self.items = mapped
+                self.isLoading = false
+                if let e = err {
+                    self.errorMessage = e.localizedDescription
+                }
+                if mapped.isEmpty && err == nil {
+                    self.errorMessage = nil
+                }
+            }
+        }
+    }
+}
+
+struct ScreenTimeRestrictionEditorView: View {
+    @ObservedObject var mgr: laramgr
+    let identifier: String
+    let type: String
+    @State private var payloadXML: String
+    @State private var originalXML: String
+    @State private var isWorking = false
+    @State private var errorMessage: String?
+    @State private var successMessage: String?
+
+    init(mgr: laramgr, item: ScreenTimeRestrictionItem) {
+        self.mgr = mgr
+        self.identifier = item.identifier
+        self.type = item.type
+        _payloadXML = State(initialValue: item.payloadXML)
+        _originalXML = State(initialValue: item.payloadXML)
+        _errorMessage = State(initialValue: item.errorText)
+    }
+
+    var body: some View {
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(identifier)
+                        .font(.system(.footnote, design: .monospaced))
+                    if !type.isEmpty {
+                        Text(type)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Text("Editing the Payload plist directly. Any key or value type can be changed; there is no validation and the change applies immediately on Save.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            Section(header: HeaderLabel(text: "Payload (XML plist)", icon: "doc.text")) {
+                if let err = errorMessage {
+                    Text(err)
+                        .font(.footnote)
+                        .foregroundColor(.red)
+                }
+                if let ok = successMessage {
+                    Text(ok)
+                        .font(.footnote)
+                        .foregroundColor(.green)
+                }
+                TextEditor(text: $payloadXML)
+                    .font(.system(.footnote, design: .monospaced))
+                    .autocorrectionDisabled(true)
+                    .textInputAutocapitalization(.never)
+                    .frame(minHeight: 360)
+                    .disabled(isWorking)
+                if payloadXML != originalXML {
+                    Text("Unsaved changes")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
+            }
+
+            Section {
+                Button {
+                    save()
+                } label: {
+                    if isWorking {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Working…")
+                        }
+                    } else {
+                        Label("Save Payload", systemImage: "square.and.arrow.down")
+                    }
+                }
+                .disabled(isWorking)
+
+                Button {
+                    reload()
+                } label: {
+                    Label("Reload from ScreenTimeAgent", systemImage: "arrow.clockwise")
+                }
+                .disabled(isWorking)
+            } footer: {
+                Text("Save parses the XML plist, replaces the row's Payload, recomputes ServerHash = SHA-1 of the sorted-key XML plist, saves through ScreenTimeAgent, and verifies the refetched bytes.")
+            }
+        }
+        .navigationTitle(L("Edit Payload"))
+    }
+
+    private func save() {
+        errorMessage = nil
+        successMessage = nil
+        guard mgr.dsready, let proc = mgr.sbProc else {
+            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize SpringBoard RemoteCall first."
+            return
+        }
+        let xml = payloadXML
+        let targetIdentifier = identifier
+        isWorking = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            var err: NSError?
+            let ok = screentime_restrictions_save(proc, targetIdentifier, xml, &err)
+            DispatchQueue.main.async {
+                self.isWorking = false
                 if ok {
-                    screenTimeDisabled = true
-                    lastResult = "Screen Time disabled. Reboot to apply."
+                    self.originalXML = xml
+                    self.successMessage = "Saved and verified. Changes are already active."
                 } else {
-                    lastResult = "Operation failed. Check logs for details."
+                    self.errorMessage = err?.localizedDescription ?? "Save failed (no error message)"
                 }
             }
         }
     }
 
-    private func applyEnable() {
+    private func reload() {
+        errorMessage = nil
+        successMessage = nil
+        guard mgr.dsready, let proc = mgr.sbProc else {
+            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize SpringBoard RemoteCall first."
+            return
+        }
+        let targetIdentifier = identifier
         isWorking = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let ok = screentime_enable()
+            var err: NSError?
+            let raw = screentime_restrictions_list(proc, &err)
+            let rows = (raw as? [[String: Any]]) ?? []
             DispatchQueue.main.async {
-                isWorking = false
-                if ok {
-                    screenTimeDisabled = false
-                    lastResult = "Screen Time enabled. Reboot to apply."
-                } else {
-                    lastResult = "Operation failed. Check logs for details."
+                self.isWorking = false
+                if let e = err {
+                    self.errorMessage = e.localizedDescription
+                    return
                 }
+                guard let row = rows.first(where: { ($0["identifier"] as? String) == targetIdentifier }) else {
+                    self.errorMessage = "Row not found in ScreenTimeAgent: \(targetIdentifier)"
+                    return
+                }
+                let xml = (row["payloadXML"] as? String) ?? ""
+                if xml.isEmpty, let rowError = row["error"] as? String {
+                    self.errorMessage = rowError
+                } else {
+                    self.errorMessage = nil
+                }
+                self.payloadXML = xml
+                self.originalXML = xml
+                self.successMessage = "Reloaded payload from ScreenTimeAgent."
             }
         }
     }
