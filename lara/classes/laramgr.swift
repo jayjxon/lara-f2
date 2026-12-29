@@ -62,13 +62,42 @@ private func clearImmutableForOverwriteIfNeeded(path: String) -> String? {
     }
 }
 
+struct LaramgrStateSnapshot {
+    let dsrunning: Bool
+    let dsready: Bool
+    let vfsready: Bool
+    let sbxready: Bool
+    let rcready: Bool
+    let rcrunning: Bool
+    let rcLastError: String?
+    let hasOffsets: Bool
+    let sbProc: RemoteCall?
+    let ytProc: RemoteCall?
+    let lifecycleGeneration: UInt64
+}
+
 final class laramgr: ObservableObject {
     // Not observed by any view; keeping it out of @Published avoids invalidating
     // every mgr observer on each log line. Bounded because LogsView uses lara.log.
     var log: String = ""
-    @Published var hasOffsets: Bool = false
-    @Published var dsrunning: Bool = false
-    @Published var dsready: Bool = false
+    // Serializes cross-thread reads/writes of lifecycle state against the main
+    // actor-owned @Published properties. Recursive so snapshot/helper nesting is safe.
+    private let stateLock = NSRecursiveLock()
+    @Published private var _hasOffsets: Bool = false
+    var hasOffsets: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _hasOffsets }
+        set { stateLock.lock(); _hasOffsets = newValue; stateLock.unlock() }
+    }
+    @Published private var _dsrunning: Bool = false
+    var dsrunning: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _dsrunning }
+        set { stateLock.lock(); _dsrunning = newValue; stateLock.unlock() }
+    }
+    @Published private var _dsready: Bool = false
+    var dsready: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _dsready }
+        set { stateLock.lock(); _dsready = newValue; stateLock.unlock() }
+    }
     @Published var dsattempted: Bool = false
     @Published var dsfailed: Bool = false
     @Published var dsprogress: Double = 0.0
@@ -81,13 +110,21 @@ final class laramgr: ObservableObject {
     @Published var fileopinprogress: Bool = false
     @Published var testresult: String?
     #if !DISABLE_REMOTECALL
-    @Published var rcrunning: Bool = false
+    @Published private var _rcrunning: Bool = false
+    var rcrunning: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _rcrunning }
+        set { stateLock.lock(); _rcrunning = newValue; stateLock.unlock() }
+    }
     @Published var eligibilitystate: Bool?
     @Published var eu1progress: Double = 0.0
     @Published var eu1running: Bool = false
     @Published var eu2progress: Double = 0.0
     @Published var eu2running: Bool = false
-    @Published var rcLastError: String?
+    @Published private var _rcLastError: String?
+    var rcLastError: String? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _rcLastError }
+        set { stateLock.lock(); _rcLastError = newValue; stateLock.unlock() }
+    }
     #endif
     
     @Published var vfsready: Bool = false
@@ -101,6 +138,9 @@ final class laramgr: ObservableObject {
     @Published var sbxfailed: Bool = false
     @Published var sbxrunning: Bool = false
     @Published var rcready: Bool = false
+    private var mirrorVfsReady = false
+    private var mirrorSbxReady = false
+    private var mirrorRcReady = false
     @Published var rcfailed: Bool = false
     @Published var showrespring: Bool = false
     
@@ -110,8 +150,16 @@ final class laramgr: ObservableObject {
     @Published var mteSafeMode: Bool = false
     @Published var mteDegradedMode: Bool = false
     
-    var sbProc: RemoteCall?
-    var ytProc: RemoteCall?
+    private var _sbProc: RemoteCall?
+    private var _ytProc: RemoteCall?
+    var sbProc: RemoteCall? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _sbProc }
+        set { stateLock.lock(); _sbProc = newValue; stateLock.unlock() }
+    }
+    var ytProc: RemoteCall? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _ytProc }
+        set { stateLock.lock(); _ytProc = newValue; stateLock.unlock() }
+    }
     private let cleanupQueue = DispatchQueue(label: "com.roooot.lara.cleanup")
     private let lifecycleLock = NSLock()
     private var _lifecycleGeneration: UInt64 = 0
@@ -128,6 +176,69 @@ final class laramgr: ObservableObject {
         lifecycleLock.lock()
         _lifecycleGeneration &+= 1
         lifecycleLock.unlock()
+    }
+
+    func stateSnapshot() -> LaramgrStateSnapshot {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return LaramgrStateSnapshot(
+            dsrunning: _dsrunning,
+            dsready: _dsready,
+            vfsready: mirrorVfsReady,
+            sbxready: mirrorSbxReady,
+            rcready: mirrorRcReady,
+            rcrunning: _rcrunning,
+            rcLastError: _rcLastError,
+            hasOffsets: _hasOffsets,
+            sbProc: _sbProc,
+            ytProc: _ytProc,
+            lifecycleGeneration: lifecycleGeneration
+        )
+    }
+
+    private func setVfsReady(_ value: Bool) {
+        if Thread.isMainThread {
+            stateLock.lock()
+            mirrorVfsReady = value
+            vfsready = value
+            stateLock.unlock()
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.setVfsReady(value) }
+        }
+    }
+
+    private func setSbxReady(_ value: Bool) {
+        if Thread.isMainThread {
+            stateLock.lock()
+            mirrorSbxReady = value
+            sbxready = value
+            stateLock.unlock()
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.setSbxReady(value) }
+        }
+    }
+
+    private func setRcReady(_ value: Bool) {
+        if Thread.isMainThread {
+            stateLock.lock()
+            mirrorRcReady = value
+            rcready = value
+            stateLock.unlock()
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.setRcReady(value) }
+        }
+    }
+
+    private func runOnMain(_ block: @escaping () -> Void) {
+        if Thread.isMainThread { block() } else { DispatchQueue.main.async(execute: block) }
+    }
+
+    private func destroyRemoteCalls(_ calls: [RemoteCall?]) {
+        let live = calls.compactMap { $0 }
+        guard !live.isEmpty else { return }
+        USBDebugServer.shared.withRCOperationLock {
+            for proc in live { proc.destroy() }
+        }
     }
     var lifecycleTeardownInFlight = false
     var sceneIsActive = false
@@ -160,6 +271,10 @@ final class laramgr: ObservableObject {
     }
     
     func run(completion: ((Bool) -> Void)? = nil) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.run(completion: completion) }
+            return
+        }
         guard !dsrunning, !lifecycleTeardownInFlight else {
             let why = dsrunning ? "exploit already running" : "lifecycle teardown in progress"
             print("[run] blocked: \(why)")
@@ -295,6 +410,10 @@ final class laramgr: ObservableObject {
     }
     
     func cancelRun() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.cancelRun() }
+            return
+        }
         guard dsrunning else { return }
         ds_request_cancel()
         dsstatus = L("Cancelling...")
@@ -354,6 +473,10 @@ final class laramgr: ObservableObject {
     }
 
     func respring() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.respring() }
+            return
+        }
         guard !showrespring, !respringInProgress else { return }
         if lifecycleTeardownInFlight {
             logmsg("(respring) waiting for lifecycle teardown to finish...")
@@ -389,6 +512,13 @@ final class laramgr: ObservableObject {
 
     func teardownForLifecycle(reason: String, completion: (() -> Void)? = nil,
                               reinitAfter: Bool = true, waitSeconds: Double = 3.0) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.teardownForLifecycle(reason: reason, completion: completion,
+                                           reinitAfter: reinitAfter, waitSeconds: waitSeconds)
+            }
+            return
+        }
         print("[lifecycle] teardownForLifecycle reason=\(reason) inFlight=\(lifecycleTeardownInFlight) dsrunning=\(dsrunning) dsready=\(dsready) rcready=\(rcready) reinit=\(reinitAfter)")
         fflush(stdout)
         if lifecycleTeardownInFlight {
@@ -432,16 +562,16 @@ final class laramgr: ObservableObject {
         let yt = ytProc
         sbProc = nil
         ytProc = nil
-        rcready = false
+        setRcReady(false)
         rcrunning = false
         rcLastError = nil
         dsready = false
         dsrunning = false
         dsattempted = false
         dsfailed = false
-        vfsready = false
+        setVfsReady(false)
         vfsrunning = false
-        sbxready = false
+        setSbxReady(false)
         sbxrunning = false
         logmsg("lifecycle teardown (\(reason)): hadDs=\(hadDs) hadRc=\(hadRc)")
         print("[lifecycle] perform teardown begin reason=\(reason) hadDs=\(hadDs) hadRc=\(hadRc) proc=\(proc != nil) yt=\(yt != nil)")
@@ -452,10 +582,11 @@ final class laramgr: ObservableObject {
             fflush(stdout)
             ch_remote_wait_drain()
             cy_clear_external_proc()
-            proc?.destroy()
-            print("[lifecycle] cleanupQueue: destroy remote call done; yt begin")
-            fflush(stdout)
-            yt?.destroy()
+            USBDebugServer.shared.withRCOperationLock {
+                proc?.destroy()
+                yt?.destroy()
+            }
+            print("[lifecycle] cleanupQueue: destroy remote call done")
             print("[lifecycle] cleanupQueue: ds_fini begin")
             fflush(stdout)
             ds_fini()
@@ -510,7 +641,7 @@ final class laramgr: ObservableObject {
         let yt = ytProc
         sbProc = nil
         ytProc = nil
-        rcready = false
+        setRcReady(false)
         rcrunning = false
         dsready = false
         dsrunning = false
@@ -520,8 +651,10 @@ final class laramgr: ObservableObject {
         cleanupQueue.async {
             ch_remote_wait_drain()
             cy_clear_external_proc()
-            proc?.destroy()
-            yt?.destroy()
+            USBDebugServer.shared.withRCOperationLock {
+                proc?.destroy()
+                yt?.destroy()
+            }
             ds_fini()
             done.signal()
         }
@@ -538,6 +671,10 @@ final class laramgr: ObservableObject {
     // parked thread (immediate reboot, #94 v1.0.30 log).  Foreground only
     // reinitializes RemoteCall; ds_run() is never rerun.
     func suspendForBackground(completion: @escaping () -> Void) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.suspendForBackground(completion: completion) }
+            return
+        }
         // An active → inactive change can arrive before the first cleanup
         // finishes. Record the latest scene even when that cleanup is enough.
         sceneIsActive = false
@@ -561,7 +698,7 @@ final class laramgr: ObservableObject {
         let yt = ytProc
         sbProc = nil
         ytProc = nil
-        rcready = false
+        setRcReady(false)
         rcrunning = false
         rcLastError = nil
         print("[lifecycle] suspendForBackground begin hadRc=\(hadRc) proc=\(proc != nil) yt=\(yt != nil)")
@@ -577,8 +714,10 @@ final class laramgr: ObservableObject {
             let preserveTheme = (proc != nil && !proc!.isBroken && proc!.isTargetAlive)
             cy_quiesce_external_proc()
             cy_clear_external_proc_preserving_theme(preserveTheme)
-            proc?.destroy()
-            yt?.destroy()
+            USBDebugServer.shared.withRCOperationLock {
+                proc?.destroy()
+                yt?.destroy()
+            }
             // Restore the kernel socket queue and close the carrier fds so an
             // app-switcher SIGKILL cannot tear down a socket pointing at our
             // user-page fake mbuf (#94). On MTE hardware the ANE backend is
@@ -679,7 +818,7 @@ final class laramgr: ObservableObject {
         sceneResume.invalidate()
         bumpLifecycleGeneration()
         ch_remote_begin_drain()
-        rcready = false
+        setRcReady(false)
         rcrunning = false
         sbProc = nil
         ytProc = nil
@@ -687,7 +826,9 @@ final class laramgr: ObservableObject {
         cleanupQueue.async { [weak self] in
             ch_remote_wait_drain()
             cy_clear_external_proc()
-            proc.destroy()
+            USBDebugServer.shared.withRCOperationLock {
+                proc.destroy()
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.lifecycleGeneration == generation,
                       self.sceneIsActive, self.dsready,
@@ -698,6 +839,10 @@ final class laramgr: ObservableObject {
     }
 
     func handleSceneBecameActive() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.handleSceneBecameActive() }
+            return
+        }
         print("[lifecycle] handleSceneBecameActive dsready=\(dsready) rcready=\(rcready) wasDs=\(wasDsReadyBeforeLifecycle) wasRc=\(wasRcReadyBeforeLifecycle) inFlight=\(lifecycleTeardownInFlight) suspend=\(backgroundSuspendInFlight)")
         fflush(stdout)
         sceneIsActive = true
@@ -788,6 +933,10 @@ final class laramgr: ObservableObject {
     }
     
     func vfsinit(completion: ((Bool) -> Void)? = nil) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.vfsinit(completion: completion) }
+            return
+        }
         guard dsready, hasOffsets, !vfsrunning else { return }
         vfs_setlogcallback(laramgr.vfslogcallback)
         vfs_setprogresscallback { progress in
@@ -814,7 +963,7 @@ final class laramgr: ObservableObject {
             let r = vfs_init()
             DispatchQueue.main.async {
                 guard let self = self, self.vfsOpSeq == vseq else { return }
-                self.vfsready = (r == 0 && vfs_isready())
+                self.setVfsReady(r == 0 && vfs_isready())
                 if self.vfsready {
                     self.vfsfailed = false
                     self.logmsg("\nvfs ready!\n")
@@ -830,6 +979,10 @@ final class laramgr: ObservableObject {
     }
 
     func sbxescape(completion: ((Bool) -> Void)? = nil) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.sbxescape(completion: completion) }
+            return
+        }
         guard dsready, hasOffsets, !sbxrunning else { return }
         sbxattempted = true
         sbxfailed = false
@@ -850,7 +1003,7 @@ final class laramgr: ObservableObject {
             let r = sbx_escape(ds_get_our_proc())
             DispatchQueue.main.async {
                 guard let self, self.sbxOpSeq == sseq else { return }
-                self.sbxready = (r == 0)
+                self.setSbxReady(r == 0)
                 if self.sbxready {
                     self.sbxfailed = false
                     self.logmsg("\nsandbox escape ready!\n")
@@ -908,7 +1061,7 @@ final class laramgr: ObservableObject {
     }
     
     func vfsread(path: String, maxSize: Int = 512 * 1024) -> Data? {
-        guard vfsready else { return nil }
+        guard stateSnapshot().vfsready else { return nil }
         let fsz = vfs_filesize(path)
         if fsz <= 0 { return nil }
         let toRead = min(Int(fsz), maxSize)
@@ -919,7 +1072,7 @@ final class laramgr: ObservableObject {
     }
     
     func vfswrite(path: String, data: Data) -> Bool {
-        guard vfsready else { return false }
+        guard stateSnapshot().vfsready else { return false }
         return data.withUnsafeBytes { ptr in
             let n = vfs_write(path, ptr.baseAddress, data.count, 0)
             return n > 0
@@ -927,14 +1080,14 @@ final class laramgr: ObservableObject {
     }
     
     func vfssize(path: String) -> Int64 {
-        guard vfsready else { return -1 }
+        guard stateSnapshot().vfsready else { return -1 }
         return vfs_filesize(path)
     }
     
     func vfsoverwritefromlocalpath(target: String, source: String) -> Bool {
         print("(vfs) target \(source) -> \(target)")
         
-        guard vfsready else {
+        guard stateSnapshot().vfsready else {
             print("(vfs) not ready")
             return false
         }
@@ -1003,8 +1156,9 @@ final class laramgr: ObservableObject {
             return (false, "source file not found: \(source)")
         }
         
+        let snap = stateSnapshot()
         let result: (ok: Bool, message: String)
-        if sbxready {
+        if snap.sbxready {
             do {
                 let data = try Data(contentsOf: URL(fileURLWithPath: source))
                 result = sbxoverwrite(path: target, data: data)
@@ -1023,7 +1177,7 @@ final class laramgr: ObservableObject {
             return result
         }
         
-        guard vfsready else {
+        guard snap.vfsready else {
             return (false, result.message + " | vfs not ready")
         }
         
@@ -1033,7 +1187,8 @@ final class laramgr: ObservableObject {
     
     @discardableResult
     func lara_overwritefile(target: String, data: Data, fallback_vfs: Bool = true) -> (ok: Bool, message: String) {
-        let result = sbxready ? sbxoverwrite(path: target, data: data) : (false, "sbx not ready")
+        let snap = stateSnapshot()
+        let result = snap.sbxready ? sbxoverwrite(path: target, data: data) : (false, "sbx not ready")
         if result.0 {
             return result
         }
@@ -1042,7 +1197,7 @@ final class laramgr: ObservableObject {
             return result
         }
         
-        guard vfsready else {
+        guard snap.vfsready else {
             return (false, result.1 + ", vfs not ready")
         }
         
@@ -1289,18 +1444,34 @@ final class laramgr: ObservableObject {
     
     #if !DISABLE_REMOTECALL
     func rcinit(process: String, migbypass: Bool = false, completion: ((Bool) -> Void)? = nil) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.rcinit(process: process, migbypass: migbypass, completion: completion)
+            }
+            return
+        }
+        // Recover from stale state whose backing session is gone/broken (and
+        // destroy the old session rather than leaking it when replacing).
+        if let stale = sbProc, !(stale.isTargetAlive && !stale.isBroken) {
+            sbProc = nil
+            setRcReady(false)
+            cleanupQueue.async {
+                USBDebugServer.shared.withRCOperationLock { stale.destroy() }
+            }
+        } else if sbProc == nil, rcready {
+            setRcReady(false)
+        }
         guard dsready, !rcready, !lifecycleTeardownInFlight, !rcrunning,
               !sceneTransitioning, !appInBackground else {
             completion?(false)
             return
         }
-        
+
         rcrunning = true
         rcLastError = nil
         let generation = lifecycleGeneration
-        let rcInitStart = CFAbsoluteTimeGetCurrent()
         logmsg("initializing remote call on \(process)...")
-        
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let proc = RemoteCall(process: process, useMigFilterBypass: migbypass)
             DispatchQueue.main.async {
@@ -1313,7 +1484,7 @@ final class laramgr: ObservableObject {
                         self.cleanupQueue.async {
                             let preserveTheme = !proc.isBroken && proc.isTargetAlive
                             cy_clear_external_proc_if_matches(proc, preserveTheme)
-                            proc.destroy()
+                            USBDebugServer.shared.withRCOperationLock { proc.destroy() }
                         }
                     }
                     completion?(false)
@@ -1327,7 +1498,7 @@ final class laramgr: ObservableObject {
                     self.logmsg("remote call initialized on \(process)")
                     self.rcLastError = nil
                     self.rcrunning = false
-                    self.rcready = true
+                    self.setRcReady(true)
                 } else {
                     self.logmsg("remote call init failed on \(process)")
                     let error = RemoteCall.lastInitError()
@@ -1343,45 +1514,58 @@ final class laramgr: ObservableObject {
             }
         }
     }
-    
+
     func rcinitDaemon(serviceName: String, framework: String? = nil, process: String, migbypass: Bool = false, completion: ((RemoteCall?) -> Void)? = nil) {
-        guard dsready, let sbProc else {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.rcinitDaemon(serviceName: serviceName, framework: framework, process: process,
+                                   migbypass: migbypass, completion: completion)
+            }
+            return
+        }
+        guard dsready, let sb = sbProc, sb.isTargetAlive, !sb.isBroken else {
             completion?(nil)
             return
         }
-        
+
         rcrunning = true
         logmsg("initializing remote call on \(process)...")
-        
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if process.withCString({ proc_find_by_name($0) == 0 }) {
-                wake_up_daemon(sbProc, serviceName, framework)
+                USBDebugServer.shared.withRCOperationLock {
+                    wake_up_daemon(sb, serviceName, framework)
+                }
                 sleep(1) // give the daemon some time to start up
             }
-            
+
             let proc = RemoteCall(process: process, useMigFilterBypass: migbypass)
             completion?(proc)
-            
             DispatchQueue.main.async {
-                guard let self = self else { return }
                 let success = proc != nil
-                if success {
-                    self.logmsg("remote call initialized on \(process)")
-                    self.rcrunning = false
-                } else {
-                    let error = RemoteCall.lastInitError()
-                    if let error, !error.isEmpty {
-                        self.logmsg("remote call init failed on \(process): \(error)")
+                if let self {
+                    if success {
+                        self.logmsg("remote call initialized on \(process)")
                     } else {
-                        self.logmsg("remote call init failed on \(process)")
+                        let error = RemoteCall.lastInitError()
+                        self.rcLastError = error
+                        if let error, !error.isEmpty {
+                            self.logmsg("remote call init failed on \(process): \(error)")
+                        } else {
+                            self.logmsg("remote call init failed on \(process)")
+                        }
                     }
                     self.rcrunning = false
                 }
             }
         }
     }
-    
+
     func rcdestroy(completion: (() -> Void)? = nil) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.rcdestroy(completion: completion) }
+            return
+        }
         guard rcready || sbProc != nil || ytProc != nil else {
             completion?()
             return
@@ -1389,7 +1573,7 @@ final class laramgr: ObservableObject {
         logmsg("destroying remote call session...")
         bumpLifecycleGeneration()
         ch_remote_begin_drain()
-        rcready = false
+        setRcReady(false)
         let proc = sbProc
         let yt = ytProc
         sbProc = nil
@@ -1398,8 +1582,10 @@ final class laramgr: ObservableObject {
             ch_remote_wait_drain()
             let preserveTheme = (proc != nil && !proc!.isBroken && proc!.isTargetAlive)
             cy_clear_external_proc_preserving_theme(preserveTheme)
-            proc?.destroy()
-            yt?.destroy()
+            USBDebugServer.shared.withRCOperationLock {
+                proc?.destroy()
+                yt?.destroy()
+            }
             DispatchQueue.main.async {
                 self?.logmsg("remote call session destroyed")
                 completion?()

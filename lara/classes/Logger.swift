@@ -410,6 +410,24 @@ class Logger: ObservableObject {
         // explicit fsync now happens only on background/stop.
         fileLock.lock()
         defer { fileLock.unlock() }
+        rotateLogFileIfNeededLocked()
         try? logfilehandle?.write(contentsOf: data)
+    }
+
+    /// Rotate the on-disk log while running in daemon mode (startup rotation
+    /// alone lets a long-lived background app grow lara.log without bound).
+    private func rotateLogFileIfNeededLocked() {
+        guard let handle = logfilehandle, let url = logfileurl else { return }
+        let currentSize = (try? handle.offset()) ?? 0
+        guard currentSize > 4_000_000 else { return }
+        try? handle.close()
+        let prev = url.deletingLastPathComponent().appendingPathComponent("lara-prev.log")
+        try? FileManager.default.removeItem(at: prev)
+        try? FileManager.default.moveItem(at: url, to: prev)
+        FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [
+            FileAttributeKey.protectionKey: FileProtectionType.none
+        ])
+        logfilehandle = try? FileHandle(forWritingTo: url)
+        try? logfilehandle?.seekToEnd()
     }
 }

@@ -14,6 +14,7 @@ import Combine
 import Security
 import UIKit
 import CoreFoundation
+import Darwin
 
 final class UIAutomationSessionManager: ObservableObject {
     static let shared = UIAutomationSessionManager()
@@ -32,6 +33,8 @@ final class UIAutomationSessionManager: ObservableObject {
     private static let originalIdleKey = "lara.daemon.screenPower.originalIdleSleep"
     private static let hadAutoDimKey = "lara.daemon.screenPower.hadAutoDim"
     private static let originalAutoDimKey = "lara.daemon.screenPower.originalAutoDim"
+    private static let hadPaddingKey = "lara.daemon.screenPower.hadPadding"
+    private static let paddingPlistKey = "laraPrefsPadding"
 
     private struct Session {
         let id: String
@@ -39,6 +42,14 @@ final class UIAutomationSessionManager: ObservableObject {
         let createdAt: Date
         var lastActivityAt: Date
         var expiresAt: Date
+    }
+
+    private struct SavedScreenPower {
+        let hadIdle: Bool
+        let originalIdle: Any?
+        let hadAutoDim: Bool
+        let originalAutoDim: Any?
+        let hadPadding: Bool
     }
 
     struct BeginResult {
@@ -54,6 +65,7 @@ final class UIAutomationSessionManager: ObservableObject {
         case randomFailure
         case invalidSession
         case invalidTTL
+        case permissionDenied
     }
 
     @Published private(set) var hasActiveSession = false
@@ -67,7 +79,17 @@ final class UIAutomationSessionManager: ObservableObject {
 
     private let stateQueue = DispatchQueue(label: "com.roooot.lara.uiautomation.session")
     private let prefsQueue = DispatchQueue(label: "com.roooot.lara.uiautomation.screenpower")
+    private let timerQueue = DispatchQueue(label: "com.roooot.lara.uiautomation.timer")
+    // Serializes session transitions (begin/end/disable/expire) and in-flight
+    // action barriers without ever holding stateQueue while waiting.
+    private let transitionLock = NSRecursiveLock()
+    private let opCondition = NSCondition()
+    private var inFlightOperations = 0
+    private let idleTimerLock = NSLock()
+    private var idleTimerGeneration: UInt64 = 0
+    private var idleTimerDesired = false
     private var activeSession: Session?
+    private var operationEpoch: UInt64 = 0
     private var timer: DispatchSourceTimer?
     private var prefsApplied = false
     private var prefsError: String?
@@ -95,16 +117,21 @@ final class UIAutomationSessionManager: ObservableObject {
         ) { [weak self] _ in
             self?.handleWillTerminate()
         }
+        // Do not decide here whether to end the UI session on background:
+        // LaraDaemon owns the one-shot keepalive re-arm decision so a
+        // background observer cannot tear the lease down before handlebg
+        // re-arms keepalive.
         NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            if !LaraDaemon.shared.isKeepingProcessAlive {
-                self.endAll(reason: "app backgrounded without keep-alive")
-            }
+        ) { _ in
+            LaraDaemon.shared.handleBackgroundNotification()
         }
+    }
+
+    private var journalURL: URL {
+        USBDebugPaths.documentsDirectory.appendingPathComponent("lara_ui_screenpower_journal.plist")
     }
 
     // MARK: - Public API
@@ -119,10 +146,12 @@ final class UIAutomationSessionManager: ObservableObject {
             print("[ui-session] SecRandomCopyBytes failed; refusing to create session")
             return .failure(.randomFailure)
         }
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
         let now = Date()
         return stateQueue.sync {
             guard LaraDaemon.isUIAutomationEnabled else {
-                return .failure(.invalidSession)
+                return .failure(.permissionDenied)
             }
             let session = Session(
                 id: sessionId,
@@ -131,6 +160,7 @@ final class UIAutomationSessionManager: ObservableObject {
                 lastActivityAt: now,
                 expiresAt: now.addingTimeInterval(ttlSeconds)
             )
+            operationEpoch &+= 1
             activeSession = session
             UserDefaults.standard.set(true, forKey: Self.markerKey)
             scheduleTimerLocked(for: session.expiresAt)
@@ -150,127 +180,298 @@ final class UIAutomationSessionManager: ObservableObject {
     }
 
     /// Ends the active session. If sessionId is nil, any active session is ended.
-    /// Returns true if an active session was ended; false is an idempotent no-op.
+    /// Waits for any in-flight UI/app action so no action can execute after
+    /// disable/end returns. Returns true if an active session was ended.
     func end(sessionId: String? = nil) -> Result<Bool, SessionError> {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        return endLocked(sessionId: sessionId)
+    }
+
+    private func endLocked(sessionId: String?) -> Result<Bool, SessionError> {
+        var failure: SessionError?
+        var ended = false
+        var needRestore = false
         stateQueue.sync {
             let defaults = UserDefaults.standard
-            expireIfNeededLocked(reason: "expired")
-            if let session = activeSession {
-                if let sessionId, session.id != sessionId {
-                    return .failure(.invalidSession)
-                }
+            if let session = activeSession, Date() >= session.expiresAt {
                 activeSession = nil
+                operationEpoch &+= 1
                 cancelTimerLocked()
                 defaults.removeObject(forKey: Self.markerKey)
-                restoreScreenPowerLocked()
+                print("[ui-session] expired id=\(session.id) reason=expired")
+                needRestore = true
                 publishLocked()
+            } else if let session = activeSession {
+                if let sessionId, session.id != sessionId {
+                    failure = .invalidSession
+                    return
+                }
+                activeSession = nil
+                operationEpoch &+= 1
+                cancelTimerLocked()
+                defaults.removeObject(forKey: Self.markerKey)
                 print("[ui-session] ended id=\(session.id)")
                 fflush(stdout)
-                return .success(true)
-            }
-            defaults.removeObject(forKey: Self.markerKey)
-            if defaults.bool(forKey: Self.savedKey) {
-                restoreScreenPowerLocked()
+                ended = true
+                needRestore = true
                 publishLocked()
+            } else {
+                defaults.removeObject(forKey: Self.markerKey)
+                if hasSavedScreenPowerLocked() {
+                    needRestore = true
+                    publishLocked()
+                }
             }
-            return .success(false)
         }
+        if let failure { return .failure(failure) }
+        if needRestore {
+            restoreAfterInvalidation()
+        }
+        return .success(ended)
     }
 
     func endAll(reason: String) {
         _ = reason
-        // If no session was active but a restore was pending, end() already retried it.
-        _ = end(sessionId: nil)
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        _ = endLocked(sessionId: nil)
+    }
+
+    /// Atomically persists the UI automation toggle with the session
+    /// transition so begin() and disable cannot race.
+    func setAutomationEnabled(_ newValue: Bool) {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        if newValue {
+            stateQueue.sync {
+                UserDefaults.standard.set(true, forKey: LaraDaemon.uiAutomationKey)
+            }
+            return
+        }
+        var needRestore = false
+        stateQueue.sync {
+            UserDefaults.standard.set(false, forKey: LaraDaemon.uiAutomationKey)
+            let defaults = UserDefaults.standard
+            operationEpoch &+= 1
+            if let session = activeSession {
+                activeSession = nil
+                cancelTimerLocked()
+                defaults.removeObject(forKey: Self.markerKey)
+                print("[ui-session] ended id=\(session.id) reason=automation disabled")
+                fflush(stdout)
+                needRestore = true
+            } else {
+                defaults.removeObject(forKey: Self.markerKey)
+                if hasSavedScreenPowerLocked() { needRestore = true }
+            }
+            publishLocked()
+        }
+        if needRestore {
+            restoreAfterInvalidation()
+        }
     }
 
     func isSessionValid(sessionId: String) -> Bool {
         stateQueue.sync {
-            expireIfNeededLocked(reason: "expired")
             guard let session = activeSession else { return false }
             return session.id == sessionId && Date() < session.expiresAt
         }
     }
 
+    /// Validates + renews the lease without an in-flight action barrier.
     func validateAndTouch(sessionId: String) -> Bool {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        var expired = false
+        var valid = false
         stateQueue.sync {
-            if activeSession == nil {
-                return false
-            }
-            expireIfNeededLocked(reason: "expired")
-            guard var session = activeSession else { return false }
-            guard session.id == sessionId else { return false }
+            expired = invalidateExpiredLocked(reason: "expired")
+            guard !expired, LaraDaemon.isUIAutomationEnabled else { return }
+            guard var session = activeSession, session.id == sessionId else { return }
             let now = Date()
             session.lastActivityAt = now
             session.expiresAt = now.addingTimeInterval(session.ttlSeconds)
             activeSession = session
             scheduleTimerLocked(for: session.expiresAt)
-            if !prefsApplied || prefsError != nil || !UserDefaults.standard.bool(forKey: Self.savedKey) {
+            if !prefsApplied || prefsError != nil || !hasSavedScreenPowerLocked() {
                 applyScreenPowerLocked()
             }
             publishLocked()
-            return true
+            valid = true
+        }
+        if expired {
+            restoreAfterInvalidation()
+        }
+        return valid
+    }
+
+    /// Validates + renews the lease and marks an action in flight. Returns an
+    /// operation token that must be paired with endOperation(); nil on failure.
+    func beginOperation(sessionId: String) -> UInt64? {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        var expired = false
+        var token: UInt64?
+        stateQueue.sync {
+            expired = invalidateExpiredLocked(reason: "expired")
+            guard !expired, LaraDaemon.isUIAutomationEnabled else { return }
+            guard var session = activeSession, session.id == sessionId else { return }
+            let now = Date()
+            session.lastActivityAt = now
+            session.expiresAt = now.addingTimeInterval(session.ttlSeconds)
+            activeSession = session
+            scheduleTimerLocked(for: session.expiresAt)
+            if !prefsApplied || prefsError != nil || !hasSavedScreenPowerLocked() {
+                applyScreenPowerLocked()
+            }
+            opCondition.lock()
+            inFlightOperations += 1
+            opCondition.unlock()
+            publishLocked()
+            token = operationEpoch
+        }
+        if expired {
+            restoreAfterInvalidation()
+        }
+        return token
+    }
+
+    func isOperationValid(_ token: UInt64) -> Bool {
+        stateQueue.sync {
+            return activeSession != nil && operationEpoch == token && LaraDaemon.isUIAutomationEnabled
+        }
+    }
+
+    func endOperation() {
+        opCondition.lock()
+        if inFlightOperations > 0 { inFlightOperations -= 1 }
+        opCondition.broadcast()
+        opCondition.unlock()
+    }
+
+    private func waitForOperations() {
+        opCondition.lock()
+        while inFlightOperations > 0 {
+            opCondition.wait()
+        }
+        opCondition.unlock()
+    }
+
+    /// Wait for in-flight actions and restore screen power once, without
+    /// deadlocking the main thread (an action may need to dispatch_sync to main).
+    /// Main-thread callers schedule the barrier on a background queue after the
+    /// session has already been invalidated and the pref/state updated.
+    private func restoreAfterInvalidation() {
+        let work = { [weak self] in
+            guard let self else { return }
+            self.transitionLock.lock()
+            defer { self.transitionLock.unlock() }
+            self.waitForOperations()
+            self.stateQueue.sync {
+                if self.activeSession == nil {
+                    self.restoreScreenPowerLocked()
+                    self.publishLocked()
+                }
+            }
+        }
+        if Thread.isMainThread {
+            DispatchQueue.global(qos: .utility).async(execute: work)
+        } else {
+            work()
         }
     }
 
     func recoverLeftoverIfNeeded() {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        var hadMarker = false
+        var needRestore = false
         stateQueue.sync {
             let defaults = UserDefaults.standard
-            let hadMarker = defaults.bool(forKey: Self.markerKey)
+            hadMarker = defaults.bool(forKey: Self.markerKey)
             if hadMarker {
                 defaults.removeObject(forKey: Self.markerKey)
                 print("[ui-session] cleared leftover session marker from previous launch")
             }
-            if defaults.bool(forKey: Self.savedKey) {
+            needRestore = hasSavedScreenPowerLocked()
+        }
+        if needRestore {
+            waitForOperations()
+            stateQueue.sync {
                 restoreScreenPowerLocked()
                 publishLocked()
-            } else if hadMarker {
-                setIdleTimerDisabled(false)
             }
+        } else if hadMarker {
+            setIdleTimerDisabled(false)
         }
     }
 
     func retryPendingIfNeeded() {
+        // Combine/notifications fire on main; do the preference work off-main.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.retryPendingSync()
+        }
+    }
+
+    private func retryPendingSync() {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        var expired = false
+        var needRestore = false
+        var appliedChanged = false
         stateQueue.sync {
-            expireIfNeededLocked(reason: "expired")
-            let saved = UserDefaults.standard.bool(forKey: Self.savedKey)
-            if activeSession != nil {
-                if !prefsApplied || prefsError != nil || !saved {
+            expired = invalidateExpiredLocked(reason: "expired")
+            if activeSession != nil, !expired {
+                if !prefsApplied || prefsError != nil || !hasSavedScreenPowerLocked() {
                     applyScreenPowerLocked()
-                    publishLocked()
+                    appliedChanged = true
                 }
-            } else if saved {
-                restoreScreenPowerLocked()
-                publishLocked()
+            } else if expired || hasSavedScreenPowerLocked() {
+                needRestore = true
             }
+            if expired || appliedChanged { publishLocked() }
+        }
+        if needRestore {
+            restoreAfterInvalidation()
         }
     }
 
     func handleAutomationDisabled() {
-        // end() also retries a pending restore when no session is active.
-        _ = end(sessionId: nil)
+        endAll(reason: "UI automation disabled")
     }
 
     func handleWillTerminate() {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
         stateQueue.sync {
             if activeSession != nil {
                 activeSession = nil
+                operationEpoch &+= 1
                 cancelTimerLocked()
                 UserDefaults.standard.removeObject(forKey: Self.markerKey)
-                restoreScreenPowerLocked()
-                publishLocked()
-            } else if UserDefaults.standard.bool(forKey: Self.savedKey) {
-                restoreScreenPowerLocked()
-                publishLocked()
             }
+            restoreScreenPowerLocked()
+            publishLocked()
         }
     }
 
     func statusObject() -> [String: Any] {
-        stateQueue.sync {
-            expireIfNeededLocked(reason: "expired")
+        var expired = false
+        var expiredId: String?
+        let out: [String: Any] = stateQueue.sync {
+            if let session = activeSession, Date() >= session.expiresAt {
+                expired = true
+                expiredId = session.id
+                activeSession = nil
+                operationEpoch &+= 1
+                cancelTimerLocked()
+                UserDefaults.standard.removeObject(forKey: Self.markerKey)
+                publishLocked()
+            }
             let now = Date()
             let defaults = UserDefaults.standard
-            var out: [String: Any] = [
+            var result: [String: Any] = [
                 "active": activeSession != nil,
                 "defaultTtlSeconds": Self.defaultTTL,
                 "minTtlSeconds": Self.minTTL,
@@ -278,24 +479,45 @@ final class UIAutomationSessionManager: ObservableObject {
                 "ttlSeconds": activeSession?.ttlSeconds ?? Self.defaultTTL,
                 "screenPower": [
                     "applied": prefsApplied,
-                    "restorePending": defaults.bool(forKey: Self.savedKey),
+                    "restorePending": hasSavedScreenPowerLocked(),
                     "error": prefsError.map { $0 as Any } ?? NSNull(),
                     "keys": Self.screenAwakeKeys,
                 ] as [String: Any],
             ]
             if let session = activeSession {
-                out["sessionId"] = session.id
-                out["expiresAt"] = Self.isoString(session.expiresAt)
-                out["lastActivityAt"] = Self.isoString(session.lastActivityAt)
-                out["remainingSeconds"] = max(0, session.expiresAt.timeIntervalSince(now))
+                result["sessionId"] = session.id
+                result["expiresAt"] = Self.isoString(session.expiresAt)
+                result["lastActivityAt"] = Self.isoString(session.lastActivityAt)
+                result["remainingSeconds"] = max(0, session.expiresAt.timeIntervalSince(now))
             } else {
-                out["sessionId"] = NSNull()
-                out["expiresAt"] = NSNull()
-                out["lastActivityAt"] = NSNull()
-                out["remainingSeconds"] = 0
+                result["sessionId"] = NSNull()
+                result["expiresAt"] = NSNull()
+                result["lastActivityAt"] = NSNull()
+                result["remainingSeconds"] = 0
             }
-            return out
+            // Keep UserDefaults referenced so restorePending stays in sync.
+            _ = defaults
+            return result
         }
+        if expired {
+            if let expiredId {
+                print("[ui-session] expired id=\(expiredId) reason=status")
+                fflush(stdout)
+            }
+            // Never perform VFS preference writes synchronously from a status
+            // query (especially when called on main through daemon.status).
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self else { return }
+                self.transitionLock.lock()
+                defer { self.transitionLock.unlock() }
+                self.waitForOperations()
+                self.stateQueue.sync {
+                    self.restoreScreenPowerLocked()
+                    self.publishLocked()
+                }
+            }
+        }
+        return out
     }
 
     // MARK: - Lease timer / state (stateQueue)
@@ -303,10 +525,10 @@ final class UIAutomationSessionManager: ObservableObject {
     private func scheduleTimerLocked(for date: Date) {
         cancelTimerLocked()
         let delay = max(0, date.timeIntervalSinceNow)
-        let source = DispatchSource.makeTimerSource(queue: stateQueue)
+        let source = DispatchSource.makeTimerSource(queue: timerQueue)
         source.schedule(deadline: .now() + delay, repeating: .never, leeway: .milliseconds(50))
         source.setEventHandler { [weak self] in
-            self?.expireIfNeededLocked(reason: "expired")
+            self?.timerFired()
         }
         timer = source
         source.resume()
@@ -317,19 +539,40 @@ final class UIAutomationSessionManager: ObservableObject {
         timer = nil
     }
 
-    private func expireIfNeededLocked(reason: String) {
-        guard let session = activeSession else { return }
-        if Date() < session.expiresAt {
-            scheduleTimerLocked(for: session.expiresAt)
-            return
+    private func timerFired() {
+        transitionLock.lock()
+        defer { transitionLock.unlock() }
+        var expired = false
+        stateQueue.sync {
+            guard let session = activeSession else { return }
+            if Date() < session.expiresAt {
+                scheduleTimerLocked(for: session.expiresAt)
+                return
+            }
+            activeSession = nil
+            operationEpoch &+= 1
+            cancelTimerLocked()
+            UserDefaults.standard.removeObject(forKey: Self.markerKey)
+            print("[ui-session] expired id=\(session.id) reason=expired")
+            fflush(stdout)
+            expired = true
+            publishLocked()
         }
+        if expired {
+            restoreAfterInvalidation()
+        }
+    }
+
+    @discardableResult
+    private func invalidateExpiredLocked(reason: String) -> Bool {
+        guard let session = activeSession, Date() >= session.expiresAt else { return false }
         activeSession = nil
+        operationEpoch &+= 1
         cancelTimerLocked()
         UserDefaults.standard.removeObject(forKey: Self.markerKey)
-        restoreScreenPowerLocked()
-        publishLocked()
         print("[ui-session] expired id=\(session.id) reason=\(reason)")
         fflush(stdout)
+        return true
     }
 
     private func publishLocked() {
@@ -340,7 +583,7 @@ final class UIAutomationSessionManager: ObservableObject {
         let ttl = activeSession?.ttlSeconds ?? Self.defaultTTL
         let applied = prefsApplied
         let error = prefsError
-        let restorePending = UserDefaults.standard.bool(forKey: Self.savedKey)
+        let restorePending = hasSavedScreenPowerLocked()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if self.hasActiveSession != active { self.hasActiveSession = active }
@@ -371,8 +614,8 @@ final class UIAutomationSessionManager: ObservableObject {
         PreferenceStore.shared.flushPreferencesDaemon(for: .springboard)
         let path = PrefDomain.springboard.path
         var data = FileManager.default.contents(atPath: path)
-        if data == nil, mgr.vfsready {
-            data = mgr.vfsread(path: path)
+        if data == nil, mgr.stateSnapshot().vfsready {
+            data = mgr.vfsread(path: path, maxSize: USBDebugLimits.maxFileReadBytes)
         }
         guard let data,
               let parsed = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
@@ -385,17 +628,135 @@ final class UIAutomationSessionManager: ObservableObject {
     private func plistBool(_ value: Any?) -> Bool? {
         guard let value else { return nil }
         if let n = value as? NSNumber {
-            if CFGetTypeID(n) == CFBooleanGetTypeID() {
-                return n.boolValue
-            }
-            return n.boolValue
+            return CFGetTypeID(n) == CFBooleanGetTypeID() ? n.boolValue : nil
         }
         if let b = value as? Bool { return b }
         return nil
     }
 
-    private func applyScreenPowerLocked() {
+    private func encodeOriginal(_ value: Any?) -> Data? {
+        guard let value else { return nil }
+        return try? PropertyListSerialization.data(fromPropertyList: ["v": value],
+                                                   format: .binary, options: 0)
+    }
+
+    private func decodeOriginal(_ data: Data?) -> Any? {
+        guard let data,
+              let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let dict = obj as? [String: Any] else { return nil }
+        return dict["v"]
+    }
+
+    private func persistSavedDefaultsLocked(_ saved: SavedScreenPower) {
         let defaults = UserDefaults.standard
+        defaults.set(true, forKey: Self.savedKey)
+        defaults.set(saved.hadIdle, forKey: Self.hadIdleKey)
+        if saved.hadIdle, let data = encodeOriginal(saved.originalIdle) {
+            defaults.set(data, forKey: Self.originalIdleKey)
+        } else {
+            defaults.removeObject(forKey: Self.originalIdleKey)
+        }
+        defaults.set(saved.hadAutoDim, forKey: Self.hadAutoDimKey)
+        if saved.hadAutoDim, let data = encodeOriginal(saved.originalAutoDim) {
+            defaults.set(data, forKey: Self.originalAutoDimKey)
+        } else {
+            defaults.removeObject(forKey: Self.originalAutoDimKey)
+        }
+        defaults.set(saved.hadPadding, forKey: Self.hadPaddingKey)
+    }
+
+    private func clearSavedDefaultsLocked() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: Self.savedKey)
+        defaults.removeObject(forKey: Self.hadIdleKey)
+        defaults.removeObject(forKey: Self.originalIdleKey)
+        defaults.removeObject(forKey: Self.hadAutoDimKey)
+        defaults.removeObject(forKey: Self.originalAutoDimKey)
+        defaults.removeObject(forKey: Self.hadPaddingKey)
+    }
+
+    private func writeJournalLocked(_ saved: SavedScreenPower) -> Bool {
+        var dict: [String: Any] = [
+            "hadIdle": saved.hadIdle,
+            "hadAutoDim": saved.hadAutoDim,
+            "hadPadding": saved.hadPadding,
+        ]
+        if saved.hadIdle, let value = saved.originalIdle { dict["originalIdle"] = value }
+        if saved.hadAutoDim, let value = saved.originalAutoDim { dict["originalAutoDim"] = value }
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: dict,
+                                                             format: .binary, options: 0) else {
+            return false
+        }
+        let url = journalURL
+        do {
+            try data.write(to: url, options: .atomic)
+            let fd = open(url.path, O_RDONLY)
+            if fd >= 0 {
+                fsync(fd)
+                close(fd)
+            }
+            let dirfd = open(url.deletingLastPathComponent().path, O_RDONLY)
+            if dirfd >= 0 {
+                fsync(dirfd)
+                close(dirfd)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func loadJournalLocked() -> SavedScreenPower? {
+        guard let data = try? Data(contentsOf: journalURL),
+              let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let dict = obj as? [String: Any] else {
+            return nil
+        }
+        let hadIdle = (dict["hadIdle"] as? Bool) ?? false
+        let hadAutoDim = (dict["hadAutoDim"] as? Bool) ?? false
+        let hadPadding = (dict["hadPadding"] as? Bool) ?? false
+        return SavedScreenPower(
+            hadIdle: hadIdle,
+            originalIdle: hadIdle ? dict["originalIdle"] : nil,
+            hadAutoDim: hadAutoDim,
+            originalAutoDim: hadAutoDim ? dict["originalAutoDim"] : nil,
+            hadPadding: hadPadding
+        )
+    }
+
+    private func clearJournalLocked() {
+        try? FileManager.default.removeItem(at: journalURL)
+    }
+
+    private func loadSavedScreenPowerLocked() -> SavedScreenPower? {
+        if let journal = loadJournalLocked() { return journal }
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: Self.savedKey) else { return nil }
+        let hadIdle = defaults.bool(forKey: Self.hadIdleKey)
+        let hadAutoDim = defaults.bool(forKey: Self.hadAutoDimKey)
+        func original(_ key: String, had: Bool) -> Any? {
+            guard had else { return nil }
+            if let data = defaults.data(forKey: key) {
+                return decodeOriginal(data)
+            }
+            // Legacy builds stored just the boolean itself.
+            return defaults.bool(forKey: key)
+        }
+        return SavedScreenPower(
+            hadIdle: hadIdle,
+            originalIdle: original(Self.originalIdleKey, had: hadIdle),
+            hadAutoDim: hadAutoDim,
+            originalAutoDim: original(Self.originalAutoDimKey, had: hadAutoDim),
+            hadPadding: (defaults.object(forKey: Self.hadPaddingKey) as? Bool) ?? false
+        )
+    }
+
+    private func hasSavedScreenPowerLocked() -> Bool {
+        UserDefaults.standard.bool(forKey: Self.savedKey) ||
+            FileManager.default.fileExists(atPath: journalURL.path)
+    }
+
+    private func applyScreenPowerLocked() {
         prefsQueue.sync {
             let mgr = laramgr.shared
             guard let dict = readSpringBoardPrefs(mgr: mgr) else {
@@ -403,14 +764,23 @@ final class UIAutomationSessionManager: ObservableObject {
                 prefsError = "SpringBoard preferences unavailable (run Exploit/Initialize System or check VFS/SBX)"
                 return
             }
-            if !defaults.bool(forKey: Self.savedKey) {
+            if loadSavedScreenPowerLocked() == nil {
                 let idleExisting = dict[Self.idleSleepKey]
-                defaults.set(idleExisting != nil, forKey: Self.hadIdleKey)
-                defaults.set(plistBool(idleExisting) ?? false, forKey: Self.originalIdleKey)
                 let dimExisting = dict[Self.autoDimKey]
-                defaults.set(dimExisting != nil, forKey: Self.hadAutoDimKey)
-                defaults.set(plistBool(dimExisting) ?? false, forKey: Self.originalAutoDimKey)
-                defaults.set(true, forKey: Self.savedKey)
+                let saved = SavedScreenPower(
+                    hadIdle: idleExisting != nil,
+                    originalIdle: idleExisting,
+                    hadAutoDim: dimExisting != nil,
+                    originalAutoDim: dimExisting,
+                    hadPadding: dict[Self.paddingPlistKey] != nil
+                )
+                guard writeJournalLocked(saved) else {
+                    prefsApplied = false
+                    prefsError = "could not persist screen-power recovery journal; refusing to edit SpringBoard preferences"
+                    return
+                }
+                persistSavedDefaultsLocked(saved)
+                UserDefaults.standard.synchronize()
             }
             let idleOn = plistBool(dict[Self.idleSleepKey]) == true
             let dimOn = plistBool(dict[Self.autoDimKey]) == true
@@ -440,25 +810,21 @@ final class UIAutomationSessionManager: ObservableObject {
     }
 
     private func restoreScreenPowerLocked() {
-        let defaults = UserDefaults.standard
+        var restored = false
         prefsQueue.sync {
-            guard defaults.bool(forKey: Self.savedKey) else {
+            guard let saved = loadSavedScreenPowerLocked() else {
                 prefsApplied = false
                 prefsError = nil
                 return
             }
-            let hadIdle = defaults.bool(forKey: Self.hadIdleKey)
-            let originalIdle = defaults.bool(forKey: Self.originalIdleKey)
-            let hadAutoDim = defaults.bool(forKey: Self.hadAutoDimKey)
-            let originalAutoDim = defaults.bool(forKey: Self.originalAutoDimKey)
             var changes: [String: Any?] = [:]
-            if hadIdle {
-                changes[Self.idleSleepKey] = originalIdle
+            if saved.hadIdle, let value = saved.originalIdle {
+                changes[Self.idleSleepKey] = value
             } else {
                 changes.updateValue(nil, forKey: Self.idleSleepKey)
             }
-            if hadAutoDim {
-                changes[Self.autoDimKey] = originalAutoDim
+            if saved.hadAutoDim, let value = saved.originalAutoDim {
+                changes[Self.autoDimKey] = value
             } else {
                 changes.updateValue(nil, forKey: Self.autoDimKey)
             }
@@ -466,26 +832,40 @@ final class UIAutomationSessionManager: ObservableObject {
                 changes: changes,
                 to: .springboard,
                 mgr: laramgr.shared,
-                saveOriginals: false
+                saveOriginals: false,
+                stripPadding: !saved.hadPadding
             )
             if result.ok {
                 prefsApplied = false
                 prefsError = nil
-                defaults.removeObject(forKey: Self.savedKey)
-                defaults.removeObject(forKey: Self.hadIdleKey)
-                defaults.removeObject(forKey: Self.originalIdleKey)
-                defaults.removeObject(forKey: Self.hadAutoDimKey)
-                defaults.removeObject(forKey: Self.originalAutoDimKey)
+                clearSavedDefaultsLocked()
+                clearJournalLocked()
+                restored = true
             } else {
-                prefsApplied = true
+                // A failed restore must not claim applied=true or release the
+                // idle-timer guard while SpringBoard prefs may still be set.
                 prefsError = "screen-awake preference restore failed: \(result.message)"
             }
         }
-        setIdleTimerDisabled(false)
+        if restored || !hasSavedScreenPowerLocked() {
+            setIdleTimerDisabled(false)
+        } else {
+            setIdleTimerDisabled(true)
+        }
     }
 
     private func setIdleTimerDisabled(_ disabled: Bool) {
-        let apply = {
+        idleTimerLock.lock()
+        idleTimerGeneration &+= 1
+        let generation = idleTimerGeneration
+        idleTimerDesired = disabled
+        idleTimerLock.unlock()
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.idleTimerLock.lock()
+            let current = self.idleTimerGeneration == generation
+            self.idleTimerLock.unlock()
+            guard current else { return }
             UIApplication.shared.isIdleTimerDisabled = disabled
         }
         if Thread.isMainThread {

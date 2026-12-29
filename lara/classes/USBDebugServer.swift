@@ -23,7 +23,13 @@ final class USBDebugServer: ObservableObject {
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.roooot.lara.usbdebug", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<UInt8>()
+    private let rcDestroyQueue = DispatchQueue(label: "com.roooot.lara.usbdebug.rcdestroy", qos: .utility)
+    private let rcDestroyQueueKey = DispatchSpecificKey<UInt8>()
     private var activeConnections: [ObjectIdentifier: ConnectionState] = [:]
+    private var totalBufferedBytes = 0
+    private var listenerRetryAttempts = 0
+    private var listenerRetryScheduled = false
     private let confirmLock = NSLock()
     private var pendingConfirms: [String: PendingConfirm] = [:]
     // vnodebychdir() calls chdir() (process-global); serialize kernel stat lookups.
@@ -33,9 +39,14 @@ final class USBDebugServer: ObservableObject {
     private let rcOpLock = NSLock()
     private var rcDaemonProc: RemoteCall?
     private var rcExtraSessions: [String: RemoteCall] = [:]
+    private var rcGeneration: UInt64 = 0
+    private var rcClosedForBackground = false
+    private var rcInitInProgress: Set<String> = []
+    private var rcSpringBoardInitInProgress = false
     private let scriptLock = NSLock()
     private let stateLock = NSLock()
     private var runningSnap = false
+    private var startingSnap = false
     private var lastErrorSnap: String?
     private var daemonOwnedSnap = false
     // Listener ownership: the UI/debug-server setting owns "user"; daemon mode
@@ -60,37 +71,59 @@ final class USBDebugServer: ObservableObject {
 
     private final class ConnectionState {
         var buffer = Data()
+        var head: RequestHead?
+        var timer: DispatchSourceTimer?
+        var connection: NWConnection?
+    }
+
+    private struct RequestHead {
+        let method: String
+        let target: String
+        let headers: [String: String]
+        let contentLength: Int
+        let bodyStart: Int
     }
 
     private init() {
+        queue.setSpecific(key: queueKey, value: 1)
+        rcDestroyQueue.setSpecific(key: rcDestroyQueueKey, value: 1)
         // Tear down the RemoteCall daemon session when the app leaves the foreground,
         // so a synthetic thread is not left parked in remotemanagementd. Only keep it
         // when daemon mode is genuinely keeping the process alive (audio healthy).
+        // Delegate to LaraDaemon so the shared background decision can re-arm keepalive
+        // before any destructive cleanup happens.
         NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
-                                               object: nil, queue: nil) { [weak self] _ in
-            if LaraDaemon.shared.isKeepingProcessAlive { return }
-            self?.destroyDaemonSession()
+                                               object: nil, queue: .main) { _ in
+            LaraDaemon.shared.handleBackgroundNotification()
         }
         NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification,
                                                object: nil, queue: nil) { [weak self] _ in
-            self?.destroyDaemonSessionsSerialized()
+            // Never block termination on rcOpLock; snapshot/destroy asynchronously.
+            self?.destroyDaemonSessionsNow()
         }
     }
 
-    func stateSnapshot() -> (running: Bool, lastError: String?, daemonOwned: Bool) {
+    func stateSnapshot() -> (running: Bool, starting: Bool, lastError: String?, daemonOwned: Bool) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (runningSnap, lastErrorSnap, daemonOwnedSnap)
+        return (runningSnap, startingSnap, lastErrorSnap, daemonOwnedSnap)
     }
 
     private func setRunningState(_ value: Bool) {
         stateLock.lock()
         runningSnap = value
+        if value { startingSnap = false }
         stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isRunning != value else { return }
             self.isRunning = value
         }
+    }
+
+    private func setStartingState(_ value: Bool) {
+        stateLock.lock()
+        startingSnap = value
+        stateLock.unlock()
     }
 
     private func setLastError(_ value: String?) {
@@ -113,9 +146,11 @@ final class USBDebugServer: ObservableObject {
         }
     }
 
-    private func takeDaemonSessions() -> [RemoteCall] {
+    private func takeDaemonSessions(markClosed: Bool = false) -> [RemoteCall] {
         rcSessionLock.lock()
         defer { rcSessionLock.unlock() }
+        rcGeneration &+= 1
+        if markClosed { rcClosedForBackground = true }
         var all: [RemoteCall] = []
         if let proc = rcDaemonProc { all.append(proc) }
         all.append(contentsOf: rcExtraSessions.values)
@@ -124,19 +159,58 @@ final class USBDebugServer: ObservableObject {
         return all
     }
 
+    private func performDaemonSessionsDestroy(markClosed: Bool = false) {
+        let all = takeDaemonSessions(markClosed: markClosed)
+        withRCOp {
+            for p in all { p.destroy() }
+        }
+        if !all.isEmpty {
+            print("[usbdebug] destroyed \(all.count) daemon RC session(s) on background/stop")
+        }
+    }
+
     private func destroyDaemonSession() {
-        let all = takeDaemonSessions()
-        guard !all.isEmpty else { return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self else {
-                for p in all { p.destroy() }
-                return
+        rcDestroyQueue.async { [weak self] in
+            self?.performDaemonSessionsDestroy()
+        }
+    }
+
+    private func destroyDaemonSessions(createdAfter existing: Set<ObjectIdentifier>) {
+        let remove: () -> [RemoteCall] = {
+            self.rcSessionLock.lock()
+            defer { self.rcSessionLock.unlock() }
+            var out: [RemoteCall] = []
+            if let proc = self.rcDaemonProc, !existing.contains(ObjectIdentifier(proc)) {
+                out.append(proc)
+                self.rcDaemonProc = nil
             }
+            for (name, proc) in self.rcExtraSessions where !existing.contains(ObjectIdentifier(proc)) {
+                out.append(proc)
+                self.rcExtraSessions.removeValue(forKey: name)
+            }
+            if !out.isEmpty { self.rcGeneration &+= 1 }
+            return out
+        }
+        let run = {
+            let all = remove()
             self.withRCOp {
                 for p in all { p.destroy() }
             }
-            print("[usbdebug] destroyed \(all.count) daemon RC session(s) on background/stop")
         }
+        if DispatchQueue.getSpecific(key: rcDestroyQueueKey) != nil {
+            run()
+        } else {
+            rcDestroyQueue.sync(execute: run)
+        }
+    }
+
+    private func daemonSessionIdentitySet() -> Set<ObjectIdentifier> {
+        rcSessionLock.lock()
+        defer { rcSessionLock.unlock() }
+        var ids = Set<ObjectIdentifier>()
+        if let proc = rcDaemonProc { ids.insert(ObjectIdentifier(proc)) }
+        for proc in rcExtraSessions.values { ids.insert(ObjectIdentifier(proc)) }
+        return ids
     }
 
     static func randomHex(_ byteCount: Int) -> String? {
@@ -165,7 +239,14 @@ final class USBDebugServer: ObservableObject {
             return UserDefaults.standard.string(forKey: USBDebugDefaults.tokenKey) ?? ""
         }
         UserDefaults.standard.set(token, forKey: USBDebugDefaults.tokenKey)
+        USBDebugServer.shared.clearPendingConfirms()
         return token
+    }
+
+    func clearPendingConfirms() {
+        confirmLock.lock()
+        pendingConfirms.removeAll()
+        confirmLock.unlock()
     }
 
     static func configuredPort() -> UInt16 {
@@ -177,22 +258,47 @@ final class USBDebugServer: ObservableObject {
         UserDefaults.standard.bool(forKey: USBDebugDefaults.lanKey)
     }
 
+    private func onQueueSync<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return body() }
+        return queue.sync(execute: body)
+    }
+
     func start(owner: String = USBDebugDefaults.userOwner) {
-        queue.async { self.startLocked(owner: owner) }
+        onQueueSync { self.startLocked(owner: owner) }
     }
 
     func stop(owner: String = USBDebugDefaults.userOwner) {
-        queue.async { self.stopLocked(owner: owner) }
+        onQueueSync { self.stopLocked(owner: owner) }
     }
 
-    func destroyDaemonSessionsNow() {
-        queue.async { self.destroyDaemonSession() }
+    func destroyDaemonSessionsNow(completion: (() -> Void)? = nil,
+                                  closeForBackground: Bool = true) {
+        rcDestroyQueue.async { [weak self] in
+            self?.performDaemonSessionsDestroy(markClosed: closeForBackground)
+            completion?()
+        }
+    }
+
+    /// Re-open the RemoteCall gate when the app returns to the foreground.
+    func noteForeground() {
+        rcSessionLock.lock()
+        rcClosedForBackground = false
+        rcSessionLock.unlock()
     }
 
     private func startLocked(owner: String) {
         activeOwners.insert(owner)
         setDaemonOwned(activeOwners.contains(USBDebugDefaults.daemonOwner))
-        if listener != nil { return }
+        if listener != nil {
+            setStartingState(!stateSnapshot().running)
+            return
+        }
+        listenerRetryAttempts = 0
+        createListenerLocked()
+    }
+
+    private func createListenerLocked() {
+        guard listener == nil else { return }
         let port = NWEndpoint.Port(rawValue: USBDebugServer.configuredPort())
             ?? NWEndpoint.Port(rawValue: USBDebugDefaults.port)!
         let params = NWParameters.tcp
@@ -209,21 +315,36 @@ final class USBDebugServer: ObservableObject {
                 listener = try NWListener(using: params)
             }
             self.listener = listener
-            listener.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
+            setStartingState(true)
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self, let listener, self.listener === listener else { return }
                 switch state {
                 case .ready:
+                    self.listenerRetryAttempts = 0
                     self.setRunningState(true)
                     self.setLastError(nil)
                     print("[usbdebug] listening on \(USBDebugServer.allowLAN() ? "0.0.0.0" : "127.0.0.1"):\(port.rawValue)")
+                case .waiting(let err):
+                    self.setRunningState(false)
+                    self.setStartingState(false)
+                    self.setLastError("listener waiting: \(err.localizedDescription)")
+                    print("[usbdebug] listener waiting: \(err)")
                 case .failed(let err):
-                    self.listener?.cancel()
-                    self.listener = nil
-                    self.activeOwners.removeAll()
-                    self.setDaemonOwned(false)
+                    listener.cancel()
+                    if self.listener === listener { self.listener = nil }
+                    self.setStartingState(false)
                     self.setRunningState(false)
                     self.setLastError(err.localizedDescription)
+                    self.clearPendingConfirms()
+                    self.closeAllConnectionsLocked()
                     print("[usbdebug] listener failed: \(err)")
+                    self.scheduleListenerRetryIfNeededLocked()
+                case .cancelled:
+                    if self.listener === listener {
+                        self.listener = nil
+                        self.setStartingState(false)
+                        self.setRunningState(false)
+                    }
                 default:
                     break
                 }
@@ -233,11 +354,24 @@ final class USBDebugServer: ObservableObject {
             }
             listener.start(queue: queue)
         } catch {
-            activeOwners.removeAll()
-            setDaemonOwned(false)
+            setStartingState(false)
             setRunningState(false)
             setLastError(error.localizedDescription)
             print("[usbdebug] could not create listener: \(error)")
+            scheduleListenerRetryIfNeededLocked()
+        }
+    }
+
+    private func scheduleListenerRetryIfNeededLocked() {
+        guard !activeOwners.isEmpty, listener == nil, !listenerRetryScheduled else { return }
+        guard listenerRetryAttempts < 3 else { return }
+        listenerRetryAttempts += 1
+        listenerRetryScheduled = true
+        queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self else { return }
+            self.listenerRetryScheduled = false
+            guard !self.activeOwners.isEmpty, self.listener == nil else { return }
+            self.createListenerLocked()
         }
     }
 
@@ -245,11 +379,47 @@ final class USBDebugServer: ObservableObject {
         activeOwners.remove(owner)
         setDaemonOwned(activeOwners.contains(USBDebugDefaults.daemonOwner))
         guard activeOwners.isEmpty else { return }
+        listenerRetryScheduled = false
+        listenerRetryAttempts = 0
+        listener?.stateUpdateHandler = nil
         listener?.cancel()
         listener = nil
+        setStartingState(false)
         setRunningState(false)
         setLastError(nil)
+        clearPendingConfirms()
+        closeAllConnectionsLocked()
         destroyDaemonSession()
+    }
+
+    private func cancelConnectionTimer(_ state: ConnectionState) {
+        state.timer?.cancel()
+        state.timer = nil
+    }
+
+    private func clearConnectionBufferLocked(_ state: ConnectionState) {
+        let n = state.buffer.count
+        if n > 0 {
+            totalBufferedBytes = max(0, totalBufferedBytes - n)
+            state.buffer.removeAll(keepingCapacity: false)
+        }
+    }
+
+    private func removeConnectionLocked(_ id: ObjectIdentifier) {
+        if let state = activeConnections.removeValue(forKey: id) {
+            cancelConnectionTimer(state)
+            clearConnectionBufferLocked(state)
+        }
+    }
+
+    private func closeAllConnectionsLocked() {
+        for (_, state) in activeConnections {
+            cancelConnectionTimer(state)
+            clearConnectionBufferLocked(state)
+            state.connection?.cancel()
+        }
+        totalBufferedBytes = 0
+        activeConnections.removeAll()
     }
 
     private func handle(_ connection: NWConnection) {
@@ -260,11 +430,21 @@ final class USBDebugServer: ObservableObject {
         }
         let id = ObjectIdentifier(connection)
         let state = ConnectionState()
+        state.connection = connection
         activeConnections[id] = state
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + USBDebugLimits.connectionTimeout, repeating: .never)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.cancelConnectionTimer(state)
+            self.sendAndClose(connection, status: "408 Request Timeout")
+        }
+        state.timer = timer
+        timer.resume()
         connection.stateUpdateHandler = { [weak self] newState in
             switch newState {
             case .cancelled, .failed(_):
-                self?.activeConnections.removeValue(forKey: id)
+                self?.removeConnectionLocked(id)
             default:
                 break
             }
@@ -275,41 +455,162 @@ final class USBDebugServer: ObservableObject {
 
     private enum ParseResult {
         case incomplete
-        case request(Request)
+        case request(RequestHead)
         case error(Int, String, String)
+        case jsonError(Int, String, [String: Any])
     }
 
     private static let headerTerminator = Data("\r\n\r\n".utf8)
+
+    private func parseHead(_ buffer: Data) -> ParseResult {
+        guard let headerEnd = buffer.range(of: USBDebugServer.headerTerminator) else { return .incomplete }
+        if headerEnd.lowerBound > USBDebugLimits.maxHeaderBytes {
+            return .error(431, "Request Header Fields Too Large", "Headers exceed 64 KiB")
+        }
+        let headerData = buffer.subdata(in: 0..<headerEnd.lowerBound)
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
+            return .error(400, "Bad Request", "Headers are not valid UTF-8")
+        }
+        var lines = headerText.components(separatedBy: "\r\n")
+        guard let first = lines.first, !first.isEmpty else {
+            return .error(400, "Bad Request", "Missing request line")
+        }
+        lines.removeFirst()
+        let parts = first.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard parts.count >= 2 else {
+            return .error(400, "Bad Request", "Malformed request line")
+        }
+        let method = String(parts[0]).uppercased()
+        let target = String(parts[1])
+        guard !target.isEmpty else {
+            return .error(400, "Bad Request", "Missing request target")
+        }
+        var headers: [String: String] = [:]
+        for line in lines {
+            guard let colon = line.firstIndex(of: ":") else {
+                return .error(400, "Bad Request", "Malformed header line")
+            }
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+            guard !key.isEmpty else {
+                return .error(400, "Bad Request", "Empty header name")
+            }
+            if headers[key] != nil {
+                return .error(400, "Bad Request", "Duplicate header field: \(key)")
+            }
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            headers[key] = value
+        }
+        if let transferEncoding = headers["transfer-encoding"], !transferEncoding.isEmpty {
+            return .error(400, "Bad Request", "Transfer-Encoding is not supported")
+        }
+        // Authenticate from headers before accepting/buffering any body.
+        guard authorized(headers: headers) else {
+            return .error(401, "Unauthorized", "Missing or invalid X-Lara-Token. Check Settings → USB / Remote Debug.")
+        }
+        var contentLength = 0
+        if let rawLength = headers["content-length"] {
+            guard let parsedLength = Int(rawLength), parsedLength >= 0 else {
+                return .error(400, "Bad Request", "Invalid Content-Length")
+            }
+            contentLength = parsedLength
+        }
+        let targetPath = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+        let bodyCap = targetPath == "/v1/rpc" ? USBDebugLimits.maxRPCBodyBytes : USBDebugLimits.maxBodyBytes
+        guard contentLength <= bodyCap else {
+            if targetPath == "/v1/rpc" {
+                let body: [String: Any] = [
+                    "jsonrpc": "2.0",
+                    "id": NSNull(),
+                    "error": [
+                        "code": -32600,
+                        "message": "Request too large (max \(USBDebugLimits.maxRPCBodyBytes) bytes)",
+                    ],
+                ]
+                return .jsonError(413, "Payload Too Large", body)
+            }
+            return .error(413, "Payload Too Large", "Body exceeds \(bodyCap) byte limit")
+        }
+        return .request(RequestHead(method: method, target: target, headers: headers,
+                                    contentLength: contentLength, bodyStart: headerEnd.upperBound))
+    }
+
+    private func authorized(headers: [String: String]) -> Bool {
+        guard let supplied = headers[USBDebugDefaults.tokenHeader], !supplied.isEmpty else { return false }
+        let expected = USBDebugServer.currentToken()
+        let a = Array(supplied.utf8)
+        let b = Array(expected.utf8)
+        guard a.count == b.count, !a.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count { diff |= a[i] ^ b[i] }
+        return diff == 0
+    }
 
     private func receive(on connection: NWConnection, state: ConnectionState) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: USBDebugLimits.receiveChunkBytes) { [weak self] data, _, isComplete, error in
             guard let self = self else { return }
             if let data = data, !data.isEmpty {
+                let before = state.buffer.count
                 state.buffer.append(data)
-                if let headerEnd = state.buffer.range(of: USBDebugServer.headerTerminator) {
-                    if headerEnd.lowerBound > USBDebugLimits.maxHeaderBytes {
+                self.totalBufferedBytes += state.buffer.count - before
+                if state.head == nil {
+                    if let headerEnd = state.buffer.range(of: USBDebugServer.headerTerminator) {
+                        if headerEnd.lowerBound > USBDebugLimits.maxHeaderBytes {
+                            self.clearConnectionBufferLocked(state)
+                            self.sendAndClose(connection, status: "431 Request Header Fields Too Large")
+                            return
+                        }
+                    } else if state.buffer.count > USBDebugLimits.maxHeaderBytes {
+                        self.clearConnectionBufferLocked(state)
                         self.sendAndClose(connection, status: "431 Request Header Fields Too Large")
                         return
                     }
-                } else if state.buffer.count > USBDebugLimits.maxHeaderBytes {
-                    self.sendAndClose(connection, status: "431 Request Header Fields Too Large")
-                    return
+                    switch self.parseHead(state.buffer) {
+                    case .incomplete:
+                        break
+                    case .request(let head):
+                        // Authenticate from headers before buffering any body.
+                        guard self.authorized(headers: head.headers) else {
+                            self.clearConnectionBufferLocked(state)
+                            self.sendResponse(.text(401, "Unauthorized",
+                                                    "Missing or invalid X-Lara-Token. Check Settings → USB / Remote Debug."),
+                                              on: connection)
+                            return
+                        }
+                        state.head = head
+                        if head.contentLength == 0 {
+                            let req = Request(method: head.method, target: head.target,
+                                              headers: head.headers, body: Data())
+                            self.cancelConnectionTimer(state)
+                            self.clearConnectionBufferLocked(state)
+                            self.dispatch(req, on: connection)
+                            return
+                        }
+                    case .error(let status, let reason, let message):
+                        self.clearConnectionBufferLocked(state)
+                        self.sendResponse(.text(status, reason, message), on: connection)
+                        return
+                    case .jsonError(let status, let reason, let body):
+                        self.clearConnectionBufferLocked(state)
+                        self.sendResponse(.json(status, reason, body), on: connection)
+                        return
+                    }
                 }
-                if state.buffer.count > USBDebugLimits.maxHeaderBytes + USBDebugLimits.maxBodyBytes + 4 {
-                    self.sendAndClose(connection, status: "413 Payload Too Large")
-                    return
+                if let head = state.head {
+                    let total = head.bodyStart + head.contentLength
+                    if state.buffer.count >= total {
+                        let body = state.buffer.subdata(in: head.bodyStart..<total)
+                        let req = Request(method: head.method, target: head.target,
+                                          headers: head.headers, body: body)
+                        self.cancelConnectionTimer(state)
+                        self.clearConnectionBufferLocked(state)
+                        self.dispatch(req, on: connection)
+                        return
+                    }
                 }
-                switch self.parseRequest(state.buffer) {
-                case .request(let request):
-                    state.buffer.removeAll(keepingCapacity: true)
-                    self.dispatch(request, on: connection)
+                if self.totalBufferedBytes > USBDebugLimits.maxTotalBufferedBytes {
+                    self.clearConnectionBufferLocked(state)
+                    self.sendAndClose(connection, status: "503 Service Unavailable")
                     return
-                case .error(let status, let reason, let message):
-                    state.buffer.removeAll(keepingCapacity: true)
-                    self.sendResponse(.text(status, reason, message), on: connection)
-                    return
-                case .incomplete:
-                    break
                 }
             }
             if isComplete || error != nil {
@@ -357,66 +658,6 @@ final class USBDebugServer: ObservableObject {
         func header(_ name: String) -> String? {
             headers[name.lowercased()]
         }
-    }
-
-    private func parseRequest(_ buffer: Data) -> ParseResult {
-        guard let headerEnd = buffer.range(of: USBDebugServer.headerTerminator) else { return .incomplete }
-        if headerEnd.lowerBound > USBDebugLimits.maxHeaderBytes {
-            return .error(431, "Request Header Fields Too Large", "Headers exceed 64 KiB")
-        }
-        let headerData = buffer.subdata(in: 0..<headerEnd.lowerBound)
-        guard let headerText = String(data: headerData, encoding: .utf8) else {
-            return .error(400, "Bad Request", "Headers are not valid UTF-8")
-        }
-        var lines = headerText.components(separatedBy: "\r\n")
-        guard let first = lines.first, !first.isEmpty else {
-            return .error(400, "Bad Request", "Missing request line")
-        }
-        lines.removeFirst()
-        let parts = first.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-        guard parts.count >= 2 else {
-            return .error(400, "Bad Request", "Malformed request line")
-        }
-        let method = String(parts[0]).uppercased()
-        let target = String(parts[1])
-        guard !target.isEmpty else {
-            return .error(400, "Bad Request", "Missing request target")
-        }
-        var headers: [String: String] = [:]
-        for line in lines {
-            guard let colon = line.firstIndex(of: ":") else {
-                return .error(400, "Bad Request", "Malformed header line")
-            }
-            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
-            guard !key.isEmpty else {
-                return .error(400, "Bad Request", "Empty header name")
-            }
-            if headers[key] != nil {
-                return .error(400, "Bad Request", "Duplicate header field: \(key)")
-            }
-            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            headers[key] = value
-        }
-        if let transferEncoding = headers["transfer-encoding"], !transferEncoding.isEmpty {
-            return .error(400, "Bad Request", "Transfer-Encoding is not supported")
-        }
-        var contentLength = 0
-        if let rawLength = headers["content-length"] {
-            guard let parsedLength = Int(rawLength), parsedLength >= 0 else {
-                return .error(400, "Bad Request", "Invalid Content-Length")
-            }
-            contentLength = parsedLength
-        }
-        let targetPath = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
-        let bodyCap = targetPath == "/v1/rpc" ? USBDebugLimits.maxRPCBodyBytes : USBDebugLimits.maxBodyBytes
-        guard contentLength <= bodyCap else {
-            return .error(413, "Payload Too Large", "Body exceeds \(bodyCap) byte limit")
-        }
-        let bodyStart = headerEnd.upperBound
-        guard bodyStart <= buffer.count else { return .incomplete }
-        guard buffer.count - bodyStart >= contentLength else { return .incomplete }
-        let body = buffer.subdata(in: bodyStart..<(bodyStart + contentLength))
-        return .request(Request(method: method, target: target, headers: headers, body: body))
     }
 
     // MARK: - Routing
@@ -509,17 +750,6 @@ final class USBDebugServer: ObservableObject {
         }
     }
 
-    private func authorized(_ req: Request) -> Bool {
-        guard let supplied = req.header(USBDebugDefaults.tokenHeader), !supplied.isEmpty else { return false }
-        let expected = USBDebugServer.currentToken()
-        let a = Array(supplied.utf8)
-        let b = Array(expected.utf8)
-        guard a.count == b.count, !a.isEmpty else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<a.count { diff |= a[i] ^ b[i] }
-        return diff == 0
-    }
-
     private struct MgrSnapshot {
         let dsready: Bool
         let vfsready: Bool
@@ -530,14 +760,10 @@ final class USBDebugServer: ObservableObject {
     }
 
     private func mgrSnapshot() -> MgrSnapshot {
-        let read: () -> MgrSnapshot = {
-            let mgr = laramgr.shared
-            return MgrSnapshot(dsready: mgr.dsready, vfsready: mgr.vfsready,
-                               sbxready: mgr.sbxready, rcready: mgr.rcready,
-                               hasOffsets: mgr.hasOffsets, sbProc: mgr.sbProc)
-        }
-        if Thread.isMainThread { return read() }
-        return DispatchQueue.main.sync(execute: read)
+        let snap = laramgr.shared.stateSnapshot()
+        return MgrSnapshot(dsready: snap.dsready, vfsready: snap.vfsready,
+                           sbxready: snap.sbxready, rcready: snap.rcready,
+                           hasOffsets: snap.hasOffsets, sbProc: snap.sbProc)
     }
 
     private func logSnapshot() -> [String] {
@@ -597,10 +823,14 @@ final class USBDebugServer: ObservableObject {
                  "warning": "Kernel namecache directory listing; does not open files, so EPERM-denied entries are listed by name/type only."],
                 ["method": "GET", "path": "/stat", "danger": "READ-ONLY",
                  "warning": "Stat + kernel APFS uid/gid/mode via namecache vnode; does not open the file, so EPERM-denied files can still be identified."],
-                ["method": "POST", "path": "/rc/file", "danger": "CRITICAL",
-                 "warning": "RemoteCall read/write executed inside the target process (remotemanagementd/SpringBoard sessions only); PUT is two-step with backup + hash verify. Reads are intrusive (synthetic thread parked in target)."],
-                ["method": "POST", "path": "/rc/delete|/rc/mkdir", "danger": "CRITICAL",
-                 "warning": "RemoteCall unlink/mkdir executed inside the target process; two-step."],
+                ["method": "GET", "path": "/rc/file", "danger": "CRITICAL-READ",
+                 "warning": "Intrusive RemoteCall read executed inside the target process (remotemanagementd/SpringBoard sessions only); a synthetic thread is parked in the target."],
+                ["method": "PUT", "path": "/rc/file", "danger": "CRITICAL",
+                 "warning": "RemoteCall write executed inside the target process; two-step with backup + hash verify. Reading is intrusive (synthetic thread parked in target)."],
+                ["method": "POST", "path": "/rc/delete", "danger": "CRITICAL",
+                 "warning": "RemoteCall unlink executed inside the target process; two-step."],
+                ["method": "POST", "path": "/rc/mkdir", "danger": "CRITICAL",
+                 "warning": "RemoteCall mkdir executed inside the target process; two-step."],
                 ["method": "POST", "path": "/cmd rcinit_*/rcdestroy/signal_*", "danger": "CRITICAL",
                  "warning": "RemoteCall session init/teardown hijacks a target thread briefly; signal sends POSIX signal to remotemanagementd. All two-step."],
                 ["method": "POST", "path": "/script", "danger": "CRITICAL",
@@ -610,7 +840,7 @@ final class USBDebugServer: ObservableObject {
     }
 
     private func route(_ req: Request) -> Response {
-        guard authorized(req) else {
+        guard authorized(headers: req.headers) else {
             return .text(401, "Unauthorized", "Missing or invalid X-Lara-Token. Check Settings → USB / Remote Debug.")
         }
 
@@ -618,19 +848,38 @@ final class USBDebugServer: ObservableObject {
         let path = url.path
         let query = queryItems(url)
 
+        // Read a script path once and reuse the exact bytes for digest
+        // verification and execution (prevents /script?path= TOCTOU).
+        var scriptSourceData: Data? = nil
+        if req.method == "POST", path == "/script",
+           let scriptPath = query["path"], !scriptPath.isEmpty {
+            guard isValidPath(scriptPath) else {
+                return .badRequest("Invalid ?path=")
+            }
+            switch readFile(scriptPath) {
+            case .success(let data):
+                scriptSourceData = data
+            case .failure(let err):
+                return .from(err)
+            }
+        }
+
         // Every mutating operation is gated: (1) explicit opt-in in Settings,
         // (2) preview-only by default, (3) exact-payload confirmation token within TTL.
-        if let danger = dangerInfo(req, path, query) {
+        if let danger = dangerInfo(req, path, query, scriptData: scriptSourceData) {
             guard USBDebugServer.mutationsAllowed() else {
+                self.clearPendingConfirms()
                 return .forbidden(
                     "DANGER: dangerous writes are DISABLED. Enable 'Allow Dangerous Writes' in lara-f2 Settings → USB / Remote Debug first.\n"
                     + "No changes were made.\n\(danger.warning)\n")
             }
             if query["confirm"] != "1" {
-                return prepareConfirmation(req, level: danger.level, warning: danger.warning)
+                return prepareConfirmation(req, level: danger.level, warning: danger.warning,
+                                           scriptData: scriptSourceData)
             }
             let (ok, errResponse) = consumeConfirmation(
-                req, confirmToken: req.header(USBDebugDefaults.confirmHeader) ?? "")
+                req, confirmToken: req.header(USBDebugDefaults.confirmHeader) ?? "",
+                scriptData: scriptSourceData)
             if !ok { return errResponse! }
             print("[usbdebug] CONFIRMED \(danger.level): \(req.method) \(path)")
         }
@@ -650,7 +899,14 @@ final class USBDebugServer: ObservableObject {
 
         case ("GET", "/status"):
             let snap = mgrSnapshot()
+            let serverState = stateSnapshot()
             return .ok([
+                "debugServer": [
+                    "running": serverState.running,
+                    "starting": serverState.starting,
+                    "daemonOwned": serverState.daemonOwned,
+                    "lastError": serverState.lastError.map { $0 as Any } ?? NSNull(),
+                ] as [String: Any],
                 "dsready": snap.dsready,
                 "vfsready": snap.vfsready,
                 "sbxready": snap.sbxready,
@@ -791,9 +1047,21 @@ final class USBDebugServer: ObservableObject {
                     let type = query["type"] ?? "string"
                     let raw = query["value"] ?? ""
                     switch type {
-                    case "bool": value = (raw.lowercased() == "true" || raw == "1")
-                    case "int": value = Int(raw) ?? 0
-                    default: value = raw
+                    case "bool":
+                        let lowered = raw.lowercased()
+                        guard lowered == "true" || lowered == "false" || lowered == "1" || lowered == "0" else {
+                            return .badRequest("bool value must be true/false/1/0")
+                        }
+                        value = (lowered == "true" || lowered == "1")
+                    case "int":
+                        guard let parsed = Int(raw) else {
+                            return .badRequest("int value must be an integer")
+                        }
+                        value = parsed
+                    case "string":
+                        value = raw
+                    default:
+                        return .badRequest("type must be string, int, or bool")
                     }
                 }
                 switch mutatePlist(target, keyPath: keyPath, op: op, value: value) {
@@ -803,17 +1071,12 @@ final class USBDebugServer: ObservableObject {
             }
 
         case ("POST", "/script"):
-            var source: String? = nil
+            let source: String?
             if let scriptPath = query["path"], !scriptPath.isEmpty {
-                guard isValidPath(scriptPath) else {
-                    return .badRequest("Invalid ?path=")
+                guard let data = scriptSourceData else {
+                    return .badRequest("Script path was not readable")
                 }
-                switch readFile(scriptPath) {
-                case .success(let data):
-                    source = String(data: data, encoding: .utf8)
-                case .failure(let err):
-                    return .from(err)
-                }
+                source = String(data: data, encoding: .utf8)
             } else {
                 source = String(data: req.body, encoding: .utf8)
             }
@@ -841,7 +1104,8 @@ final class USBDebugServer: ObservableObject {
 
     // MARK: - Danger / two-step confirmation
 
-    private func dangerInfo(_ req: Request, _ path: String, _ query: [String: String]) -> (level: String, warning: String)? {
+    private func dangerInfo(_ req: Request, _ path: String, _ query: [String: String],
+                            scriptData: Data? = nil) -> (level: String, warning: String)? {
         switch (req.method, path) {
         case ("PUT", "/file"):
             let target = query["path"] ?? "(unknown)"
@@ -869,8 +1133,10 @@ final class USBDebugServer: ObservableObject {
             }
             return ("CRITICAL", "DANGER: command '\(action)' will \(detail). Only run on a device you own; check /status first.")
         case ("POST", "/script"):
-            let bytes = req.body.count
-            return ("CRITICAL", "DANGER: arbitrary JavaScript execution inside lara (\(bytes)-byte script). The script has full process privileges: VFS overwrites, plist mutation, RemoteCall in SpringBoard/daemons, kernel R/W, native symbol calls. It can modify system files and cause a boot loop or panic. Ensure Dangerous Writes is intentional, review the script, and keep backups.")
+            let scriptPath = query["path"]
+            let bytes = (scriptPath?.isEmpty == false ? (scriptData?.count ?? 0) : req.body.count)
+            let origin = (scriptPath?.isEmpty == false) ? "from \(scriptPath ?? "")" : "body"
+            return ("CRITICAL", "DANGER: arbitrary JavaScript execution inside lara (\(bytes)-byte script \(origin)). The script has full process privileges: VFS overwrites, plist mutation, RemoteCall in SpringBoard/daemons, kernel R/W, native symbol calls. It can modify system files and cause a boot loop or panic. Ensure Dangerous Writes is intentional, review the script, and keep backups.")
         case ("PUT", "/rc/file"):
             let target = query["path"] ?? "(unknown)"
             let procName = query["process"] ?? USBDebugTarget.daemon
@@ -894,23 +1160,31 @@ final class USBDebugServer: ObservableObject {
         return "DANGER: SENSITIVE READ of \(target). Contains system restrictions/configuration; do not paste into untrusted channels."
     }
 
-    private func requestDigest(_ req: Request) -> String {
+    private func requestDigest(_ req: Request, scriptData: Data? = nil) -> String {
         let url = URL(string: req.target) ?? URL(fileURLWithPath: "/")
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let queryItems = comps?.queryItems ?? []
-        let items = queryItems
+        let items = (comps?.queryItems ?? [])
             .filter { $0.name != "confirm" }
-            .map { "\($0.name)=\($0.value ?? "")" }
-            .sorted()
-        var data = Data((req.method + " " + url.path + "?" + items.joined(separator: "&") + "\n").utf8)
-        data.append(req.body)
-        if req.method == "POST", url.path == "/script",
-           let scriptPath = queryItems.first(where: { $0.name == "path" })?.value,
-           !scriptPath.isEmpty, isValidPath(scriptPath) {
-            if case .success(let scriptData) = readFile(scriptPath) {
-                data.append(Data("\nSCRIPT_FILE\n".utf8))
-                data.append(scriptData)
+            .sorted { lhs, rhs in
+                if lhs.name != rhs.name { return lhs.name < rhs.name }
+                return (lhs.value ?? "") < (rhs.value ?? "")
             }
+        var canonical = ""
+        func appendField(_ value: String) {
+            canonical += "\(value.utf8.count):\(value)\n"
+        }
+        appendField(req.method)
+        appendField(url.path)
+        for item in items {
+            appendField(item.name)
+            appendField(item.value ?? "")
+        }
+        appendField("body:\(req.body.count)")
+        var data = Data(canonical.utf8)
+        data.append(req.body)
+        if req.method == "POST", url.path == "/script", let scriptData {
+            data.append(Data("\nSCRIPT:\(scriptData.count)\n".utf8))
+            data.append(scriptData)
         }
         return sha256Hex(data)
     }
@@ -929,8 +1203,9 @@ final class USBDebugServer: ObservableObject {
         return (comps.path.isEmpty ? "/" : comps.path) + "?" + redacted
     }
 
-    private func prepareConfirmation(_ req: Request, level: String, warning: String) -> Response {
-        let digest = requestDigest(req)
+    private func prepareConfirmation(_ req: Request, level: String, warning: String,
+                                     scriptData: Data? = nil) -> Response {
+        let digest = requestDigest(req, scriptData: scriptData)
         guard let confirmToken = USBDebugServer.randomHex(USBDebugDefaults.confirmTokenBytes) else {
             print("[usbdebug] SecRandomCopyBytes failed; refusing to create confirmation token")
             return .text(500, "Internal Server Error", "Could not generate a confirmation token; nothing was executed.")
@@ -938,6 +1213,11 @@ final class USBDebugServer: ObservableObject {
         confirmLock.lock()
         let now = Date()
         pendingConfirms = pendingConfirms.filter { $0.value.expires > now }
+        if pendingConfirms.count >= USBDebugLimits.maxPendingConfirms {
+            let overflow = pendingConfirms.count - USBDebugLimits.maxPendingConfirms + 1
+            let oldest = pendingConfirms.sorted { $0.value.expires < $1.value.expires }.prefix(overflow)
+            for item in oldest { pendingConfirms.removeValue(forKey: item.key) }
+        }
         pendingConfirms[confirmToken] = PendingConfirm(
             token: confirmToken, digest: digest, danger: level, warning: warning,
             expires: now.addingTimeInterval(USBDebugDefaults.confirmTTL))
@@ -955,7 +1235,9 @@ final class USBDebugServer: ObservableObject {
         ], headers: [USBDebugDefaults.dangerHeader: "\(level): preview only, no changes made"])
     }
 
-    private func consumeConfirmation(_ req: Request, confirmToken: String) -> (Bool, Response?) {
+    private func consumeConfirmation(_ req: Request, confirmToken: String,
+                                     scriptData: Data? = nil) -> (Bool, Response?) {
+        let digest = requestDigest(req, scriptData: scriptData)
         confirmLock.lock()
         defer { confirmLock.unlock() }
         guard let pending = pendingConfirms[confirmToken] else {
@@ -966,7 +1248,7 @@ final class USBDebugServer: ObservableObject {
             pendingConfirms.removeValue(forKey: confirmToken)
             return (false, .conflict("DANGER: confirmation expired. Nothing was executed. Re-run preview."))
         }
-        guard pending.digest == requestDigest(req) else {
+        guard pending.digest == digest else {
             pendingConfirms.removeValue(forKey: confirmToken)
             return (false, .conflict(
                 "DANGER: payload changed after preview (digest mismatch). Nothing was executed. Re-run preview and verify the exact command."))
@@ -984,9 +1266,17 @@ final class USBDebugServer: ObservableObject {
     }
 
     private func isValidPath(_ path: String) -> Bool {
-        guard path.hasPrefix("/") else { return false }
-        let parts = path.split(separator: "/")
-        return !parts.contains("..")
+        guard path.hasPrefix("/"), !path.isEmpty else { return false }
+        // Reject NUL and control characters: C VFS calls truncate at NUL, which
+        // would let the validated path differ from the path actually executed.
+        for scalar in path.unicodeScalars {
+            if scalar.value == 0 || scalar.value < 0x20 || scalar.value == 0x7F {
+                return false
+            }
+        }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        if parts.contains("..") { return false }
+        return path.utf8.count <= 4096
     }
 
     // MARK: - Filesystem helpers
@@ -1023,15 +1313,19 @@ final class USBDebugServer: ObservableObject {
         static func serviceUnavailable(_ message: String) -> FSError {
             FSError(status: 503, reason: "Service Unavailable", message: message)
         }
+
+        static func insufficientStorage(_ message: String) -> FSError {
+            FSError(status: 507, reason: "Insufficient Storage", message: message)
+        }
     }
 
     private func appWritable(_ path: String) -> Bool {
         USBDebugPaths.isAppWritable(path)
     }
 
-    /// Reads a file through the kernel VFS. Returns nil when VFS is unavailable or
-    /// the read fails, so callers fall back to the ordinary filesystem.
-    private func vfsReadAll(_ path: String) -> Data? {
+    /// Reads a file through the kernel VFS. Returns nil when VFS is unavailable,
+    /// the read fails, or the file exceeds maxBytes.
+    private func vfsReadAll(_ path: String, maxBytes: Int) -> Data? {
         var result = Data()
         let chunkSize = USBDebugLimits.fileChunkBytes
         var offset: off_t = 0
@@ -1040,6 +1334,7 @@ final class USBDebugServer: ObservableObject {
             let n = vfs_read(path, &buf, chunkSize, offset)
             if n < 0 { return nil }
             if n == 0 { return result }
+            if result.count + Int(n) > maxBytes { return nil }
             result.append(buf, count: Int(n))
             if n < chunkSize { return result }
             offset += n
@@ -1065,36 +1360,134 @@ final class USBDebugServer: ObservableObject {
         return result.isEmpty ? nil : result
     }
 
-    private func readFile(_ path: String) -> Result<Data, FSError> {
-        if appWritable(path) {
-            do { return .success(try Data(contentsOf: URL(fileURLWithPath: path))) }
-            catch { return .failure(.notFound("\(error)")) }
-        }
-        guard vfs_isready() || laramgr.shared.sbxready else {
-            return .failure(.serviceUnavailable("VFS/SBX not ready. Run Exploit, then Initialize System first."))
-        }
-        if vfs_isready(), let data = vfsReadAll(path) {
-            return .success(data)
+    private func localFileSize(_ path: String) -> Int? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let n = attrs[.size] as? NSNumber else { return nil }
+        return n.intValue
+    }
+
+    private func readLocalFileCapped(_ path: String, maxBytes: Int) -> Result<Data, FSError> {
+        if let size = localFileSize(path), size > maxBytes {
+            return .failure(.payloadTooLarge("File exceeds \(maxBytes) byte read cap"))
         }
         do {
-            return .success(try Data(contentsOf: URL(fileURLWithPath: path)))
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            if data.count > maxBytes {
+                return .failure(.payloadTooLarge("File exceeds \(maxBytes) byte read cap"))
+            }
+            return .success(data)
+        } catch {
+            return .failure(.notFound("\(error)"))
+        }
+    }
+
+    private func readLocalRangeCapped(_ path: String, offset: Int64, length: Int64) -> Result<Data, FSError> {
+        guard length > 0, length <= Int64(USBDebugLimits.maxRCTargetBytes) else {
+            return .failure(.payloadTooLarge("Invalid range length"))
+        }
+        do {
+            let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(max(0, offset)))
+            let data = try handle.read(upToCount: Int(length)) ?? Data()
+            return .success(data)
+        } catch {
+            return .failure(.notFound("\(error)"))
+        }
+    }
+
+    private func readFile(_ path: String) -> Result<Data, FSError> {
+        USBDebugLocks.vfs.lock()
+        defer { USBDebugLocks.vfs.unlock() }
+        let maxBytes = USBDebugLimits.maxFileReadBytes
+        if appWritable(path) {
+            return readLocalFileCapped(path, maxBytes: maxBytes)
+        }
+        let snap = laramgr.shared.stateSnapshot()
+        guard vfs_isready() || snap.sbxready else {
+            return .failure(.serviceUnavailable("VFS/SBX not ready. Run Exploit, then Initialize System first."))
+        }
+        if vfs_isready() {
+            let sz = vfs_filesize(path)
+            if sz > Int64(maxBytes) {
+                return .failure(.payloadTooLarge("File exceeds \(maxBytes) byte read cap"))
+            }
+            if let data = vfsReadAll(path, maxBytes: maxBytes) {
+                return .success(data)
+            }
+        }
+        if let size = localFileSize(path), size > maxBytes {
+            return .failure(.payloadTooLarge("File exceeds \(maxBytes) byte read cap"))
+        }
+        do {
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            if data.count > maxBytes {
+                return .failure(.payloadTooLarge("File exceeds \(maxBytes) byte read cap"))
+            }
+            return .success(data)
         } catch {
             return .failure(.forbidden("Cannot read \(path): \(error) (SBX escape may be needed)"))
         }
     }
 
-    private func backup(_ path: String, original: Data) {
+    private func pruneBackupsLocked(reserving newBytes: Int) {
         let dir = USBDebugPaths.backupsDirectory
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        var entries: [(name: String, url: URL, size: Int)] = []
+        for name in names {
+            let url = dir.appendingPathComponent(name)
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+            let sz = localFileSize(url.path) ?? 0
+            entries.append((name, url, sz))
+        }
+        entries.sort { $0.name < $1.name }
+        var total = entries.reduce(0) { $0 + $1.size }
+        var count = entries.count
+        var idx = 0
+        while idx < entries.count &&
+                (count >= USBDebugLimits.maxBackupFiles ||
+                 total + newBytes > USBDebugLimits.maxBackupTotalBytes) {
+            let entry = entries[idx]
+            do {
+                try FileManager.default.removeItem(at: entry.url)
+                total -= entry.size
+                count -= 1
+            } catch {}
+            idx += 1
+        }
+    }
+
+    private func backup(_ path: String, original: Data) -> Result<Void, FSError> {
+        USBDebugLocks.vfs.lock()
+        defer { USBDebugLocks.vfs.unlock() }
+        guard original.count <= USBDebugLimits.maxBackupTotalBytes else {
+            return .failure(.insufficientStorage("backup exceeds total backup storage cap"))
+        }
+        let dir = USBDebugPaths.backupsDirectory
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            print("[usbdebug] backup FAILED (directory) -> \(dir.path): \(error)")
+            return .failure(.insufficientStorage("backup directory failed: \(error.localizedDescription)"))
+        }
+        pruneBackupsLocked(reserving: original.count)
         let name = (path as NSString).lastPathComponent
         let ms = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
         let suffix = USBDebugServer.randomHex(USBDebugDefaults.backupSuffixBytes) ?? String(UUID().uuidString.prefix(8))
         let dest = dir.appendingPathComponent("\(ms)_\(suffix)_\(name)")
         do {
-            try original.write(to: dest)
+            try original.write(to: dest, options: .atomic)
+            let written = localFileSize(dest.path)
+            guard written == original.count else {
+                try? FileManager.default.removeItem(at: dest)
+                return .failure(.insufficientStorage("backup size verification failed"))
+            }
             print("[usbdebug] backup -> \(dest.path)")
+            return .success(())
         } catch {
             print("[usbdebug] backup FAILED -> \(dest.path): \(error)")
+            return .failure(.insufficientStorage("backup write failed: \(error.localizedDescription)"))
         }
     }
 
@@ -1105,7 +1498,19 @@ final class USBDebugServer: ObservableObject {
     }
 
     private func writeFile(_ path: String, _ data: Data) -> Result<Void, FSError> {
+        USBDebugLocks.vfs.lock()
+        defer { USBDebugLocks.vfs.unlock() }
         if appWritable(path) {
+            if FileManager.default.fileExists(atPath: path) {
+                switch readLocalFileCapped(path, maxBytes: USBDebugLimits.maxFileReadBytes) {
+                case .failure(let err):
+                    return .failure(.serverError("Cannot read existing app-writable target for backup: \(err.message)"))
+                case .success(let original):
+                    if case .failure(let backupErr) = backup(path, original: original) {
+                        return .failure(backupErr)
+                    }
+                }
+            }
             do {
                 try data.write(to: URL(fileURLWithPath: path), options: .atomic)
                 return .success(())
@@ -1113,17 +1518,21 @@ final class USBDebugServer: ObservableObject {
                 return .failure(.serverError("\(error)"))
             }
         }
-        guard vfs_isready() else {
+        guard laramgr.shared.stateSnapshot().vfsready else {
             return .failure(.serviceUnavailable("VFS not ready. Run Exploit, then Initialize System first."))
         }
-        guard case .success(let original) = readFile(path) else {
-            return .failure(.forbidden("Cannot read target before overwrite"))
+        let original: Data
+        switch readFile(path) {
+        case .success(let data): original = data
+        case .failure(let err): return .failure(err)
         }
         guard data.count <= original.count else {
             return .failure(.payloadTooLarge(
                 "vfs_overwritefile cannot grow a file (\(data.count) > \(original.count)). For plists use POST /plist, which pads and compacts automatically."))
         }
-        backup(path, original: original)
+        if case .failure(let err) = backup(path, original: original) {
+            return .failure(err)
+        }
         let tmp = USBDebugPaths.temporaryDirectory + "\(USBDebugPaths.tempFilePrefix)\(UUID().uuidString).tmp"
         var padded = data
         // vfs_overwritefile zeroes the tail, so pad with newlines for plists/text to keep parsers happy.
@@ -1165,11 +1574,20 @@ final class USBDebugServer: ObservableObject {
     }
 
     private func mutatePlist(_ path: String, keyPath: String, op: String, value: Any?) -> Result<Void, FSError> {
-        guard case .success(let rootAny) = readPlist(path) else {
-            return .failure(.unprocessable("Cannot read plist \(path)"))
+        USBDebugLocks.vfs.lock()
+        defer { USBDebugLocks.vfs.unlock() }
+        // Read the target once so parsing and original-size accounting use the
+        // same snapshot (no concurrent read/rewrite race).
+        let original: Data
+        switch readFile(path) {
+        case .failure(let err): return .failure(err)
+        case .success(let data): original = data
         }
-        guard case .success(let original) = readFile(path) else {
-            return .failure(.unprocessable("Cannot read raw bytes"))
+        var fmt = PropertyListSerialization.PropertyListFormat.xml
+        guard let rootAny = try? PropertyListSerialization.propertyList(from: original,
+                                                                        options: [.mutableContainersAndLeaves],
+                                                                        format: &fmt) else {
+            return .failure(.unprocessable("Cannot read plist \(path)"))
         }
         let keys = keyPath.split(separator: ".").map(String.init)
         guard let leaf = keys.last else {
@@ -1234,27 +1652,46 @@ final class USBDebugServer: ObservableObject {
         ], headers: headers)
     }
 
+    private func listDirectoryCapped(_ path: String, limit: Int) -> (names: [String], total: Int)? {
+        guard let dir = opendir(path) else { return nil }
+        defer { closedir(dir) }
+        var names: [String] = []
+        var total = 0
+        while let ent = readdir(dir) {
+            let entry = ent.pointee
+            let name = withUnsafePointer(to: entry.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self,
+                                      capacity: MemoryLayout.size(ofValue: entry.d_name)) { cstr in
+                    String(cString: cstr)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            total += 1
+            if names.count < max(0, limit) { names.append(name) }
+        }
+        return (names, total)
+    }
+
     private func handleListDir(_ target: String, limit: Int, headers: [String: String]) -> Response {
         guard vfs_isready() else {
             return .serviceUnavailable("VFS not ready. Run Exploit, then Initialize System first.")
         }
 
-        // 1) SBX/FileManager listing: works for mobile-owned dirs after SBX escape,
+        // 1) SBX/POSIX listing: works for mobile-owned dirs after SBX escape,
         //    where kernel namecache resolvepath often fails on deep components
-        //    (e.g. 'mobile' not in ncache under /private/var).
-        if let urls = try? FileManager.default.contentsOfDirectory(
-            at: URL(fileURLWithPath: target),
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: []) {
+        //    (e.g. 'mobile' not in ncache under /private/var). Streamed with
+        //    readdir so huge directories are not materialized in memory.
+        if let listing = listDirectoryCapped(target, limit: limit) {
             var out: [[String: Any]] = []
-            for u in urls.prefix(limit) {
+            for name in listing.names {
+                let u = URL(fileURLWithPath: target).appendingPathComponent(name)
                 let vals = try? u.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 let isDir = vals?.isDirectory == true
                 let t = vals?.isSymbolicLink == true ? 10 : (isDir ? 4 : 8)
                 let kind = USBDebugServer.vfsEntryKinds[t] ?? "unknown"
-                out.append(["name": u.lastPathComponent, "type": t, "kind": kind, "isDir": isDir])
+                out.append(["name": name, "type": t, "kind": kind, "isDir": isDir])
             }
-            return directoryResponse(path: target, count: urls.count, limit: limit,
+            return directoryResponse(path: target, count: listing.total, limit: limit,
                                      source: "sbx-contentsOfDirectory", entries: out, headers: headers)
         }
 
@@ -1356,20 +1793,24 @@ final class USBDebugServer: ObservableObject {
     }
 
     private func readFileRange(_ path: String, offset: Int64, length: Int64) -> Result<Data, FSError> {
+        USBDebugLocks.vfs.lock()
+        defer { USBDebugLocks.vfs.unlock() }
         if appWritable(path) {
-            do { return .success(sliceData(try Data(contentsOf: URL(fileURLWithPath: path)),
-                                           offset: offset, length: length)) }
-            catch { return .failure(.notFound("\(error)")) }
+            return readLocalRangeCapped(path, offset: offset, length: length)
         }
-        guard vfs_isready() || laramgr.shared.sbxready else {
+        let snap = laramgr.shared.stateSnapshot()
+        guard vfs_isready() || snap.sbxready else {
             return .failure(.serviceUnavailable("VFS/SBX not ready. Run Exploit, then Initialize System first."))
         }
         if vfs_isready(), let data = vfsReadRange(path, offset: offset, length: length) {
             return .success(data)
         }
         do {
-            return .success(sliceData(try Data(contentsOf: URL(fileURLWithPath: path)),
-                                      offset: offset, length: length))
+            let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(max(0, offset)))
+            let data = try handle.read(upToCount: Int(length)) ?? Data()
+            return .success(data)
         } catch {
             return .failure(.forbidden("Cannot read \(path): \(error) (SBX escape may be needed)"))
         }
@@ -1385,8 +1826,9 @@ final class USBDebugServer: ObservableObject {
         let info = Bundle.main.infoDictionary
         rcSessionLock.lock()
         let daemonProc = rcDaemonProc
-        rcSessionLock.unlock()
         let daemonName = daemonProc?.processName ?? ""
+        let daemonAlive = daemonProc?.isTargetAlive ?? false
+        rcSessionLock.unlock()
         return .ok([
             "version": (info?["CFBundleShortVersionString"] as? String) ?? "?",
             "build": (info?["CFBundleVersion"] as? String) ?? "?",
@@ -1399,7 +1841,7 @@ final class USBDebugServer: ObservableObject {
             "rcready": snap.rcready,
             "vfsIsready": vfs_isready(),
             "rcDaemonProcess": daemonName.isEmpty ? NSNull() : daemonName,
-            "rcDaemonAlive": daemonProc?.isTargetAlive ?? false,
+            "rcDaemonAlive": daemonAlive,
             "mutationsAllowed": USBDebugServer.mutationsAllowed(),
             "lan": USBDebugServer.allowLAN(),
             "port": Int(USBDebugServer.configuredPort()),
@@ -1409,10 +1851,12 @@ final class USBDebugServer: ObservableObject {
     private func backupsResponse() -> Response {
         let dir = USBDebugPaths.backupsDirectory
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
-            return .ok(["count": 0, "backups": [Any]()])
+            return .ok(["count": 0, "total": 0, "backups": [Any]()])
         }
+        let sorted = names.sorted()
+        let shown = Array(sorted.suffix(USBDebugLimits.maxBackupFiles))
         var arr: [[String: Any]] = []
-        for name in names.sorted() {
+        for name in shown {
             let p = dir.appendingPathComponent(name).path
             var sz: Int64 = -1
             if let attrs = try? FileManager.default.attributesOfItem(atPath: p),
@@ -1421,17 +1865,22 @@ final class USBDebugServer: ObservableObject {
             }
             arr.append(["name": name, "size": Int(sz)])
         }
-        return .ok(["count": arr.count, "backups": arr])
+        return .ok(["count": arr.count, "total": sorted.count, "backups": arr])
     }
 
     private func handleTree(_ target: String, depth: Int, max: Int,
                             headers: [String: String]) -> Response {
         var entries: [[String: Any]] = []
         var truncated = false
+        guard listDirectoryCapped(target, limit: 0) != nil else {
+            return .notFound("SBX contentsOfDirectory failed for \(target) (sandbox-denied dirs cannot be tree-walked; try /listdir, which falls back to kernel enumeration)")
+        }
         func walk(dir: String, remaining: Int) {
             if entries.count >= max { truncated = true; return }
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return }
-            for name in names.sorted() {
+            let capacity = max - entries.count
+            guard let listing = listDirectoryCapped(dir, limit: capacity) else { return }
+            if listing.total > listing.names.count { truncated = true }
+            for name in listing.names.sorted() {
                 if entries.count >= max { truncated = true; return }
                 let full = dir == "/" ? "/" + name : dir + "/" + name
                 var isDir = ObjCBool(false)
@@ -1441,9 +1890,6 @@ final class USBDebugServer: ObservableObject {
                     walk(dir: full, remaining: remaining - 1)
                 }
             }
-        }
-        if (try? FileManager.default.contentsOfDirectory(atPath: target)) == nil {
-            return .notFound("SBX contentsOfDirectory failed for \(target) (sandbox-denied dirs cannot be tree-walked; try /listdir, which falls back to kernel enumeration)")
         }
         walk(dir: target, remaining: depth)
         return .ok([
@@ -1464,9 +1910,30 @@ final class USBDebugServer: ObservableObject {
         return body()
     }
 
+    /// Serialize external RemoteCall destruction (laramgr SpringBoard session
+    /// teardown) with in-flight server RC operations.
+    @discardableResult
+    func withRCOperationLock<T>(_ body: () -> T) -> T {
+        withRCOp(body)
+    }
+
+    private func rcLiveSessionLocked(_ process: String) -> RemoteCall? {
+        if process == USBDebugTarget.springBoard {
+            guard let p = laramgr.shared.stateSnapshot().sbProc,
+                  p.isTargetAlive, !p.isBroken else { return nil }
+            return p
+        }
+        rcSessionLock.lock()
+        defer { rcSessionLock.unlock() }
+        let p = (process == USBDebugTarget.daemon) ? rcDaemonProc : rcExtraSessions[process]
+        guard let p, p.isTargetAlive, !p.isBroken else { return nil }
+        return p
+    }
+
     private func rcSession(process: String) -> RemoteCall? {
         if process == USBDebugTarget.springBoard {
-            guard let p = mgrSnapshot().sbProc, p.isTargetAlive, !p.isBroken else { return nil }
+            guard let p = laramgr.shared.stateSnapshot().sbProc,
+                  p.isTargetAlive, !p.isBroken else { return nil }
             return p
         }
         rcSessionLock.lock()
@@ -1481,7 +1948,7 @@ final class USBDebugServer: ObservableObject {
         var argsCopy = args
         return name.withCString { (cName: UnsafePointer<CChar>) -> UInt64 in
             UInt64(argsCopy.withUnsafeMutableBufferPointer { buffer in
-                proc.doStable(withTimeout: Int32(USBDebugLimits.rcCallTimeout),
+                proc.doStable(withTimeout: USBDebugLimits.rcCallTimeoutMillis,
                               functionName: UnsafeMutablePointer(mutating: cName),
                               functionPointer: pointer,
                               args: buffer.baseAddress,
@@ -1520,6 +1987,24 @@ final class USBDebugServer: ObservableObject {
             return .failure(.serverError("failed to stage path in target"))
         }
         return .success(scratch)
+    }
+
+    private func rcFileSize(_ proc: RemoteCall, _ path: String) -> Result<Int64, FSError> {
+        let scratch: UInt64
+        switch rcStagePath(proc, path) {
+        case .success(let ptr): scratch = ptr
+        case .failure(let err): return .failure(err)
+        }
+        let fd = Int64(bitPattern: rcCallRaw(proc, "open", [scratch, USBDebugTarget.openReadOnly, 0]))
+        guard fd >= 0 else {
+            return .failure(.forbidden("RC open failed for \(path) errno=[\(rcErrno(proc))] in \(proc.processName ?? "?")"))
+        }
+        defer { _ = rcCallRaw(proc, "close", [UInt64(bitPattern: fd)]) }
+        let sz = Int64(bitPattern: rcCallRaw(proc, "lseek", [UInt64(bitPattern: fd), 0, 2]))
+        guard sz >= 0 else {
+            return .failure(.serverError("RC lseek failed for \(path) errno=[\(rcErrno(proc))]"))
+        }
+        return .success(sz)
     }
 
     private func rcReadFile(_ proc: RemoteCall, _ path: String, maxBytes: Int) -> Result<Data, FSError> {
@@ -1565,20 +2050,10 @@ final class USBDebugServer: ObservableObject {
     }
 
     private func rcWriteFile(_ proc: RemoteCall, _ path: String, _ data: Data) -> Result<Void, FSError> {
-        let scratch: UInt64
-        switch rcStagePath(proc, path) {
-        case .success(let ptr): scratch = ptr
-        case .failure(let err): return .failure(err)
-        }
-        let fd = Int64(bitPattern: rcCallRaw(proc, "open", [scratch,
-                                                            USBDebugTarget.openWriteCreateTruncate,
-                                                            USBDebugTarget.fileMode]))
-        guard fd >= 0 else {
-            return .failure(.forbidden("RC open-for-write failed for \(path) errno=[\(rcErrno(proc))]"))
-        }
-        defer { _ = rcCallRaw(proc, "close", [UInt64(bitPattern: fd)]) }
-
         let chunk = USBDebugLimits.fileChunkBytes
+        // Stage the complete payload in target memory BEFORE opening or
+        // truncating the destination, so staging/mmap failures never destroy
+        // the existing file.
         let allocSize = max(data.count, chunk)
         let buf = rcCallRaw(proc, "mmap", [0, UInt64(allocSize),
                                            USBDebugTarget.mmapProtReadWrite,
@@ -1605,6 +2080,21 @@ final class USBDebugServer: ObservableObject {
             return .failure(.serverError("RC staging write (remote_write) failed"))
         }
 
+        let scratch: UInt64
+        switch rcStagePath(proc, path) {
+        case .success(let ptr): scratch = ptr
+        case .failure(let err): return .failure(err)
+        }
+
+        // Open WITHOUT O_TRUNC; only truncate after the full write succeeds.
+        let fd = Int64(bitPattern: rcCallRaw(proc, "open", [scratch,
+                                                            USBDebugTarget.openWriteCreate,
+                                                            USBDebugTarget.fileMode]))
+        guard fd >= 0 else {
+            return .failure(.forbidden("RC open-for-write failed for \(path) errno=[\(rcErrno(proc))]"))
+        }
+        defer { _ = rcCallRaw(proc, "close", [UInt64(bitPattern: fd)]) }
+
         var written = 0
         while written < data.count {
             let len = min(chunk, data.count - written)
@@ -1614,6 +2104,11 @@ final class USBDebugServer: ObservableObject {
                 return .failure(.serverError("RC write failed after \(written)/\(data.count) bytes errno=[\(rcErrno(proc))]"))
             }
             written += Int(n)
+        }
+        let tr = Int32(bitPattern: UInt32(truncatingIfNeeded: rcCallRaw(proc, "ftruncate",
+                                                                        [UInt64(bitPattern: fd), UInt64(data.count)])))
+        guard tr == 0 else {
+            return .failure(.serverError("RC ftruncate failed errno=[\(rcErrno(proc))]"))
         }
         _ = rcCallRaw(proc, "fsync", [UInt64(bitPattern: fd)])
         return .success(())
@@ -1631,8 +2126,23 @@ final class USBDebugServer: ObservableObject {
         var backupNote = "no prior file; no backup"
         switch rcReadFile(proc, target, maxBytes: USBDebugLimits.maxRCTargetBytes) {
         case .success(let orig):
-            backup(target, original: orig)
-            backupNote = "backed up \(orig.count) bytes"
+            switch rcFileSize(proc, target) {
+            case .success(let size):
+                guard size <= Int64(USBDebugLimits.maxRCTargetBytes) else {
+                    return .failure(.payloadTooLarge("Target file is \(size) bytes (> \(USBDebugLimits.maxRCTargetBytes)); refusing to overwrite with a truncated backup"))
+                }
+            case .failure:
+                if orig.count >= USBDebugLimits.maxRCTargetBytes {
+                    return .failure(.payloadTooLarge("Target file reached \(USBDebugLimits.maxRCTargetBytes) byte backup cap and could not be sized; refusing to overwrite"))
+                }
+            }
+            switch backup(target, original: orig) {
+            case .success:
+                backupNote = "backed up \(orig.count) bytes"
+            case .failure(let err):
+                return .failure(FSError(status: err.status, reason: err.reason,
+                                        message: "Backup failed, refusing to overwrite \(target): \(err.message)"))
+            }
         case .failure(let err):
             if err.message.contains("errno=[2]") {
                 backupNote = "no prior file (ENOENT); no backup"
@@ -1645,12 +2155,16 @@ final class USBDebugServer: ObservableObject {
         case .failure(let err):
             return .failure(err)
         case .success:
+            // Read one extra byte to detect trailing bytes left from a larger file.
             var verified = false
-            if case .success(let back) = rcReadFile(proc, target, maxBytes: max(data.count, 1)),
+            if case .success(let back) = rcReadFile(proc, target, maxBytes: data.count + 1),
                back.count == data.count {
                 verified = (sha256Hex(back) == sha256Hex(data))
             }
-            return .success(RCWriteOutcome(backupNote: backupNote, verified: verified))
+            guard verified else {
+                return .failure(.serverError("RC write verification failed after writing \(data.count) bytes to \(target) (\(backupNote)); refusing to report success"))
+            }
+            return .success(RCWriteOutcome(backupNote: backupNote, verified: true))
         }
     }
 
@@ -1671,54 +2185,67 @@ final class USBDebugServer: ObservableObject {
 
     private func handleRCRead(_ procName: String, _ target: String, maxBytes: Int,
                               headers: [String: String]) -> Response {
-        guard let proc = rcSession(process: procName) else {
+        rcOpLock.lock()
+        defer { rcOpLock.unlock() }
+        guard let proc = rcLiveSessionLocked(procName) else {
             return .conflict("No live RemoteCall session for \(procName). Init SpringBoard first (POST /cmd rcinit_springboard), then \(procName == USBDebugTarget.daemon ? "POST /cmd rcinit_remotemanagementd" : "it is the SpringBoard session").")
         }
-        return withRCOp {
-            switch rcReadFile(proc, target, maxBytes: maxBytes) {
-            case .success(let data): return .bytes(data, headers: headers)
-            case .failure(let err): return .from(err, headers: headers)
-            }
+        switch rcReadFile(proc, target, maxBytes: maxBytes) {
+        case .success(let data): return .bytes(data, headers: headers)
+        case .failure(let err): return .from(err, headers: headers)
         }
     }
 
     private func handleRCWrite(_ procName: String, _ target: String, _ data: Data) -> Response {
-        guard let proc = rcSession(process: procName) else {
+        rcOpLock.lock()
+        defer { rcOpLock.unlock() }
+        guard let proc = rcLiveSessionLocked(procName) else {
             return .conflict("No live RemoteCall session for \(procName); init it first (POST /cmd, two-step).")
         }
-        return withRCOp {
-            switch rcWriteFileBackedUp(proc, target, data) {
-            case .failure(let err):
-                return .from(err)
-            case .success(let outcome):
-                return .okText("DANGER COMPLETED: RC wrote \(data.count) bytes to \(target) inside \(procName); \(outcome.backupNote); verified=\(outcome.verified ? 1 : 0)\n")
-            }
+        switch rcWriteFileBackedUp(proc, target, data) {
+        case .failure(let err):
+            return .from(err)
+        case .success(let outcome):
+            return .okText("DANGER COMPLETED: RC wrote \(data.count) bytes to \(target) inside \(procName); \(outcome.backupNote); verified=1\n")
         }
     }
 
     private func handleRCFsOp(_ procName: String, _ target: String, op: String) -> Response {
-        guard let proc = rcSession(process: procName) else {
+        rcOpLock.lock()
+        defer { rcOpLock.unlock() }
+        guard let proc = rcLiveSessionLocked(procName) else {
             return .conflict("No live RemoteCall session for \(procName); init it first (POST /cmd, two-step).")
         }
-        return withRCOp {
-            switch rcFsOp(proc, target, op: op) {
-            case .success:
-                return .okText("DANGER COMPLETED: RC \(op) \(target) inside \(procName)\n")
-            case .failure(let err):
-                return .from(err)
-            }
+        switch rcFsOp(proc, target, op: op) {
+        case .success:
+            return .okText("DANGER COMPLETED: RC \(op) \(target) inside \(procName)\n")
+        case .failure(let err):
+            return .from(err)
         }
     }
 
     private func rcInitSpringBoard() -> Response {
-        let mgr = laramgr.shared
-        if mgr.rcready {
+        let snapshot = laramgr.shared.stateSnapshot()
+        if snapshot.rcready, let existing = snapshot.sbProc,
+           existing.isTargetAlive, !existing.isBroken {
             return .ok(["ok": true, "already": true, "rcready": true],
                        headers: [USBDebugDefaults.dangerHeader: "CRITICAL: RemoteCall session already active"])
         }
+        rcSessionLock.lock()
+        if rcSpringBoardInitInProgress {
+            rcSessionLock.unlock()
+            return .conflict("SpringBoard RemoteCall init is already in progress")
+        }
+        rcSpringBoardInitInProgress = true
+        rcSessionLock.unlock()
+        defer {
+            rcSessionLock.lock()
+            rcSpringBoardInitInProgress = false
+            rcSessionLock.unlock()
+        }
         let sem = DispatchSemaphore(value: 0)
         var ok = false
-        mgr.rcinit(process: USBDebugTarget.springBoard, migbypass: false) { success in
+        laramgr.shared.rcinit(process: USBDebugTarget.springBoard, migbypass: false) { success in
             ok = success
             sem.signal()
         }
@@ -1726,12 +2253,14 @@ final class USBDebugServer: ObservableObject {
             return .text(504, "Gateway Timeout",
                          "RC init (SpringBoard) timed out after \(Int(USBDebugLimits.rcInitTimeout))s; check /status and app logs")
         }
+        let fresh = laramgr.shared.stateSnapshot()
         return .json(ok ? 200 : 500, ok ? "OK" : "Error",
-                     ["ok": ok, "rcready": mgr.rcready, "error": mgr.rcLastError ?? ""])
+                     ["ok": ok, "rcready": fresh.rcready, "error": fresh.rcLastError ?? ""])
     }
 
     private func rcInitDaemon() -> Response {
-        guard laramgr.shared.sbProc != nil else {
+        let snapshot = laramgr.shared.stateSnapshot()
+        guard let sb = snapshot.sbProc, sb.isTargetAlive, !sb.isBroken else {
             return .conflict("SpringBoard RemoteCall session required first (POST /cmd rcinit_springboard, two-step)")
         }
         let result = rcInitProcessInternal(process: USBDebugTarget.daemon,
@@ -1746,10 +2275,13 @@ final class USBDebugServer: ObservableObject {
         guard sig == SIGKILL || sig == SIGTERM || sig == SIGSTOP || sig == SIGCONT else {
             return .badRequest("signal must be SIGKILL(9), SIGTERM(15), SIGSTOP(17) or SIGCONT(19)")
         }
-        guard let proc = rcSession(process: USBDebugTarget.daemon) else {
+        let pidOpt: pid_t? = withRCOp {
+            guard let proc = rcLiveSessionLocked(USBDebugTarget.daemon) else { return nil }
+            return proc.pid
+        }
+        guard let pid = pidOpt else {
             return .conflict("A live remotemanagementd RemoteCall session is required (POST /cmd rcinit_remotemanagementd) to learn its PID safely")
         }
-        let pid = proc.pid
         let r = kill(pid, sig)
         if r == 0 {
             return .ok(["ok": true, "pid": Int(pid), "signal": Int(sig)])
@@ -1781,11 +2313,15 @@ final class USBDebugServer: ObservableObject {
         case "rcinit_remotemanagementd":
             return rcInitDaemon()
         case "rcgetpid_remotemanagementd":
-            guard let proc = rcSession(process: USBDebugTarget.daemon) else {
+            let pidResult: (pid_t, UInt64, Bool)? = withRCOp {
+                guard let proc = rcLiveSessionLocked(USBDebugTarget.daemon) else { return nil }
+                let got = rcCallRaw(proc, "getpid", [])
+                return (proc.pid, got, proc.isTargetAlive)
+            }
+            guard let (pid, got, alive) = pidResult else {
                 return .conflict("No live remotemanagementd RC session; init it first (two-step)")
             }
-            let got = withRCOp { rcCallRaw(proc, "getpid", []) }
-            return .ok(["ok": true, "pid": Int(proc.pid), "getpid": Int(got), "alive": proc.isTargetAlive])
+            return .ok(["ok": true, "pid": Int(pid), "getpid": Int(got), "alive": alive])
         case "rcdestroy":
             destroyDaemonSessionsSerialized()
             mgr.rcdestroy()
@@ -1994,11 +2530,48 @@ extension USBDebugServer {
         let errorCodes = Dictionary(uniqueKeysWithValues: RPCErrorCode.descriptions.map {
             (String($0.0), $0.1)
         })
+        let limits: [String: Any] = [
+            "maxHeaderBytes": USBDebugLimits.maxHeaderBytes,
+            "maxHTTPBodyBytes": USBDebugLimits.maxBodyBytes,
+            "maxRPCBodyBytes": USBDebugLimits.maxRPCBodyBytes,
+            "maxConnections": USBDebugLimits.maxConnections,
+            "maxTotalBufferedBytes": USBDebugLimits.maxTotalBufferedBytes,
+            "connectionTimeoutSeconds": USBDebugLimits.connectionTimeout,
+            "maxPendingConfirms": USBDebugLimits.maxPendingConfirms,
+            "maxLogLines": USBDebugLimits.maxLogLines,
+            "maxFileReadBytes": USBDebugLimits.maxFileReadBytes,
+            "maxRCTargetBytes": USBDebugLimits.maxRCTargetBytes,
+            "defaultRCReadBytes": USBDebugLimits.defaultRCReadBytes,
+            "maxRCReadBytes": USBDebugLimits.maxRCReadBytes,
+            "rcCallTimeoutMillis": USBDebugLimits.rcCallTimeoutMillis,
+            "maxBackupFiles": USBDebugLimits.maxBackupFiles,
+            "maxBackupTotalBytes": USBDebugLimits.maxBackupTotalBytes,
+            "maxDirectoryLimit": USBDebugLimits.maxDirectoryLimit,
+            "maxTreeDepth": USBDebugLimits.maxTreeDepth,
+            "maxTreeEntries": USBDebugLimits.maxTreeEntries,
+            "scriptDefaultTimeoutSeconds": USBDebugLimits.scriptDefaultTimeout,
+            "scriptMinTimeoutSeconds": USBDebugLimits.scriptMinTimeout,
+            "scriptMaxTimeoutSeconds": USBDebugLimits.scriptMaxTimeout,
+            "maxKernelBufferBytes": USBDebugLimits.maxKernelBufferBytes,
+            "maxHostAllocBytes": USBDebugLimits.maxHostAllocBytes,
+            "maxMemoryTransferBytes": USBDebugLimits.maxMemoryTransferBytes,
+            "maxScriptArgs": USBDebugLimits.maxScriptArgs,
+            "maxScriptSleepMillis": USBDebugLimits.maxScriptSleepMillis,
+            "maxTextBytes": USBDebugLimits.maxTextBytes,
+            "maxClipboardBytes": USBDebugLimits.maxClipboardBytes,
+            "maxBundleIdBytes": USBDebugLimits.maxBundleIdBytes,
+            "maxURLBytes": USBDebugLimits.maxURLBytes,
+            "maxRPCBatch": USBDebugLimits.maxRPCBatch,
+        ]
         return [
             "apiVersion": USBDebugDefaults.apiVersion,
             "transport": ["http": "/v1/rpc",
                           "authHeader": "X-Lara-Token",
-                          "maxBodyBytes": USBDebugLimits.maxRPCBodyBytes],
+                          "maxBodyBytes": USBDebugLimits.maxRPCBodyBytes,
+                          "maxHeaderBytes": USBDebugLimits.maxHeaderBytes,
+                          "maxConnections": USBDebugLimits.maxConnections,
+                          "connectionTimeoutSeconds": USBDebugLimits.connectionTimeout],
+            "limits": limits,
             "methods": usbRPCMethodSpecs.map { $0.object },
             "uiSession": [
                 "requiredForUIAndAppMethods": true,
@@ -2009,7 +2582,7 @@ extension USBDebugServer {
                 "screenAwakeKeys": UIAutomationSessionManager.screenAwakeKeys,
             ],
             "errorCodes": errorCodes,
-            "notes": "Coordinates are screen points in the current orientation and are converted to fixed-portrait digitizer space. UI/app methods require the UI Automation toggle plus an active UI session (ui.session.begin) and sessionId/session on each call. ui.getClipboard and ui.screenshot also require a session (screenshots are privacy-sensitive); ui.screenshot returns base64 PNG/JPEG with width/height/bytes/sha256 and may fail honestly when locked, in the background, or when private capture symbols are unavailable (check ui.capabilities.screenshot). daemon.enable/disable require Allow Dangerous Writes. HID injection additionally requires the com.apple.private.hid.client.event-dispatch entitlement; check ui.capabilities/uiAutomationStatus for actual availability.",
+            "notes": "Coordinates are screen points in the current orientation and are converted to fixed-portrait digitizer space. UI/app methods require the UI Automation toggle plus an active UI session (ui.session.begin) and sessionId/session on each call. ui.getClipboard and ui.screenshot also require a session (screenshots are privacy-sensitive); ui.screenshot returns base64 PNG/JPEG with width/height/bytes/sha256 and may fail honestly when locked, in the background, or when private capture symbols are unavailable (check ui.capabilities.screenshot). daemon.enable/disable require Allow Dangerous Writes. HID injection additionally requires the com.apple.private.hid.client.event-dispatch entitlement; check ui.capabilities/uiAutomationStatus for actual availability. HID dispatch RPC results report dispatched=true/verified=false because IOHIDEventSystemClientDispatchEvent cannot confirm delivery.",
         ]
     }
 
@@ -2258,20 +2831,19 @@ extension USBDebugServer {
                                       message: "Invalid Request: id must be string, number, or null")
             }
         }
+        // Only a syntactically valid Request without id is a notification.
+        // Invalid envelopes without id must return Invalid Request (id null).
         guard let jsonrpc = obj["jsonrpc"] as? String, jsonrpc == "2.0" else {
-            if !idPresent { return nil }
             return rpcErrorObject(id: responseId, code: RPCErrorCode.invalidRequest,
                                   message: "Invalid Request: jsonrpc must be \"2.0\"")
         }
         guard let method = obj["method"] as? String, !method.isEmpty else {
-            if !idPresent { return nil }
             return rpcErrorObject(id: responseId, code: RPCErrorCode.invalidRequest,
                                   message: "Invalid Request: missing method")
         }
         var params: [String: Any] = [:]
         if let rawParams = obj["params"] {
             guard let objectParams = rawParams as? [String: Any] else {
-                if !idPresent { return nil }
                 return rpcErrorObject(id: responseId, code: RPCErrorCode.invalidParams,
                                       message: "Invalid params: params must be an object")
             }
@@ -2366,6 +2938,9 @@ extension USBDebugServer {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Invalid ttlSeconds")
             case .failure(.randomFailure):
                 return rpcErrorObject(id: id, code: RPCErrorCode.internalError, message: "Could not generate session id")
+            case .failure(.permissionDenied):
+                return rpcErrorObject(id: id, code: RPCErrorCode.permissionDenied,
+                    message: "UI automation is disabled; enable Daemon UI Automation in lara settings")
             case .failure(.invalidSession):
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidSession, message: "Invalid UI session")
             }
@@ -2390,9 +2965,7 @@ extension USBDebugServer {
                 ])
             case .failure(.invalidSession):
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidSession, message: "UI session is invalid or does not match the active session")
-            case .failure(.invalidTTL):
-                return rpcErrorObject(id: id, code: RPCErrorCode.internalError, message: "Unexpected session error")
-            case .failure(.randomFailure):
+            case .failure(.invalidTTL), .failure(.randomFailure), .failure(.permissionDenied):
                 return rpcErrorObject(id: id, code: RPCErrorCode.internalError, message: "Unexpected session error")
             }
         case "ui.session.status":
@@ -2420,13 +2993,33 @@ extension USBDebugServer {
         }
     }
 
+    private func invalidSessionError(sessionId: String, id: Any) -> [String: Any]? {
+        guard UIAutomationSessionManager.shared.isSessionValid(sessionId: sessionId) else {
+            return rpcErrorObject(id: id, code: RPCErrorCode.invalidSession,
+                                  message: "UI session is missing, expired, or invalid; call ui.session.begin")
+        }
+        return nil
+    }
+
+    private func withUISessionOperation(sessionId: String, id: Any,
+                                        _ body: () -> [String: Any]) -> [String: Any] {
+        guard let token = UIAutomationSessionManager.shared.beginOperation(sessionId: sessionId) else {
+            return rpcErrorObject(id: id, code: RPCErrorCode.invalidSession,
+                                  message: "UI session is missing, expired, or invalid; call ui.session.begin")
+        }
+        defer { UIAutomationSessionManager.shared.endOperation() }
+        guard UIAutomationSessionManager.shared.isOperationValid(token) else {
+            return rpcErrorObject(id: id, code: RPCErrorCode.invalidSession,
+                                  message: "UI session was ended or disabled before the action ran")
+        }
+        return body()
+    }
+
     private func rpcExecuteUIMethod(method: String, params: [String: Any], id: Any, sessionId: String) -> [String: Any] {
         guard UIAutomationSessionManager.shared.isSessionValid(sessionId: sessionId) else {
             return rpcErrorObject(id: id, code: RPCErrorCode.invalidSession,
                                   message: "UI session is missing, expired, or invalid; call ui.session.begin")
         }
-        let status = automationStatusObject()
-        let geo = geometryForStatus(status)
         let maxTextBytes = USBDebugLimits.maxTextBytes
         let maxClipboardBytes = USBDebugLimits.maxClipboardBytes
 
@@ -2443,6 +3036,9 @@ extension USBDebugServer {
             case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
             case .success(let value): y = value
             }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let status = automationStatusObject()
+            let geo = geometryForStatus(status)
             if let providerError = touchProviderError(status, id: id, requireKeyboard: false) {
                 return providerError
             }
@@ -2452,10 +3048,11 @@ extension USBDebugServer {
             guard pointInBounds(x, y, geo) else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Coordinates out of screen bounds")
             }
-            if let err = touchSessionError(sessionId: sessionId, id: id) { return err }
-            let ok = lara_automation_tap(x, y)
-            return ok ? rpcSuccessObject(id: id, result: ["performed": true])
-                      : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let ok = lara_automation_tap(x, y)
+                return ok ? rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false])
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+            }
         case "ui.longPress":
             let x: Double, y: Double, duration: Double
             switch rpcRequiredNumber(params, "x") {
@@ -2474,6 +3071,9 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "duration must be between \(USBDebugLimits.minLongPressDuration) and \(USBDebugLimits.maxLongPressDuration) seconds")
                 }
             }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let status = automationStatusObject()
+            let geo = geometryForStatus(status)
             if let providerError = touchProviderError(status, id: id, requireKeyboard: false) {
                 return providerError
             }
@@ -2483,10 +3083,11 @@ extension USBDebugServer {
             guard pointInBounds(x, y, geo) else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Coordinates out of screen bounds")
             }
-            if let err = touchSessionError(sessionId: sessionId, id: id) { return err }
-            let ok = lara_automation_long_press(x, y, duration)
-            return ok ? rpcSuccessObject(id: id, result: ["performed": true])
-                      : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let ok = lara_automation_long_press(x, y, duration)
+                return ok ? rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false])
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+            }
         case "ui.swipe":
             let x1: Double, y1: Double, x2: Double, y2: Double, duration: Double
             switch rpcRequiredNumber(params, "x1") {
@@ -2513,6 +3114,9 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "duration must be between \(USBDebugLimits.minSwipeDuration) and \(USBDebugLimits.maxSwipeDuration) seconds")
                 }
             }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let status = automationStatusObject()
+            let geo = geometryForStatus(status)
             if let providerError = touchProviderError(status, id: id, requireKeyboard: false) {
                 return providerError
             }
@@ -2522,45 +3126,66 @@ extension USBDebugServer {
             guard pointInBounds(x1, y1, geo) && pointInBounds(x2, y2, geo) else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Coordinates out of screen bounds")
             }
-            if let err = touchSessionError(sessionId: sessionId, id: id) { return err }
-            let ok = lara_automation_swipe(x1, y1, x2, y2, duration)
-            return ok ? rpcSuccessObject(id: id, result: ["performed": true])
-                      : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let ok = lara_automation_swipe(x1, y1, x2, y2, duration)
+                return ok ? rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false])
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+            }
         case "ui.typeText":
             let text: String
             switch rpcStringParam(params, "text", maxBytes: maxTextBytes) {
             case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
             case .success(let value): text = value
             }
+            guard !text.isEmpty else {
+                return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "text must be non-empty")
+            }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let status = automationStatusObject()
             if let providerError = touchProviderError(status, id: id, requireKeyboard: true) {
                 return providerError
             }
-            if let err = touchSessionError(sessionId: sessionId, id: id) { return err }
-            let ok = text.withCString { lara_automation_type_text($0) }
-            return ok ? rpcSuccessObject(id: id, result: ["performed": true])
-                      : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
-                                       message: "UI keyboard provider unavailable or text is not valid UTF-8")
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let ok = text.withCString { lara_automation_type_text($0) }
+                return ok ? rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false])
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                           message: "UI keyboard provider unavailable or pasteboard/HID dispatch failed")
+            }
         case "ui.pressHome":
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let status = automationStatusObject()
             if let providerError = touchProviderError(status, id: id, requireKeyboard: true) {
                 return providerError
             }
-            if let err = touchSessionError(sessionId: sessionId, id: id) { return err }
-            let ok = lara_automation_press_home()
-            return ok ? rpcSuccessObject(id: id, result: ["performed": true])
-                      : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let ok = lara_automation_press_home()
+                return ok ? rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false])
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+            }
         case "ui.setClipboard":
             let text: String
             switch rpcStringParam(params, "text", maxBytes: maxClipboardBytes) {
             case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
             case .success(let value): text = value
             }
-            if let err = touchSessionError(sessionId: sessionId, id: id) { return err }
-            let ok = text.withCString { lara_automation_set_clipboard($0) }
-            return ok ? rpcSuccessObject(id: id, result: ["ok": true])
-                      : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Could not set clipboard")
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let ok = text.withCString { lara_automation_set_clipboard($0) }
+                return ok ? rpcSuccessObject(id: id, result: ["ok": true])
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Could not set clipboard")
+            }
         case "ui.getClipboard":
-            if let err = touchSessionError(sessionId: sessionId, id: id) { return err }
-            return rpcSuccessObject(id: id, result: ["text": lara_automation_get_clipboard() ?? ""])
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                guard let text = lara_automation_get_clipboard() else {
+                    return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false])
+                }
+                guard text.utf8.count <= maxClipboardBytes else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                          message: "Clipboard text exceeds \(maxClipboardBytes) byte read cap")
+                }
+                return rpcSuccessObject(id: id, result: ["text": text, "available": true])
+            }
         case "ui.screenshot":
             var shotFormat = "png"
             switch rpcOptionalStringParam(params, "format", maxBytes: 16) {
@@ -2585,10 +3210,15 @@ extension USBDebugServer {
             case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
             case .success(let value):
                 if let value {
-                    guard value >= 0.0 && value <= 1.0 else {
-                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "quality must be between 0 and 1")
+                    if shotFormat == "jpeg" {
+                        guard value >= 0.0 && value <= 1.0 else {
+                            return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "quality must be between 0 and 1")
+                        }
+                        shotQuality = value
+                    } else {
+                        // Quality is ignored for PNG; keep the native call valid.
+                        shotQuality = 0.8
                     }
-                    shotQuality = value
                 }
             }
             var shotMaxWidth = 0.0
@@ -2604,30 +3234,38 @@ extension USBDebugServer {
                     shotMaxWidth = value
                 }
             }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
             let shotStatus = screenshotStatusObject()
             guard (shotStatus["available"] as? Bool) == true else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
                     message: "Screenshot capture unavailable: no supported capture API found",
-                    data: ["screenshot": shotStatus])
+                    data: ["screenshot": shotStatus, "attempts": [String]()])
             }
-            if let err = touchSessionError(sessionId: sessionId, id: id) { return err }
-            var shotError: NSError?
-            guard let shot = lara_screenshot_capture(shotFormat, shotQuality, shotMaxWidth, &shotError) else {
-                let message = shotError?.localizedDescription ?? "Screenshot capture failed"
-                var data: [String: Any] = ["screenshot": screenshotStatusObject()]
-                if let attempts = shotError?.userInfo["attempts"] {
-                    data["attempts"] = attempts
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                var shotError: NSError?
+                guard let shot = lara_screenshot_capture(shotFormat, shotQuality, shotMaxWidth, &shotError) else {
+                    let message = shotError?.localizedDescription ?? "Screenshot capture failed"
+                    var attempts: [String] = []
+                    if let raw = shotError?.userInfo["attempts"] as? [String] {
+                        attempts = raw
+                    } else if let raw = shotError?.userInfo["attempts"] as? [Any] {
+                        attempts = raw.map { String(describing: $0) }
+                    }
+                    let data: [String: Any] = [
+                        "screenshot": self.screenshotStatusObject(),
+                        "attempts": attempts,
+                    ]
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: message, data: data)
                 }
-                return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: message, data: data)
+                var result = shot
+                guard let payload = result.removeValue(forKey: "data") as? Data else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.internalError, message: "Screenshot capture returned no data")
+                }
+                result["bytes"] = payload.count
+                result["sha256"] = self.sha256Hex(payload)
+                result["base64"] = payload.base64EncodedString()
+                return rpcSuccessObject(id: id, result: result)
             }
-            var result = shot
-            guard let payload = result.removeValue(forKey: "data") as? Data else {
-                return rpcErrorObject(id: id, code: RPCErrorCode.internalError, message: "Screenshot capture returned no data")
-            }
-            result["bytes"] = payload.count
-            result["sha256"] = sha256Hex(payload)
-            result["base64"] = payload.base64EncodedString()
-            return rpcSuccessObject(id: id, result: result)
         case "app.launch":
             let bundle: String
             switch rpcStringParam(params, "bundleId", maxBytes: USBDebugLimits.maxBundleIdBytes) {
@@ -2638,13 +3276,16 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "bundleId must be a non-empty bundle identifier")
                 }
             }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let status = automationStatusObject()
             guard (status["appControlAvailable"] as? Bool) == true else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "App launch provider unavailable (LSApplicationWorkspace missing)")
             }
-            if let err = touchSessionError(sessionId: sessionId, id: id) { return err }
-            let ok = bundle.withCString { lara_automation_open_app($0) }
-            return ok ? rpcSuccessObject(id: id, result: ["launched": true])
-                      : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Could not launch app")
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let ok = bundle.withCString { lara_automation_open_app($0) }
+                return ok ? rpcSuccessObject(id: id, result: ["launched": true])
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Could not launch app")
+            }
         case "app.openURL":
             let url: String
             switch rpcStringParam(params, "url", maxBytes: USBDebugLimits.maxURLBytes) {
@@ -2662,21 +3303,15 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "url must be a valid non-file URL with a scheme")
                 }
             }
-            if let err = touchSessionError(sessionId: sessionId, id: id) { return err }
-            let ok = url.withCString { lara_automation_open_url($0) }
-            return ok ? rpcSuccessObject(id: id, result: ["opened": true])
-                      : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Could not open URL")
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let ok = url.withCString { lara_automation_open_url($0) }
+                return ok ? rpcSuccessObject(id: id, result: ["opened": true])
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Could not open URL")
+            }
         default:
             return rpcErrorObject(id: id, code: RPCErrorCode.methodNotFound, message: "Unknown UI/app method")
         }
-    }
-
-    private func touchSessionError(sessionId: String, id: Any) -> [String: Any]? {
-        guard UIAutomationSessionManager.shared.validateAndTouch(sessionId: sessionId) else {
-            return rpcErrorObject(id: id, code: RPCErrorCode.invalidSession,
-                                  message: "UI session is missing, expired, or invalid; call ui.session.begin")
-        }
-        return nil
     }
 
     private func touchProviderError(_ status: [String: Any], id: Any,
@@ -2697,17 +3332,13 @@ extension USBDebugServer {
         return scriptError(body.isEmpty ? "HTTP \(r.status)" : body)
     }
 
-    private func scriptWithRC(_ process: String, _ body: (RemoteCall) -> String) -> String {
-        guard let proc = rcSession(process: process) else {
+    private func scriptWithRCOp(_ process: String, _ body: (RemoteCall) -> String) -> String {
+        rcOpLock.lock()
+        defer { rcOpLock.unlock() }
+        guard let proc = rcLiveSessionLocked(process) else {
             return scriptError("no live RemoteCall session for \(process); init it first")
         }
         return body(proc)
-    }
-
-    private func scriptWithRCOp(_ process: String, _ body: (RemoteCall) -> String) -> String {
-        return scriptWithRC(process) { proc in
-            return withRCOp { body(proc) }
-        }
     }
 
     private func plistJSONSafeValue(_ obj: Any) -> Any {
@@ -2834,29 +3465,71 @@ extension USBDebugServer {
     private func rcInitProcessInternal(process: String, service: String,
                                        framework: String?, notifyName: String?) -> [String: Any] {
         let mgr = laramgr.shared
-        guard let sb = mgr.sbProc else {
-            return ["ok": false, "error": "SpringBoard RemoteCall session required first"]
+        let initial = mgr.stateSnapshot()
+        guard let sb = initial.sbProc, sb.isTargetAlive, !sb.isBroken else {
+            return ["ok": false, "error": "SpringBoard RemoteCall session required first or is broken/not alive"]
         }
-        if let existing = rcSession(process: process) {
-            let got = withRCOp { rcCallRaw(existing, "getpid", []) }
+        let existingInfo: [String: Any]? = withRCOp {
+            guard let existing = rcLiveSessionLocked(process) else { return nil }
+            let got = rcCallRaw(existing, "getpid", [])
             return ["ok": true, "already": true, "process": process,
                     "pid": Int(existing.pid), "getpid": Int(got)]
         }
-        guard sb.isTargetAlive, !sb.isBroken else {
-            return ["ok": false, "error": "SpringBoard RemoteCall session is broken or target is not alive"]
+        if let existingInfo { return existingInfo }
+
+        rcSessionLock.lock()
+        if rcClosedForBackground {
+            rcSessionLock.unlock()
+            return ["ok": false, "error": "RemoteCall sessions are closed for background teardown; return to foreground and retry", "attempts": 0]
         }
+        if rcInitInProgress.contains(process) {
+            rcSessionLock.unlock()
+            return ["ok": false, "error": "init already in progress for \(process)", "attempts": 0]
+        }
+        rcInitInProgress.insert(process)
+        let generation = rcGeneration
+        let lifecycleGeneration = initial.lifecycleGeneration
+        // Remove any stale/broken stored session before replacing it.
+        var broken: RemoteCall? = nil
+        if process == USBDebugTarget.daemon {
+            if let p = rcDaemonProc, !(p.isTargetAlive && !p.isBroken) {
+                broken = p
+                rcDaemonProc = nil
+            }
+        } else if process != USBDebugTarget.springBoard {
+            if let p = rcExtraSessions[process], !(p.isTargetAlive && !p.isBroken) {
+                broken = p
+                rcExtraSessions.removeValue(forKey: process)
+            }
+        }
+        rcSessionLock.unlock()
+        defer {
+            rcSessionLock.lock()
+            rcInitInProgress.remove(process)
+            rcSessionLock.unlock()
+        }
+        if let broken {
+            withRCOp { broken.destroy() }
+        }
+
         let start = Date()
         var created: RemoteCall?
         var attempts = 0
         while created == nil && attempts < USBDebugLimits.rcInitMaxAttempts
                 && Date().timeIntervalSince(start) < USBDebugLimits.rcInitMaxSeconds {
             attempts += 1
+            let current = mgr.stateSnapshot()
+            guard current.lifecycleGeneration == lifecycleGeneration else {
+                return ["ok": false, "error": "lifecycle changed during RC init", "attempts": attempts]
+            }
             guard sb.isTargetAlive, !sb.isBroken else {
                 return ["ok": false, "error": "SpringBoard RemoteCall session became unusable", "attempts": attempts]
             }
             // Make sure the target is already running and settled before touching it.
             if !processExists(process) {
-                wake_up_daemon(sb, service, framework)
+                USBDebugServer.shared.withRCOperationLock {
+                    wake_up_daemon(sb, service, framework)
+                }
                 var up = false
                 for _ in 0..<USBDebugLimits.rcProcessWaitPolls {
                     if processExists(process) { up = true; break }
@@ -2877,7 +3550,6 @@ extension USBDebugServer {
                 if let n = notifyName, !n.isEmpty {
                     n.withCString { lara_usdbg_notify_post($0) }
                 }
-                wakeTimer.cancel()
             }
             wakeTimer.resume()
             let sem = DispatchSemaphore(value: 0)
@@ -2897,16 +3569,25 @@ extension USBDebugServer {
         }
         guard let proc = created else {
             return ["ok": false,
-                    "error": RemoteCall.lastInitError() ?? mgr.rcLastError ?? "init returned nil",
+                    "error": RemoteCall.lastInitError() ?? mgr.stateSnapshot().rcLastError ?? "init returned nil",
                     "attempts": attempts]
         }
+        let lifecycleNow = mgr.stateSnapshot().lifecycleGeneration
         rcSessionLock.lock()
-        if process == USBDebugTarget.daemon {
-            rcDaemonProc = proc
-        } else {
-            rcExtraSessions[process] = proc
+        var stored = false
+        if !rcClosedForBackground && rcGeneration == generation && lifecycleNow == lifecycleGeneration {
+            if process == USBDebugTarget.daemon {
+                rcDaemonProc = proc
+            } else {
+                rcExtraSessions[process] = proc
+            }
+            stored = true
         }
         rcSessionLock.unlock()
+        guard stored else {
+            withRCOp { proc.destroy() }
+            return ["ok": false, "error": "lifecycle changed during RC init; new session discarded", "attempts": attempts]
+        }
         let got = withRCOp { rcCallRaw(proc, "getpid", []) }
         return ["ok": true, "process": process, "pid": Int(proc.pid),
                 "getpid": Int(got), "alive": proc.isTargetAlive, "attempts": attempts]
@@ -2977,10 +3658,14 @@ extension USBDebugServer {
     }
 
     private func scriptRCPid(_ process: String) -> String {
-        guard let proc = rcSession(process: process) else {
+        let pid: pid_t? = withRCOp {
+            guard let proc = rcLiveSessionLocked(process) else { return nil }
+            return proc.pid
+        }
+        guard let pid else {
             return scriptJSON(["ok": true, "pid": NSNull()])
         }
-        return scriptJSON(["ok": true, "pid": Int(proc.pid)])
+        return scriptJSON(["ok": true, "pid": Int(pid)])
     }
 
     private func scriptRCMemRead(_ process: String, _ ptrStr: String, _ sizeStr: String) -> String {
@@ -3030,6 +3715,9 @@ extension USBDebugServer {
     }
 
     private func scriptRCAllocString(_ process: String, _ str: String) -> String {
+        guard str.utf8.count + 1 <= USBDebugLimits.maxRCTargetBytes else {
+            return scriptError("string exceeds \(USBDebugLimits.maxRCTargetBytes) byte cap")
+        }
         return scriptWithRCOp(process) { proc in
             let ptr = rcAllocTargetString(proc, str)
             guard ptr != 0 else { return scriptError("target string allocation failed") }
@@ -3071,9 +3759,14 @@ extension USBDebugServer {
     }
 
     private func destroyDaemonSessionsSerialized() {
-        let all = takeDaemonSessions()
-        withRCOp {
-            for p in all { p.destroy() }
+        let work: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.performDaemonSessionsDestroy(markClosed: false)
+        }
+        if DispatchQueue.getSpecific(key: rcDestroyQueueKey) != nil {
+            work()
+        } else {
+            rcDestroyQueue.sync(execute: work)
         }
     }
 
@@ -3334,6 +4027,9 @@ extension USBDebugServer {
     private func scriptKWriteBuf(_ addrStr: String, _ b64: String) -> String {
         guard let a = scriptParseU64(addrStr) else { return scriptError("invalid address") }
         guard let data = Data(base64Encoded: b64) else { return scriptError("invalid base64") }
+        guard data.count <= USBDebugLimits.maxKernelBufferBytes else {
+            return scriptError("invalid size (max \(USBDebugLimits.maxKernelBufferBytes) bytes)")
+        }
         data.withUnsafeBytes { raw in
             ds_kwritebuf(a, raw.baseAddress, UInt64(data.count))
         }
@@ -3378,9 +4074,20 @@ extension USBDebugServer {
     }
 
     private func scriptToolkit() -> String? {
-        guard let url = Bundle.main.url(forResource: USBDebugPaths.toolkitResourceName,
-                                        withExtension: USBDebugPaths.toolkitResourceExtension) else { return nil }
-        return try? String(contentsOf: url, encoding: .utf8)
+        let name = USBDebugPaths.toolkitResourceName
+        let ext = USBDebugPaths.toolkitResourceExtension
+        let candidates: [URL?] = [
+            Bundle.main.url(forResource: name, withExtension: ext),
+            Bundle.main.url(forResource: name, withExtension: ext, subdirectory: "classes"),
+            Bundle.main.url(forResource: name, withExtension: ext, subdirectory: "lara/classes"),
+        ]
+        for case let url? in candidates {
+            if let source = try? String(contentsOf: url, encoding: .utf8) {
+                return source
+            }
+        }
+        print("[usbdebug] bundled toolkit resource missing: \(name).\(ext)")
+        return nil
     }
 
     private func scriptPrelude() -> String {
@@ -3500,6 +4207,9 @@ extension USBDebugServer {
                 return scriptJSON(["ok": true, "ptr": scriptHex(UInt64(UInt(bitPattern: p)))])
             },
             "__allocString": jsBlock1 { s in
+                guard s.utf8.count + 1 <= USBDebugLimits.maxHostAllocBytes else {
+                    return scriptError("invalid size (max \(USBDebugLimits.maxHostAllocBytes) bytes)")
+                }
                 guard let p = strdup(s) else { return scriptError("strdup failed") }
                 return scriptJSON(["ok": true, "ptr": scriptHex(UInt64(UInt(bitPattern: p)))])
             },
@@ -3526,6 +4236,9 @@ extension USBDebugServer {
             "__memWrite": jsBlock2 { p, b64 in
                 guard let a = scriptParseU64(p) else { return scriptError("invalid pointer") }
                 guard let d = Data(base64Encoded: b64) else { return scriptError("invalid base64") }
+                guard d.count <= USBDebugLimits.maxMemoryTransferBytes else {
+                    return scriptError("invalid size (max \(USBDebugLimits.maxMemoryTransferBytes) bytes)")
+                }
                 var ok = true
                 d.withUnsafeBytes { buf in
                     if let base = buf.baseAddress, d.count > 0 {
@@ -3546,8 +4259,9 @@ extension USBDebugServer {
     private func runScript(_ code: String, timeout: Double = USBDebugLimits.scriptDefaultTimeout,
                            keepRC: Bool = false) -> Response {
         scriptLock.lock()
+        let preexistingSessions = daemonSessionIdentitySet()
         defer {
-            if !keepRC { destroyDaemonSessionsSerialized() }
+            if !keepRC { destroyDaemonSessions(createdAfter: preexistingSessions) }
             scriptLock.unlock()
         }
         guard let ctx = JSContext() else {

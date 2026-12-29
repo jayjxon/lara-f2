@@ -54,6 +54,9 @@ enum USBDebugLimits {
     static let maxRPCBodyBytes = 1024 * 1024
     static let receiveChunkBytes = 65_536
     static let maxConnections = 64
+    static let maxPendingConfirms = 128
+    static let connectionTimeout: TimeInterval = 30
+    static let maxTotalBufferedBytes = 128 * 1024 * 1024
     static let maxLogLines = 10_000
     static let defaultLogLines = 200
     static let defaultRPCLogLines = 100
@@ -61,6 +64,9 @@ enum USBDebugLimits {
 
     // Filesystem and directory listings.
     static let fileChunkBytes = 65_536
+    static let maxFileReadBytes = 64 * 1024 * 1024
+    static let maxBackupFiles = 200
+    static let maxBackupTotalBytes = 256 * 1024 * 1024
     static let maxDirectoryLimit = 10_000
     static let defaultDirectoryLimit = 1_000
     static let defaultTreeDepth = 2
@@ -72,7 +78,8 @@ enum USBDebugLimits {
     static let maxRCTargetBytes = 64 * 1024 * 1024
     static let defaultRCReadBytes = 16 * 1024 * 1024
     static let maxRCReadBytes = 64 * 1024 * 1024
-    static let rcCallTimeout: TimeInterval = 100
+    // RemoteCall.doStable takes timeout in milliseconds; 10s effective.
+    static let rcCallTimeoutMillis: Int32 = 10_000
     static let rcInitTimeout: TimeInterval = 60
     static let rcResponseTimeout: TimeInterval = 14
     static let rcInitMaxAttempts = 5
@@ -116,6 +123,7 @@ enum USBDebugTarget {
 
     // Darwin open/mmap/mkdir constants used by the RemoteCall FFI.
     static let openReadOnly: UInt64 = 0
+    static let openWriteCreate: UInt64 = 0x201
     static let openWriteCreateTruncate: UInt64 = 0x601
     static let fileMode: UInt64 = 0o644
     static let directoryMode: UInt64 = 0o755
@@ -144,4 +152,10 @@ enum USBDebugPaths {
     static func isAppWritable(_ path: String) -> Bool {
         path.hasPrefix(documentsDirectory.path + "/") || path.hasPrefix(temporaryDirectory)
     }
+}
+
+/// Process-wide lock for kernel VFS/plist mutations shared by the HTTP bridge,
+/// PreferenceStore and screen-power restore code.
+enum USBDebugLocks {
+    static let vfs = NSRecursiveLock()
 }

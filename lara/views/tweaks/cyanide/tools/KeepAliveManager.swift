@@ -24,20 +24,63 @@ final class KeepAliveManager: ObservableObject {
     private var observersInstalled = false
     private var externalOwners: Set<String> = []
     private let lock = NSRecursiveLock()
+    // Lock-protected authoritative state; @Published mirrors are only written on main.
+    private var runningState = false
+    private var enabledState = false
+    private var lastMessageState: String?
 
     private init() {
-        enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        enabledState = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        enabled = enabledState
     }
 
     private var shouldRunLocked: Bool {
-        enabled || !externalOwners.isEmpty
+        enabledState || !externalOwners.isEmpty
+    }
+
+    private var isPlaybackRunningLocked: Bool {
+        runningState && player?.isPlaying == true
+    }
+
+    private func publishLocked() {
+        let r = runningState
+        let e = enabledState
+        let m = lastMessageState
+        let apply = { [weak self] in
+            guard let self else { return }
+            if self.running != r { self.running = r }
+            if self.enabled != e { self.enabled = e }
+            if self.lastMessage != m { self.lastMessage = m }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
+    private func setLastMessageLocked(_ message: String?) {
+        lastMessageState = message
+        publishLocked()
+    }
+
+    private func setRunningLocked(_ value: Bool) {
+        runningState = value
+        publishLocked()
     }
 
     /// Thread-safe snapshot for daemon/status code that runs off the main thread.
+    /// `running` also verifies the AVAudioPlayer is actually playing, so a
+    /// silently stopped/cancelled player cannot be reported as healthy.
     func snapshot() -> (enabled: Bool, running: Bool, lastMessage: String?) {
         lock.lock()
         defer { lock.unlock() }
-        return (enabled, running, lastMessage)
+        let live = isPlaybackRunningLocked
+        if runningState != live {
+            runningState = live
+            publishLocked()
+        }
+        return (enabledState, live, lastMessageState)
     }
 
     /// Daemon-style ownership independent of the user's stored cyanideKeepAlive
@@ -48,15 +91,15 @@ final class KeepAliveManager: ObservableObject {
         lock.lock()
         defer { lock.unlock() }
         externalOwners.insert(owner)
-        if running, player?.isPlaying == true { return true }
+        if isPlaybackRunningLocked { return true }
         if armLocked() {
-            running = true
+            setRunningLocked(true)
             installObserversIfNeeded()
-            lastMessage = "Keep Alive running."
+            setLastMessageLocked("Keep Alive running.")
             cyLog("[keepalive] acquired by \(owner)")
             return true
         }
-        running = false
+        setRunningLocked(false)
         cyLog("[keepalive] acquire failed for \(owner)")
         return false
     }
@@ -69,12 +112,12 @@ final class KeepAliveManager: ObservableObject {
             stopLocked(reason: "released by \(owner)", logMessage: "Keep Alive disabled.")
             return
         }
-        if running, player?.isPlaying == true { return }
+        if isPlaybackRunningLocked { return }
         if armLocked() {
-            running = true
+            setRunningLocked(true)
             installObserversIfNeeded()
         } else {
-            running = false
+            setRunningLocked(false)
         }
     }
 
@@ -85,13 +128,13 @@ final class KeepAliveManager: ObservableObject {
     }
 
     private func stopLocked(reason: String, logMessage: String) {
-        let wasArmed = player != nil || running
+        let wasArmed = player != nil || runningState
         player?.stop()
         player = nil
-        running = false
+        setRunningLocked(false)
         deactivateSession()
         if wasArmed {
-            lastMessage = logMessage
+            setLastMessageLocked(logMessage)
             cyLog("[keepalive] stopped (\(reason))")
         }
     }
@@ -140,8 +183,8 @@ final class KeepAliveManager: ObservableObject {
             try wav.write(to: url, options: .atomic)
             return true
         } catch {
-            lastMessage = "Could not create silent audio: \(error.localizedDescription)"
-            cyLog("[keepalive] \(lastMessage ?? "")")
+            setLastMessageLocked("Could not create silent audio: \(error.localizedDescription)")
+            cyLog("[keepalive] \(lastMessageState ?? "")")
             return false
         }
     }
@@ -159,8 +202,8 @@ final class KeepAliveManager: ObservableObject {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
         } catch {
-            lastMessage = "Audio session failed: \(error.localizedDescription)"
-            cyLog("[keepalive] \(lastMessage ?? "")")
+            setLastMessageLocked("Audio session failed: \(error.localizedDescription)")
+            cyLog("[keepalive] \(lastMessageState ?? "")")
             return false
         }
         if player == nil {
@@ -176,16 +219,16 @@ final class KeepAliveManager: ObservableObject {
                 p.prepareToPlay()
                 player = p
             } catch {
-                lastMessage = "Audio player failed: \(error.localizedDescription)"
-                cyLog("[keepalive] \(lastMessage ?? "")")
+                setLastMessageLocked("Audio player failed: \(error.localizedDescription)")
+                cyLog("[keepalive] \(lastMessageState ?? "")")
                 deactivateSession()
                 return false
             }
         }
         guard let player else { return false }
         if !player.isPlaying && !player.play() {
-            lastMessage = "Audio player refused to start."
-            cyLog("[keepalive] \(lastMessage ?? "")")
+            setLastMessageLocked("Audio player refused to start.")
+            cyLog("[keepalive] \(lastMessageState ?? "")")
             deactivateSession()
             return false
         }
@@ -196,13 +239,16 @@ final class KeepAliveManager: ObservableObject {
         lock.lock()
         defer { lock.unlock() }
         guard shouldRunLocked else { return }
-        if let player, player.isPlaying { return }
+        if player?.isPlaying == true {
+            if !runningState { setRunningLocked(true) }
+            return
+        }
         if armLocked() {
-            running = true
-            lastMessage = "Revived (\(reason))."
+            setRunningLocked(true)
+            setLastMessageLocked("Revived (\(reason)).")
             cyLog("[keepalive] revived (\(reason))")
         } else {
-            running = false
+            setRunningLocked(false)
             cyLog("[keepalive] revive failed (\(reason))")
         }
     }
@@ -214,11 +260,11 @@ final class KeepAliveManager: ObservableObject {
         player?.stop()
         player = nil
         if armLocked() {
-            running = true
-            lastMessage = "Rebuilt after \(reason)."
+            setRunningLocked(true)
+            setLastMessageLocked("Rebuilt after \(reason).")
             cyLog("[keepalive] rebuilt after \(reason)")
         } else {
-            running = false
+            setRunningLocked(false)
         }
     }
 
@@ -238,10 +284,11 @@ final class KeepAliveManager: ObservableObject {
             self?.rebuild("mediaservices reset")
         }
         nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
+            guard let self else { return }
             guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
             if reason == .oldDeviceUnavailable || reason == .newDeviceAvailable || reason == .override {
-                self?.revive("route change")
+                self.revive("route change")
             }
         }
         nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -252,23 +299,28 @@ final class KeepAliveManager: ObservableObject {
     func apply(enabled newValue: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        enabled = newValue
+        enabledState = newValue
         UserDefaults.standard.set(newValue, forKey: Self.enabledKey)
         if !newValue {
-            guard externalOwners.isEmpty else { return }
+            guard externalOwners.isEmpty else { publishLocked(); return }
             stopLocked(reason: "user disabled", logMessage: "Keep Alive disabled.")
+            publishLocked()
             return
         }
-        if running, player?.isPlaying == true { return }
+        if isPlaybackRunningLocked {
+            publishLocked()
+            return
+        }
         if armLocked() {
-            running = true
+            setRunningLocked(true)
             installObserversIfNeeded()
-            lastMessage = "Keep Alive running."
+            setLastMessageLocked("Keep Alive running.")
             cyLog("[keepalive] enabled")
         } else {
-            running = false
-            enabled = false
+            setRunningLocked(false)
+            enabledState = false
             UserDefaults.standard.set(false, forKey: Self.enabledKey)
         }
+        publishLocked()
     }
 }

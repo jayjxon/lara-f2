@@ -135,6 +135,7 @@ final class PreferenceStore {
 
     private let paddingKey = "laraPrefsPadding"
     private let backupFolderName = "LaraPreferenceBackups"
+    private let ioLock = NSRecursiveLock()
 
     private init() {}
 
@@ -226,10 +227,16 @@ final class PreferenceStore {
     // MARK: - Reading
 
     private func readData(at path: String, mgr: laramgr) -> Data? {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+           let size = (attrs[.size] as? NSNumber)?.intValue,
+           size > USBDebugLimits.maxFileReadBytes {
+            return nil
+        }
         if let data = FileManager.default.contents(atPath: path) {
             return data
         }
-        if mgr.vfsready, let data = mgr.vfsread(path: path) {
+        if mgr.stateSnapshot().vfsready,
+           let data = mgr.vfsread(path: path, maxSize: USBDebugLimits.maxFileReadBytes) {
             return data
         }
         return nil
@@ -239,7 +246,7 @@ final class PreferenceStore {
         if FileManager.default.fileExists(atPath: path) {
             return true
         }
-        if mgr.vfsready, mgr.vfssize(path: path) > 0 {
+        if mgr.stateSnapshot().vfsready, mgr.vfssize(path: path) > 0 {
             return true
         }
         return false
@@ -253,6 +260,10 @@ final class PreferenceStore {
     }
 
     func dictionary(for domain: PrefDomain, mgr: laramgr) -> [String: Any] {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        USBDebugLocks.vfs.lock()
+        defer { USBDebugLocks.vfs.unlock() }
         flushPreferencesDaemon(for: domain)
         let path = domain.path
         guard let data = readData(at: path, mgr: mgr), let dict = parse(data) else {
@@ -346,9 +357,14 @@ final class PreferenceStore {
         changes: [String: Any?],
         to domain: PrefDomain,
         mgr: laramgr,
-        saveOriginals: Bool
+        saveOriginals: Bool,
+        stripPadding: Bool = false
     ) -> PreferenceWriteResult {
         guard !changes.isEmpty else { return PreferenceWriteResult(ok: true, message: "no changes") }
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        USBDebugLocks.vfs.lock()
+        defer { USBDebugLocks.vfs.unlock() }
 
         flushPreferencesDaemon(for: domain)
         let path = domain.path
@@ -382,10 +398,14 @@ final class PreferenceStore {
                 dict.removeValue(forKey: key)
             }
         }
+        if stripPadding {
+            dict.removeValue(forKey: paddingKey)
+        }
 
+        let snap = mgr.stateSnapshot()
         var data: Data
-        var allowVFSFallback = !mgr.sbxready
-        if mgr.sbxready {
+        var allowVFSFallback = !snap.sbxready
+        if snap.sbxready {
             guard let encoded = try? PropertyListSerialization.data(
                 fromPropertyList: dict,
                 format: .binary,
@@ -395,7 +415,12 @@ final class PreferenceStore {
             }
             data = encoded
             if let originalData {
-                if data.count == originalData.count {
+                if stripPadding {
+                    // Restoring exact keys: only allow the fixed-size VFS
+                    // fallback when the stripped plist happens to be the same
+                    // size; otherwise rely on the SBX overwrite resizing it.
+                    allowVFSFallback = (data.count == originalData.count)
+                } else if data.count == originalData.count {
                     allowVFSFallback = true
                 } else if data.count < originalData.count,
                           let fitted = fitBinaryPlist(dict, to: originalData.count) {
@@ -449,6 +474,10 @@ final class PreferenceStore {
     // MARK: - Restore
 
     func restore(domains: Set<PrefDomain>, mgr: laramgr) -> PreferenceRestoreResult {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        USBDebugLocks.vfs.lock()
+        defer { USBDebugLocks.vfs.unlock() }
         var failures: [String] = []
         var touched = Set<PrefDomain>()
         for domain in domains.sorted(by: { $0.rawValue < $1.rawValue }) {
@@ -555,7 +584,7 @@ final class PreferenceStore {
                 if !clean.isEmpty { names.insert(clean) }
             }
         }
-        if names.isEmpty, mgr.vfsready, let entries = mgr.vfslistdir(path: Self.featureFlagDirectory) {
+        if names.isEmpty, mgr.stateSnapshot().vfsready, let entries = mgr.vfslistdir(path: Self.featureFlagDirectory) {
             for entry in entries where !entry.isDir && entry.name.hasSuffix(".plist") {
                 let clean = sanitizedFeatureFlagDomain(entry.name)
                 if !clean.isEmpty { names.insert(clean) }
@@ -601,6 +630,10 @@ final class PreferenceStore {
         saveOriginals: Bool
     ) -> PreferenceWriteResult {
         guard !changes.isEmpty else { return PreferenceWriteResult(ok: true, message: "no changes") }
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        USBDebugLocks.vfs.lock()
+        defer { USBDebugLocks.vfs.unlock() }
         guard let path = featureFlagPath(for: domainName) else {
             return PreferenceWriteResult(ok: false, message: "invalid feature flag domain name")
         }
@@ -636,10 +669,10 @@ final class PreferenceStore {
                 dict.removeValue(forKey: key)
             }
         }
-
+        let snap = mgr.stateSnapshot()
         var data: Data
-        var allowVFSFallback = !mgr.sbxready
-        if mgr.sbxready {
+        var allowVFSFallback = !snap.sbxready
+        if snap.sbxready {
             guard let encoded = try? PropertyListSerialization.data(
                 fromPropertyList: dict,
                 format: .binary,

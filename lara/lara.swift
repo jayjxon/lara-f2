@@ -41,13 +41,21 @@ struct lara: App {
             toggleka()
         }
 
-        if UserDefaults.standard.bool(forKey: "lara.usbdebug.enabled") {
+        if UserDefaults.standard.bool(forKey: USBDebugDefaults.enabledKey) {
             USBDebugServer.shared.start()
         }
+        let diagnosticArgs = [
+            "-lifetest", "-sysinit", "-sigtermtest", "-primtest", "-autorun",
+            "-rcprobe", "-rctest", "-rcdump2", "-rcdump3", "-doubleinit",
+            "-holdrc", "-holdtest",
+        ]
+        let isDiagnosticLaunch = diagnosticArgs.contains { CommandLine.arguments.contains($0) }
         if CommandLine.arguments.contains("-daemon") {
             // One-shot for this process only; does not persist lara.daemon.enabled.
             LaraDaemon.shared.start(persist: false)
-        } else {
+        } else if !isDiagnosticLaunch {
+            // Diagnostic/autorun smoke tests must exercise normal lifecycle
+            // teardown; only an explicit -daemon opts into the persistent daemon.
             LaraDaemon.shared.startIfConfigured()
         }
         UIAutomationSessionManager.shared.recoverLeftoverIfNeeded()
@@ -585,6 +593,7 @@ struct lara: App {
         case .active:
             print("[lifecycle] scene active")
             fflush(stdout)
+            USBDebugServer.shared.noteForeground()
             if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") { globallogger.capture() }
             iconthememgr.startPendingFixupIfPossible()
             mgr.handleSceneBecameActive()
@@ -602,6 +611,7 @@ struct lara: App {
             fflush(stdout)
             return
         }
+        LaraDaemon.shared.performBackgroundCleanupIfNeeded()
         // Keep the kernel exploit/KRW/socket carrier alive across background,
         // but stop the SpringBoard RemoteCall session + status overlays before
         // iOS suspends us.  This avoids a dead synthetic worker/exception port
