@@ -8,6 +8,17 @@
 //  to carry com.apple.private.hid.client.event-dispatch; availability is
 //  reported honestly instead of claiming success from symbols alone.
 //
+//  Return-value contract (see also LaraAutomation.h):
+//  - Gesture/keyboard calls return YES after verifying local preconditions,
+//    constructing the events and calling IOHIDEventSystemClientDispatchEvent.
+//    That function returns void and cannot report acceptance; status JSON
+//    exposes `dispatchVerified:false`, `dispatchAttempted` and a caveat string.
+//  - Clipboard writes and typeText verify the pasteboard write via changeCount
+//    and read-back before sending Cmd+V, and restore the previous clipboard
+//    item(s) after the paste when it is still safe to do so.
+//  - lara_automation_last_error()/status JSON `lastError` carry a human-readable
+//    reason for the last failed operation.
+//
 
 #import "LaraAutomation.h"
 #import <Foundation/Foundation.h>
@@ -21,6 +32,7 @@
 #import <errno.h>
 #import <math.h>
 #import <time.h>
+#import <pthread.h>
 #import <dispatch/dispatch.h>
 #import <CoreGraphics/CoreGraphics.h>
 
@@ -31,6 +43,7 @@ typedef uint32_t IOHIDDigitizerTransducerType;
 typedef uint32_t IOHIDEventField;
 typedef uint32_t IOOptionBits;
 
+// IOHIDEventSetIntegerValue takes CFIndex (64-bit on arm64), not int.
 typedef IOHIDEventRef (*LaraDigitizerEventFn)(CFAllocatorRef, uint64_t, IOHIDDigitizerTransducerType,
     uint32_t, uint32_t, uint32_t, uint32_t, IOHIDFloat, IOHIDFloat, IOHIDFloat,
     IOHIDFloat, IOHIDFloat, Boolean, Boolean, IOOptionBits);
@@ -39,7 +52,7 @@ typedef IOHIDEventRef (*LaraFingerEventFn)(CFAllocatorRef, uint64_t, uint32_t, u
     Boolean, Boolean, IOOptionBits);
 typedef IOHIDEventRef (*LaraKeyboardEventFn)(CFAllocatorRef, uint64_t, uint32_t, uint32_t,
     Boolean, IOOptionBits);
-typedef void (*LaraEventSetIntFn)(IOHIDEventRef, IOHIDEventField, int);
+typedef void (*LaraEventSetIntFn)(IOHIDEventRef, IOHIDEventField, CFIndex);
 typedef void (*LaraEventSetFloatFn)(IOHIDEventRef, IOHIDEventField, IOHIDFloat);
 typedef void (*LaraEventAppendFn)(IOHIDEventRef, IOHIDEventRef);
 typedef void (*LaraEventSetSenderFn)(IOHIDEventRef, uint64_t);
@@ -57,34 +70,52 @@ static LaraHIDClientCreateFn gHIDClientCreate;
 static LaraHIDClientCreateFn gHIDClientCreateSimple;
 static LaraHIDDispatchFn gHIDDispatch;
 static IOHIDEventSystemClientRef gHIDClient;
-static BOOL gHIDLoadAttempted;
+static NSString * _Nullable gHIDClientConstructor;
 static BOOL gTouchSymbolsLoaded;
 static BOOL gKeyboardSymbolsLoaded;
 static void *gIOKitHandle;
-static BOOL gHasDigitizerEvent;
+static BOOL gIOKitDlopenAttempted;
+static NSUInteger gHIDLoadAttempts;
+static uint64_t gHIDLoadLastAttemptNs;
 static NSObject *gStateLock;
 static NSObject *gGestureLock;
-static NSObject *gClipboardLock;
+static NSObject *gDiagnosticsLock;
+static pthread_mutex_t gClipboardMutex = PTHREAD_MUTEX_INITIALIZER;
 static dispatch_once_t gAutomationOnce;
 
-#define LARA_HID_TRANSDUCER_HAND 3u
-#define LARA_HID_EVENT_RANGE 0x1u
-#define LARA_HID_EVENT_TOUCH 0x2u
-#define LARA_HID_EVENT_POSITION 0x4u
-#define LARA_HID_EVENT_IDENTITY 0x20u
-#define LARA_FIELD_DISPLAY_INTEGRATED 0x000b0019u
-#define LARA_FIELD_EVENT_MASK 0x000b0007u
-#define LARA_FIELD_RANGE 0x000b0008u
-#define LARA_FIELD_TOUCH 0x000b0009u
-#define LARA_FIELD_MAJOR_RADIUS 0x000b0014u
-#define LARA_FIELD_MINOR_RADIUS 0x000b0015u
-#define LARA_HID_DIGITIZER_SENDER_ID 0x8000000817319372ULL
-#define LARA_HID_PAGE_KEYBOARD 0x07u
-#define LARA_HID_PAGE_CONSUMER 0x0Cu
-#define LARA_HID_KEY_CMD 0xE3u
-#define LARA_HID_KEY_V 0x1Au
-#define LARA_HID_CONSUMER_HOME 0x40u
+// Last-operation diagnostics (protected by gDiagnosticsLock).
+static NSString * _Nullable gLastError;
+static NSString * _Nullable gLastOperation;
+static BOOL gDispatchAttempted;
+static NSUInteger gDispatchAttemptCount;
+
+// HID constants. These mirror IOKit's HIDEventTypes.h private/public
+// definitions. Field IDs are magic numbers from the header and cannot be
+// compile-time checked here because no private headers are imported; they are
+// documented with their symbolic names and must be verified on-device
+// (IOHIDEventGetIntegerValue/GetFloatValue round-trip + real injection tests are
+// the recommended validation). Wrong field IDs fail silently because the
+// setters return void.
+#define LARA_HID_TRANSDUCER_HAND 3u             // kIOHIDDigitizerTransducerTypeHand
+#define LARA_HID_EVENT_RANGE 0x1u               // kIOHIDDigitizerEventRange
+#define LARA_HID_EVENT_TOUCH 0x2u               // kIOHIDDigitizerEventTouch
+#define LARA_HID_EVENT_POSITION 0x4u            // kIOHIDDigitizerEventPosition
+#define LARA_HID_EVENT_IDENTITY 0x20u           // kIOHIDDigitizerEventIdentity
+#define LARA_FIELD_DISPLAY_INTEGRATED 0x000b0019u // kIOHIDEventFieldDigitizerIsDisplayIntegrated
+#define LARA_FIELD_EVENT_MASK 0x000b0007u       // kIOHIDEventFieldDigitizerEventMask
+#define LARA_FIELD_RANGE 0x000b0008u            // kIOHIDEventFieldDigitizerRange
+#define LARA_FIELD_TOUCH 0x000b0009u            // kIOHIDEventFieldDigitizerTouch
+#define LARA_FIELD_MAJOR_RADIUS 0x000b0014u     // kIOHIDEventFieldDigitizerMajorRadius
+#define LARA_FIELD_MINOR_RADIUS 0x000b0015u     // kIOHIDEventFieldDigitizerMinorRadius
+#define LARA_HID_DIGITIZER_SENDER_ID 0x8000000817319372ULL // empirically used digitizer sender ID
+#define LARA_HID_PAGE_KEYBOARD 0x07u            // kHIDPage_KeyboardOrKeypad
+#define LARA_HID_PAGE_CONSUMER 0x0Cu            // kHIDPage_Consumer
+#define LARA_HID_KEY_CMD 0xE3u                  // left GUI / Command usage
+#define LARA_HID_KEY_V 0x1Au                    // keyboard V
+#define LARA_HID_CONSUMER_HOME 0x40u            // consumer menu/home usage (unverified on iOS 27)
 #define LARA_HID_ENTITLEMENT "com.apple.private.hid.client.event-dispatch"
+
+static const NSUInteger kLaraAutomationMaxClipboardBytes = 262144u; // matches USBDebugLimits.maxClipboardBytes
 
 typedef NS_ENUM(uint32_t, LaraTouchPhase) {
     LaraTouchPhaseDown = 0,
@@ -94,17 +125,41 @@ typedef NS_ENUM(uint32_t, LaraTouchPhase) {
 
 typedef struct {
     BOOL valid;
-    CGSize screenSize;
-    CGSize fixedSize;
+    BOOL sceneBacked;
+    CGSize screenSize; // current interface-orientation screen points
+    CGSize fixedSize;  // fixed-portrait screen points
     UIInterfaceOrientation orientation;
 } LaraAutomationGeometry;
+
+@interface LaraClipboardWriteResultObj : NSObject
+@property (nonatomic) BOOL ok;
+@property (nonatomic, copy, nullable) NSArray *previousItems;
+@property (nonatomic) NSInteger newChangeCount;
+@property (nonatomic, copy, nullable) NSString *errorMessage;
+@end
+@implementation LaraClipboardWriteResultObj
+@end
+
+@interface LaraClipboardReadResultObj : NSObject
+@property (nonatomic) LaraClipboardReadResult result;
+@property (nonatomic, copy, nullable) NSString *text;
+@property (nonatomic, copy, nullable) NSString *errorMessage;
+@end
+@implementation LaraClipboardReadResultObj
+@end
 
 static void lara_automation_init_once(void) {
     dispatch_once(&gAutomationOnce, ^{
         gStateLock = [NSObject new];
         gGestureLock = [NSObject new];
-        gClipboardLock = [NSObject new];
+        gDiagnosticsLock = [NSObject new];
     });
+}
+
+static uint64_t lara_automation_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) { return 0; }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 static void lara_automation_sleep_us(uint64_t microseconds) {
@@ -126,6 +181,22 @@ static void lara_automation_sleep_us(uint64_t microseconds) {
         req.tv_sec = (time_t)(remaining / 1000000000ULL);
         req.tv_nsec = (long)(remaining % 1000000000ULL);
         if (nanosleep(&req, NULL) != 0 && errno != EINTR) { return; }
+    }
+}
+
+static void lara_automation_set_diag(NSString *operation, NSString * _Nullable error) {
+    lara_automation_init_once();
+    @synchronized(gDiagnosticsLock) {
+        gLastOperation = [operation copy];
+        gLastError = [error copy];
+    }
+}
+
+static void lara_automation_note_dispatch(void) {
+    lara_automation_init_once();
+    @synchronized(gDiagnosticsLock) {
+        gDispatchAttempted = YES;
+        gDispatchAttemptCount++;
     }
 }
 
@@ -169,12 +240,25 @@ static void lara_automation_entitlement_state(BOOL *outChecked, BOOL *outEntitle
     if (outEntitled) { *outEntitled = entitled; }
 }
 
+// Resolve symbols once, but allow bounded retries when the symbol set is
+// incomplete (for example if the framework was not ready during the first
+// call). Retries are throttled to once per 0.5 seconds so status polling does
+// not hammer dlsym.
 static void lara_automation_load_symbols_locked(void) {
-    if (gHIDLoadAttempted) { return; }
-    gHIDLoadAttempted = YES;
-    void *handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
-    if (!handle) { handle = RTLD_DEFAULT; }
-    gIOKitHandle = handle;
+    if (gTouchSymbolsLoaded && gKeyboardSymbolsLoaded) { return; }
+    uint64_t now = lara_automation_now_ns();
+    if (gHIDLoadAttempts > 0 && now != 0 && gHIDLoadLastAttemptNs != 0 &&
+        now > gHIDLoadLastAttemptNs && (now - gHIDLoadLastAttemptNs) < 500000000ULL) {
+        return;
+    }
+    gHIDLoadAttempts++;
+    if (now != 0) { gHIDLoadLastAttemptNs = now; }
+    if (!gIOKitDlopenAttempted) {
+        gIOKitDlopenAttempted = YES;
+        void *handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+        gIOKitHandle = handle ?: RTLD_DEFAULT;
+    }
+    void *handle = gIOKitHandle ?: RTLD_DEFAULT;
     void *sym;
 #define LARA_LOAD(dst, name) do { \
         sym = dlsym(handle, #name); \
@@ -192,23 +276,38 @@ static void lara_automation_load_symbols_locked(void) {
     LARA_LOAD(gHIDClientCreateSimple, IOHIDEventSystemClientCreateSimpleClient);
     LARA_LOAD(gHIDDispatch, IOHIDEventSystemClientDispatchEvent);
 #undef LARA_LOAD
-    gHasDigitizerEvent = (gDigitizerEvent && gFingerEvent && gEventSetInt && gEventAppend &&
-                          gEventSetSender && gHIDDispatch &&
-                          (gHIDClientCreate || gHIDClientCreateSimple));
-    gTouchSymbolsLoaded = gHasDigitizerEvent;
-    gKeyboardSymbolsLoaded = (gKeyboardEvent && gEventSetSender && gHIDDispatch &&
-                              (gHIDClientCreate || gHIDClientCreateSimple));
+    gTouchSymbolsLoaded = (gDigitizerEvent && gFingerEvent && gEventSetInt && gEventAppend &&
+                           gEventSetSender && gHIDDispatch &&
+                           (gHIDClientCreate || gHIDClientCreateSimple)) ? YES : NO;
+    // Keyboard/consumer path only needs the keyboard event constructor and
+    // dispatch; it does not call IOHIDEventSetSenderID, so don't require that
+    // symbol here (see lara_automation_key_locked).
+    gKeyboardSymbolsLoaded = (gKeyboardEvent && gHIDDispatch &&
+                              (gHIDClientCreate || gHIDClientCreateSimple)) ? YES : NO;
 }
 
+// The simple client is designed for event dispatch; prefer it and fall back to
+// the general client constructor if it is missing or returns NULL. Report which
+// constructor was used so a device test can compare their behavior on iOS 27.
 static BOOL lara_automation_ensure_client_locked(void) {
     if (gHIDClient) { return YES; }
-    if (gHIDClientCreate) {
-        gHIDClient = gHIDClientCreate(kCFAllocatorDefault);
+    IOHIDEventSystemClientRef client = NULL;
+    NSString *constructor = nil;
+    if (gHIDClientCreateSimple) {
+        client = gHIDClientCreateSimple(kCFAllocatorDefault);
+        if (client) { constructor = @"simple"; }
     }
-    if (!gHIDClient && gHIDClientCreateSimple) {
-        gHIDClient = gHIDClientCreateSimple(kCFAllocatorDefault);
+    if (!client && gHIDClientCreate) {
+        client = gHIDClientCreate(kCFAllocatorDefault);
+        if (client) { constructor = @"create"; }
     }
-    return gHIDClient != NULL;
+    if (client) {
+        gHIDClient = client;
+        gHIDClientConstructor = constructor;
+        return YES;
+    }
+    gHIDClientConstructor = nil;
+    return NO;
 }
 
 static BOOL lara_automation_prepare_hid(BOOL needTouch, BOOL needKeyboard) {
@@ -225,47 +324,152 @@ static BOOL lara_automation_prepare_hid(BOOL needTouch, BOOL needKeyboard) {
     }
 }
 
-static UIWindowScene * _Nullable lara_active_window_scene(void) {
+static UIWindowScene * _Nullable lara_foreground_window_scene(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (!app) { return nil; }
     UIWindowScene *active = nil;
     UIWindowScene *inactive = nil;
-    UIWindowScene *other = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes.allObjects) {
+    for (UIScene *scene in app.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) { continue; }
         UIWindowScene *windowScene = (UIWindowScene *)scene;
         if (windowScene.activationState == UISceneActivationStateForegroundActive) {
             if (!active) { active = windowScene; }
         } else if (windowScene.activationState == UISceneActivationStateForegroundInactive) {
             if (!inactive) { inactive = windowScene; }
-        } else if (!other) {
-            other = windowScene;
         }
     }
-    return active ?: inactive ?: other;
+    return active ?: inactive;
+}
+
+// Returns the interface orientation implied by the current->fixed screen
+// transform. Note the UIKit landscape mapping: for the standard transform,
+// current (1,0) -> fixed (0,+1) is LandscapeRight, and (0,-1) is
+// LandscapeLeft (UIDeviceOrientation uses the opposite landscape names).
+static UIInterfaceOrientation lara_orientation_from_spaces(id<UICoordinateSpace> _Nullable current,
+                                                          id<UICoordinateSpace> _Nullable fixed) {
+    if (!current || !fixed) { return UIInterfaceOrientationUnknown; }
+    UIInterfaceOrientation orientation = UIInterfaceOrientationUnknown;
+    @try {
+        CGPoint origin = [fixed convertPoint:CGPointZero fromCoordinateSpace:current];
+        CGPoint x = [fixed convertPoint:CGPointMake(1.0, 0.0) fromCoordinateSpace:current];
+        CGPoint y = [fixed convertPoint:CGPointMake(0.0, 1.0) fromCoordinateSpace:current];
+        CGFloat a = x.x - origin.x;
+        CGFloat b = x.y - origin.y;
+        CGFloat c = y.x - origin.x;
+        CGFloat d = y.y - origin.y;
+        if (!isfinite(a) || !isfinite(b) || !isfinite(c) || !isfinite(d)) { return UIInterfaceOrientationUnknown; }
+        if (fabs(hypot((double)a, (double)b) - 1.0) > 0.25 ||
+            fabs(hypot((double)c, (double)d) - 1.0) > 0.25) {
+            return UIInterfaceOrientationUnknown;
+        }
+        if (fabs(b) > 0.5 && fabs(b) > fabs(a)) {
+            orientation = (b > 0) ? UIInterfaceOrientationLandscapeRight
+                                  : UIInterfaceOrientationLandscapeLeft;
+        } else if (fabs(a) > 0.5 && fabs(a) > fabs(b)) {
+            orientation = (a < 0) ? UIInterfaceOrientationPortraitUpsideDown
+                                  : UIInterfaceOrientationPortrait;
+        }
+    } @catch (NSException *exception) {
+        (void)exception;
+        orientation = UIInterfaceOrientationUnknown;
+    }
+    return orientation;
+}
+
+static UIInterfaceOrientation lara_orientation_from_device(void) {
+    UIDevice *device = UIDevice.currentDevice;
+    if (!device) { return UIInterfaceOrientationUnknown; }
+    switch (device.orientation) {
+        case UIDeviceOrientationPortrait: return UIInterfaceOrientationPortrait;
+        case UIDeviceOrientationPortraitUpsideDown: return UIInterfaceOrientationPortraitUpsideDown;
+        // UIKit landscape interface orientations are the opposite of the
+        // physical UIDeviceOrientation names.
+        case UIDeviceOrientationLandscapeLeft: return UIInterfaceOrientationLandscapeRight;
+        case UIDeviceOrientationLandscapeRight: return UIInterfaceOrientationLandscapeLeft;
+        // faceUp / faceDown / unknown do not imply an interface orientation.
+        default: return UIInterfaceOrientationUnknown;
+    }
+}
+
+static CGSize lara_size_for_orientation(CGSize fixedSize, UIInterfaceOrientation orientation) {
+    if (orientation == UIInterfaceOrientationLandscapeLeft ||
+        orientation == UIInterfaceOrientationLandscapeRight) {
+        return CGSizeMake(fixedSize.height, fixedSize.width);
+    }
+    return fixedSize;
 }
 
 static LaraAutomationGeometry lara_geometry_on_main(void) {
     LaraAutomationGeometry geometry;
     memset(&geometry, 0, sizeof(geometry));
     geometry.orientation = UIInterfaceOrientationUnknown;
-    UIApplication *app = UIApplication.sharedApplication;
-    if (!app) { return geometry; }
-    UIWindowScene *scene = lara_active_window_scene();
-    if (!scene) { return geometry; }
+
+    UIWindowScene *scene = lara_foreground_window_scene();
     UIScreen *screen = scene.screen ?: UIScreen.mainScreen;
     if (!screen) { return geometry; }
-    CGRect sceneBounds = scene.coordinateSpace.bounds;
-    if (!(sceneBounds.size.width > 0 && sceneBounds.size.height > 0)) {
-        sceneBounds = screen.bounds;
-    }
-    if (!(sceneBounds.size.width > 0 && sceneBounds.size.height > 0)) { return geometry; }
     id<UICoordinateSpace> fixedSpace = screen.fixedCoordinateSpace;
     if (!fixedSpace) { return geometry; }
     CGRect fixedBounds = fixedSpace.bounds;
-    if (!(fixedBounds.size.width > 0 && fixedBounds.size.height > 0)) { return geometry; }
+    if (!(fixedBounds.size.width > 0.0 && fixedBounds.size.height > 0.0)) { return geometry; }
+
+    UIInterfaceOrientation orientation = UIInterfaceOrientationUnknown;
+    CGSize currentSize = CGSizeZero;
+    id<UICoordinateSpace> currentSpace = nil;
+    if (scene) {
+        orientation = scene.interfaceOrientation;
+        currentSpace = scene.coordinateSpace;
+        if (currentSpace) {
+            CGRect sceneBounds = currentSpace.bounds;
+            if (sceneBounds.size.width > 0.0 && sceneBounds.size.height > 0.0) {
+                currentSize = sceneBounds.size;
+            }
+        }
+    }
+    if (!currentSpace) {
+        // In background use the screen coordinate spaces rather than lara's
+        // own (possibly stale) background scene.
+        currentSpace = screen.coordinateSpace;
+    }
+    if (orientation == UIInterfaceOrientationUnknown) {
+        orientation = lara_orientation_from_spaces(currentSpace, fixedSpace);
+    }
+    if (orientation == UIInterfaceOrientationUnknown) {
+        orientation = lara_orientation_from_device();
+    }
+    if (!(currentSize.width > 0.0 && currentSize.height > 0.0)) {
+        if (orientation != UIInterfaceOrientationUnknown) {
+            currentSize = lara_size_for_orientation(fixedBounds.size, orientation);
+        } else {
+            CGRect screenBounds = screen.bounds;
+            if (screenBounds.size.width > 0.0 && screenBounds.size.height > 0.0) {
+                currentSize = screenBounds.size;
+            } else {
+                currentSize = fixedBounds.size;
+            }
+        }
+    }
+    if (orientation == UIInterfaceOrientationUnknown && currentSize.width > 0.0 && currentSize.height > 0.0) {
+        // Last-resort deterministic fallback: landscape dimensions with an
+        // unknown direction are treated as landscapeRight; otherwise portrait.
+        orientation = (currentSize.width > currentSize.height)
+            ? UIInterfaceOrientationLandscapeRight
+            : UIInterfaceOrientationPortrait;
+    }
+    if (orientation != UIInterfaceOrientationUnknown) {
+        CGSize expected = lara_size_for_orientation(fixedBounds.size, orientation);
+        BOOL currentLandscape = currentSize.width > currentSize.height;
+        BOOL expectedLandscape = expected.width > expected.height;
+        if (currentLandscape != expectedLandscape) {
+            currentSize = expected;
+        }
+    }
+    if (!(currentSize.width > 0.0 && currentSize.height > 0.0)) { return geometry; }
+
     geometry.valid = YES;
-    geometry.screenSize = sceneBounds.size;
+    geometry.sceneBacked = (scene != nil);
+    geometry.screenSize = currentSize;
     geometry.fixedSize = fixedBounds.size;
-    geometry.orientation = scene.interfaceOrientation;
+    geometry.orientation = orientation;
     return geometry;
 }
 
@@ -283,38 +487,62 @@ static LaraAutomationGeometry lara_automation_geometry(void) {
     return geometry;
 }
 
+static BOOL lara_automation_normalize_point(CGPoint point,
+                                            CGSize screenSize,
+                                            UIInterfaceOrientation orientation,
+                                            CGPoint *normalized) {
+    if (!isfinite(point.x) || !isfinite(point.y)) { return NO; }
+    if (!(screenSize.width > 0.0 && screenSize.height > 0.0)) { return NO; }
+    if (point.x < 0.0 || point.y < 0.0 ||
+        point.x > screenSize.width || point.y > screenSize.height) {
+        return NO;
+    }
+    double x = (double)point.x / (double)screenSize.width;
+    double y = (double)point.y / (double)screenSize.height;
+    double nx = x;
+    double ny = y;
+    switch (orientation) {
+        case UIInterfaceOrientationPortraitUpsideDown:
+            nx = 1.0 - x;
+            ny = 1.0 - y;
+            break;
+        case UIInterfaceOrientationLandscapeLeft:
+            // current (x,y) -> fixed (y, Fh - x)
+            nx = y;
+            ny = 1.0 - x;
+            break;
+        case UIInterfaceOrientationLandscapeRight:
+            // current (x,y) -> fixed (Fw - y, x)
+            nx = 1.0 - y;
+            ny = x;
+            break;
+        case UIInterfaceOrientationPortrait:
+        default:
+            break;
+    }
+    if (!isfinite(nx) || !isfinite(ny)) { return NO; }
+    if (nx < -0.001 || nx > 1.001 || ny < -0.001 || ny > 1.001) { return NO; }
+    if (normalized) {
+        *normalized = CGPointMake(MIN(MAX(nx, 0.0), 1.0), MIN(MAX(ny, 0.0), 1.0));
+    }
+    return YES;
+}
+
 static BOOL lara_automation_transform_points(const CGPoint *points, CGPoint *normalized,
                                              size_t count, CGSize *outScreenSize) {
     __block BOOL ok = NO;
     __block CGSize screenSize = CGSizeZero;
     void (^work)(void) = ^{
         @autoreleasepool {
-            UIApplication *app = UIApplication.sharedApplication;
-            if (!app) { return; }
-            UIWindowScene *scene = lara_active_window_scene();
-            if (!scene) { return; }
-            UIScreen *screen = scene.screen ?: UIScreen.mainScreen;
-            if (!screen) { return; }
-            id<UICoordinateSpace> sceneSpace = scene.coordinateSpace;
-            CGRect bounds = sceneSpace.bounds;
-            if (!(bounds.size.width > 0 && bounds.size.height > 0)) { return; }
-            id<UICoordinateSpace> fixedSpace = screen.fixedCoordinateSpace;
-            if (!fixedSpace) { return; }
-            CGRect fixedBounds = fixedSpace.bounds;
-            if (!(fixedBounds.size.width > 0 && fixedBounds.size.height > 0)) { return; }
+            LaraAutomationGeometry geometry = lara_geometry_on_main();
+            if (!geometry.valid) { return; }
             for (size_t i = 0; i < count; i++) {
-                CGPoint point = points[i];
-                if (!isfinite(point.x) || !isfinite(point.y)) { return; }
-                if (point.x < 0.0 || point.y < 0.0 ||
-                    point.x > bounds.size.width || point.y > bounds.size.height) { return; }
-                CGPoint converted = [sceneSpace convertPoint:point toCoordinateSpace:fixedSpace];
-                if (!isfinite(converted.x) || !isfinite(converted.y)) { return; }
-                double nx = (converted.x - fixedBounds.origin.x) / fixedBounds.size.width;
-                double ny = (converted.y - fixedBounds.origin.y) / fixedBounds.size.height;
-                if (nx < -0.001 || nx > 1.001 || ny < -0.001 || ny > 1.001) { return; }
-                normalized[i] = CGPointMake(MIN(MAX(nx, 0.0), 1.0), MIN(MAX(ny, 0.0), 1.0));
+                if (!lara_automation_normalize_point(points[i], geometry.screenSize,
+                                                     geometry.orientation, &normalized[i])) {
+                    return;
+                }
             }
-            screenSize = bounds.size;
+            screenSize = geometry.screenSize;
             ok = YES;
         }
     };
@@ -337,9 +565,11 @@ static NSString *lara_orientation_name(UIInterfaceOrientation orientation) {
     }
 }
 
-
 static BOOL lara_automation_touch_phase_locked(LaraTouchPhase phase, double nx, double ny, uint32_t finger) {
-    if (!gHIDClient || !gHIDDispatch || !gDigitizerEvent || !gFingerEvent || !gEventAppend) { return NO; }
+    if (!gHIDClient || !gHIDDispatch || !gDigitizerEvent || !gFingerEvent ||
+        !gEventAppend || !gEventSetInt || !gEventSetSender) {
+        return NO;
+    }
     uint64_t ts = mach_absolute_time();
     Boolean range = (phase == LaraTouchPhaseUp) ? false : true;
     Boolean touch = (phase == LaraTouchPhaseUp) ? false : true;
@@ -353,7 +583,7 @@ static BOOL lara_automation_touch_phase_locked(LaraTouchPhase phase, double nx, 
     IOHIDEventRef parent = gDigitizerEvent(kCFAllocatorDefault, ts, LARA_HID_TRANSDUCER_HAND,
         0, 0, childMask, 0, 0, 0, 0, 0, 0, range, touch, 0);
     if (!parent) { return NO; }
-    if (gEventSetInt) { gEventSetInt(parent, LARA_FIELD_DISPLAY_INTEGRATED, 1); }
+    gEventSetInt(parent, LARA_FIELD_DISPLAY_INTEGRATED, (CFIndex)1);
 
     IOHIDEventRef child = gFingerEvent(kCFAllocatorDefault, ts, finger, finger + 1, childMask,
         nx, ny, 0, touch ? 1.0 : 0.0, 0, range, touch, 0);
@@ -369,13 +599,12 @@ static BOOL lara_automation_touch_phase_locked(LaraTouchPhase phase, double nx, 
     uint32_t parentMask = (phase == LaraTouchPhaseMove)
         ? LARA_HID_EVENT_POSITION
         : (LARA_HID_EVENT_RANGE | LARA_HID_EVENT_TOUCH | LARA_HID_EVENT_IDENTITY);
-    if (gEventSetInt) {
-        gEventSetInt(parent, LARA_FIELD_EVENT_MASK, (int)parentMask);
-        gEventSetInt(parent, LARA_FIELD_RANGE, range ? 1 : 0);
-        gEventSetInt(parent, LARA_FIELD_TOUCH, touch ? 1 : 0);
-    }
+    gEventSetInt(parent, LARA_FIELD_EVENT_MASK, (CFIndex)parentMask);
+    gEventSetInt(parent, LARA_FIELD_RANGE, (CFIndex)(range ? 1 : 0));
+    gEventSetInt(parent, LARA_FIELD_TOUCH, (CFIndex)(touch ? 1 : 0));
     gEventSetSender(parent, LARA_HID_DIGITIZER_SENDER_ID);
     gHIDDispatch(gHIDClient, parent);
+    lara_automation_note_dispatch();
     CFRelease(child);
     CFRelease(parent);
     return YES;
@@ -385,8 +614,10 @@ static BOOL lara_automation_key_locked(uint32_t page, uint32_t usage, BOOL down)
     if (!gKeyboardEvent || !gHIDDispatch || !gHIDClient) { return NO; }
     IOHIDEventRef event = gKeyboardEvent(kCFAllocatorDefault, mach_absolute_time(), page, usage, down, 0);
     if (!event) { return NO; }
-    // Keyboard/consumer events do not carry the digitizer sender ID.
+    // Keyboard/consumer events do not carry the digitizer sender ID; the
+    // keyboard symbol predicate therefore does not require gEventSetSender.
     gHIDDispatch(gHIDClient, event);
+    lara_automation_note_dispatch();
     CFRelease(event);
     return YES;
 }
@@ -418,6 +649,7 @@ static Class lara_workspace_class(void) {
         if (!handle) {
             handle = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
         }
+        (void)handle;
     });
     return NSClassFromString(@"LSApplicationWorkspace");
 }
@@ -429,24 +661,78 @@ BOOL lara_automation_is_app_control_available(void) {
             [workspaceClass instancesRespondToSelector:NSSelectorFromString(@"openApplicationWithBundleID:")]) ? YES : NO;
 }
 
+static BOOL lara_automation_public_open_url_available(void) {
+    Class appClass = NSClassFromString(@"UIApplication");
+    if (!appClass) { return NO; }
+    return [appClass instancesRespondToSelector:NSSelectorFromString(@"openURL:options:completionHandler:")] ? YES : NO;
+}
+
+static BOOL lara_automation_workspace_open_url_available(void) {
+    Class workspaceClass = lara_workspace_class();
+    if (!workspaceClass) { return NO; }
+    return ([workspaceClass respondsToSelector:NSSelectorFromString(@"defaultWorkspace")] &&
+            [workspaceClass instancesRespondToSelector:NSSelectorFromString(@"openURL:withOptions:")]) ? YES : NO;
+}
+
+static NSString *lara_automation_open_url_provider(void) {
+    if (lara_automation_workspace_open_url_available()) { return @"workspace"; }
+    if (lara_automation_public_open_url_available()) { return @"uiapplication"; }
+    return @"none";
+}
+
+static BOOL lara_automation_clipboard_api_present(void) {
+    Class pasteboardClass = NSClassFromString(@"UIPasteboard");
+    if (!pasteboardClass) { return NO; }
+    return [pasteboardClass respondsToSelector:NSSelectorFromString(@"generalPasteboard")] ? YES : NO;
+}
+
+static BOOL lara_automation_clipboard_read_api_present(void) {
+    Class pasteboardClass = NSClassFromString(@"UIPasteboard");
+    if (!pasteboardClass) { return NO; }
+    return [pasteboardClass instancesRespondToSelector:NSSelectorFromString(@"string")] ? YES : NO;
+}
+
 NSString *lara_automation_status_json(void) {
     @autoreleasepool {
         lara_automation_init_once();
         BOOL checked = NO, entitled = NO;
         lara_automation_entitlement_state(&checked, &entitled);
         BOOL touchLoaded = NO, keyboardLoaded = NO, clientCreated = NO;
+        NSUInteger loadAttempts = 0;
+        NSString *clientConstructor = nil;
         @synchronized(gStateLock) {
             lara_automation_load_symbols_locked();
             touchLoaded = gTouchSymbolsLoaded;
             keyboardLoaded = gKeyboardSymbolsLoaded;
+            loadAttempts = gHIDLoadAttempts;
             if (checked && entitled) {
                 clientCreated = lara_automation_ensure_client_locked();
             }
+            clientConstructor = gHIDClientConstructor;
         }
         BOOL authorized = (checked && entitled);
+        // `available`/`keyboardAvailable` intentionally mean local preconditions
+        // only; actual dispatch acceptance cannot be observed from the void
+        // IOHIDEventSystemClientDispatchEvent API.
         BOOL available = authorized && clientCreated && touchLoaded;
         BOOL keyboardAvailable = authorized && clientCreated && keyboardLoaded;
         BOOL appControl = lara_automation_is_app_control_available();
+        NSString *openURLProvider = lara_automation_open_url_provider();
+        BOOL openURLSupported = ![openURLProvider isEqualToString:@"none"];
+        BOOL clipboardSupported = lara_automation_clipboard_api_present();
+        BOOL clipboardReadSupported = clipboardSupported && lara_automation_clipboard_read_api_present();
+
+        BOOL dispatchAttempted = NO;
+        NSUInteger dispatchCount = 0;
+        NSString *lastOperation = nil;
+        NSString *lastError = nil;
+        @synchronized(gDiagnosticsLock) {
+            dispatchAttempted = gDispatchAttempted;
+            dispatchCount = gDispatchAttemptCount;
+            lastOperation = gLastOperation;
+            lastError = gLastError;
+        }
+
         LaraAutomationGeometry geometry = lara_automation_geometry();
         NSDictionary *geometryDict = @{
             @"valid": @(geometry.valid),
@@ -455,6 +741,7 @@ NSString *lara_automation_status_json(void) {
             @"screenHeight": @(geometry.valid ? geometry.screenSize.height : 0.0),
             @"fixedWidth": @(geometry.valid ? geometry.fixedSize.width : 0.0),
             @"fixedHeight": @(geometry.valid ? geometry.fixedSize.height : 0.0),
+            @"source": (geometry.sceneBacked ? @"foregroundScene" : @"screenFallback"),
         };
         NSDictionary *status = @{
             @"symbolsLoaded": @(touchLoaded || keyboardLoaded),
@@ -468,9 +755,28 @@ NSString *lara_automation_status_json(void) {
             @"available": @(available),
             @"keyboardAvailable": @(keyboardAvailable),
             @"appControlAvailable": @(appControl),
-            @"openURLSupported": @YES,
+            @"openURLSupported": @(openURLSupported),
+            @"openURLProvider": openURLProvider,
+            @"clipboardSupported": @(clipboardSupported),
+            @"clipboardReadSupported": @(clipboardReadSupported),
             @"entitlementKey": @"com.apple.private.hid.client.event-dispatch",
             @"geometry": geometryDict,
+            // Honesty/diagnostic fields: these make clear that entitlement,
+            // symbols and client creation are preconditions only and that
+            // dispatch acceptance is unverified.
+            @"availableMeaning": @"local_preconditions_only",
+            @"authorizationNote": @"authorized reflects only the code-signature entitlement bit, not dispatch acceptance",
+            @"dispatchVerified": @NO,
+            @"dispatchVerification": @"unverified",
+            @"dispatchAttempted": @(dispatchAttempted),
+            @"dispatchAttemptCount": @(dispatchCount),
+            @"dispatchResultCaveat": @"IOHIDEventSystemClientDispatchEvent returns void; success does not prove the system accepted the event",
+            @"symbolLoadAttempts": @(loadAttempts),
+            @"symbolLoadComplete": @(touchLoaded && keyboardLoaded),
+            @"clientConstructor": (clientConstructor ?: (id)[NSNull null]),
+            @"appControlNote": @"appControlAvailable checks API/selector presence only",
+            @"lastOperation": (lastOperation ?: (id)[NSNull null]),
+            @"lastError": (lastError ?: (id)[NSNull null]),
         };
         NSData *data = [NSJSONSerialization dataWithJSONObject:status options:0 error:nil];
         if (data) {
@@ -481,22 +787,46 @@ NSString *lara_automation_status_json(void) {
     }
 }
 
+NSString * _Nullable lara_automation_last_error(void) {
+    lara_automation_init_once();
+    @autoreleasepool {
+        NSString *error = nil;
+        @synchronized(gDiagnosticsLock) {
+            error = gLastError;
+        }
+        return error;
+    }
+}
+
 BOOL lara_automation_tap(double x, double y) {
     @autoreleasepool {
-        if (!isfinite(x) || !isfinite(y)) { return NO; }
+        lara_automation_init_once();
+        if (!isfinite(x) || !isfinite(y)) {
+            lara_automation_set_diag(@"tap", @"coordinates are not finite");
+            return NO;
+        }
         CGPoint points[1] = { CGPointMake(x, y) };
         CGPoint normalized[1];
-        if (!lara_automation_transform_points(points, normalized, 1, NULL)) { return NO; }
-        if (!lara_automation_prepare_hid(YES, NO)) { return NO; }
+        if (!lara_automation_transform_points(points, normalized, 1, NULL)) {
+            lara_automation_set_diag(@"tap", @"coordinates out of bounds or screen geometry unavailable");
+            return NO;
+        }
+        if (!lara_automation_prepare_hid(YES, NO)) {
+            lara_automation_set_diag(@"tap", @"HID touch preconditions unavailable (entitlement, symbols, or client)");
+            return NO;
+        }
         @synchronized(gGestureLock) {
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseDown, normalized[0].x, normalized[0].y, 0)) {
+                lara_automation_set_diag(@"tap", @"failed to construct or dispatch touch down");
                 return NO;
             }
             lara_automation_sleep_us(45000);
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseUp, normalized[0].x, normalized[0].y, 0)) {
                 (void)lara_automation_touch_phase_locked(LaraTouchPhaseUp, normalized[0].x, normalized[0].y, 0);
+                lara_automation_set_diag(@"tap", @"failed to construct or dispatch touch up");
                 return NO;
             }
+            lara_automation_set_diag(@"tap", nil);
             return YES;
         }
     }
@@ -504,22 +834,35 @@ BOOL lara_automation_tap(double x, double y) {
 
 BOOL lara_automation_long_press(double x, double y, double duration) {
     @autoreleasepool {
-        if (!isfinite(x) || !isfinite(y) || !isfinite(duration)) { return NO; }
+        lara_automation_init_once();
+        if (!isfinite(x) || !isfinite(y) || !isfinite(duration)) {
+            lara_automation_set_diag(@"longPress", @"parameters are not finite");
+            return NO;
+        }
         if (duration < 0.15) { duration = 0.15; }
         if (duration > 5.0) { duration = 5.0; }
         CGPoint points[1] = { CGPointMake(x, y) };
         CGPoint normalized[1];
-        if (!lara_automation_transform_points(points, normalized, 1, NULL)) { return NO; }
-        if (!lara_automation_prepare_hid(YES, NO)) { return NO; }
+        if (!lara_automation_transform_points(points, normalized, 1, NULL)) {
+            lara_automation_set_diag(@"longPress", @"coordinates out of bounds or screen geometry unavailable");
+            return NO;
+        }
+        if (!lara_automation_prepare_hid(YES, NO)) {
+            lara_automation_set_diag(@"longPress", @"HID touch preconditions unavailable (entitlement, symbols, or client)");
+            return NO;
+        }
         @synchronized(gGestureLock) {
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseDown, normalized[0].x, normalized[0].y, 0)) {
+                lara_automation_set_diag(@"longPress", @"failed to construct or dispatch touch down");
                 return NO;
             }
             lara_automation_sleep_us((uint64_t)llround(duration * 1000000.0));
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseUp, normalized[0].x, normalized[0].y, 0)) {
                 (void)lara_automation_touch_phase_locked(LaraTouchPhaseUp, normalized[0].x, normalized[0].y, 0);
+                lara_automation_set_diag(@"longPress", @"failed to construct or dispatch touch up");
                 return NO;
             }
+            lara_automation_set_diag(@"longPress", nil);
             return YES;
         }
     }
@@ -527,19 +870,30 @@ BOOL lara_automation_long_press(double x, double y, double duration) {
 
 BOOL lara_automation_swipe(double x1, double y1, double x2, double y2, double duration) {
     @autoreleasepool {
+        lara_automation_init_once();
         if (!isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2) || !isfinite(duration)) {
+            lara_automation_set_diag(@"swipe", @"parameters are not finite");
             return NO;
         }
         if (duration < 0.05) { duration = 0.05; }
         if (duration > 8.0) { duration = 8.0; }
         CGPoint points[2] = { CGPointMake(x1, y1), CGPointMake(x2, y2) };
         CGPoint normalized[2];
-        if (!lara_automation_transform_points(points, normalized, 2, NULL)) { return NO; }
-        if (!lara_automation_prepare_hid(YES, NO)) { return NO; }
+        if (!lara_automation_transform_points(points, normalized, 2, NULL)) {
+            lara_automation_set_diag(@"swipe", @"coordinates out of bounds or screen geometry unavailable");
+            return NO;
+        }
+        if (!lara_automation_prepare_hid(YES, NO)) {
+            lara_automation_set_diag(@"swipe", @"HID touch preconditions unavailable (entitlement, symbols, or client)");
+            return NO;
+        }
         @synchronized(gGestureLock) {
             double ax = normalized[0].x, ay = normalized[0].y;
             double bx = normalized[1].x, by = normalized[1].y;
-            if (!lara_automation_touch_phase_locked(LaraTouchPhaseDown, ax, ay, 0)) { return NO; }
+            if (!lara_automation_touch_phase_locked(LaraTouchPhaseDown, ax, ay, 0)) {
+                lara_automation_set_diag(@"swipe", @"failed to construct or dispatch touch down");
+                return NO;
+            }
             const int steps = 16;
             uint64_t delayUs = (uint64_t)llround((duration * 1000000.0) / (double)(steps + 1));
             double lastX = ax, lastY = ay;
@@ -558,13 +912,16 @@ BOOL lara_automation_swipe(double x1, double y1, double x2, double y2, double du
             }
             if (failed) {
                 (void)lara_automation_touch_phase_locked(LaraTouchPhaseUp, lastX, lastY, 0);
+                lara_automation_set_diag(@"swipe", @"failed to construct or dispatch touch move");
                 return NO;
             }
             lara_automation_sleep_us(delayUs);
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseUp, bx, by, 0)) {
                 (void)lara_automation_touch_phase_locked(LaraTouchPhaseUp, bx, by, 0);
+                lara_automation_set_diag(@"swipe", @"failed to construct or dispatch touch up");
                 return NO;
             }
+            lara_automation_set_diag(@"swipe", nil);
             return YES;
         }
     }
@@ -572,144 +929,437 @@ BOOL lara_automation_swipe(double x1, double y1, double x2, double y2, double du
 
 BOOL lara_automation_press_home(void) {
     @autoreleasepool {
-        if (!lara_automation_prepare_hid(NO, YES)) { return NO; }
+        lara_automation_init_once();
+        if (!lara_automation_prepare_hid(NO, YES)) {
+            lara_automation_set_diag(@"pressHome", @"HID keyboard preconditions unavailable (entitlement, symbols, or client)");
+            return NO;
+        }
         @synchronized(gGestureLock) {
             if (!lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, LARA_HID_CONSUMER_HOME, YES)) {
+                lara_automation_set_diag(@"pressHome", @"failed to construct or dispatch Home key down");
                 return NO;
             }
             lara_automation_sleep_us(30000);
             if (!lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, LARA_HID_CONSUMER_HOME, NO)) {
                 (void)lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, LARA_HID_CONSUMER_HOME, NO);
+                lara_automation_set_diag(@"pressHome", @"failed to construct or dispatch Home key up");
                 return NO;
             }
+            lara_automation_set_diag(@"pressHome", nil);
             return YES;
         }
     }
 }
 
-static void lara_automation_set_pasteboard_main(NSString *string) {
+// ---- Clipboard ----------------------------------------------------------
+
+static BOOL lara_clipboard_lock(void) {
     if ([NSThread isMainThread]) {
-        UIPasteboard.generalPasteboard.string = string;
-        return;
+        // Never block the main thread on a background clipboard operation that
+        // is itself dispatching_sync to the main queue. If busy, report it.
+        return pthread_mutex_trylock(&gClipboardMutex) == 0;
     }
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            UIPasteboard.generalPasteboard.string = string;
-        }
-    });
+    return pthread_mutex_lock(&gClipboardMutex) == 0;
 }
 
-static NSString * _Nullable lara_automation_get_pasteboard_main(void) {
-    if ([NSThread isMainThread]) {
-        return UIPasteboard.generalPasteboard.string;
+static void lara_clipboard_unlock(void) {
+    pthread_mutex_unlock(&gClipboardMutex);
+}
+
+static BOOL lara_clipboard_text_matches(NSString * _Nullable readBack, NSString *text) {
+    if (text.length == 0) {
+        return (readBack == nil || readBack.length == 0) ? YES : NO;
     }
-    __block NSString *result = nil;
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            result = UIPasteboard.generalPasteboard.string;
+    return (readBack != nil && [readBack isEqualToString:text]) ? YES : NO;
+}
+
+// All of the following *_on_main helpers must be invoked on the main thread.
+static LaraClipboardWriteResultObj *lara_clipboard_write_verified_on_main(NSString *text,
+                                                                          BOOL capturePrevious) {
+    LaraClipboardWriteResultObj *result = [LaraClipboardWriteResultObj new];
+    @try {
+        UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
+        if (!pasteboard) {
+            result.errorMessage = @"pasteboard unavailable";
+            return result;
         }
-    });
+        if (capturePrevious) {
+            NSArray *items = pasteboard.items;
+            result.previousItems = items ? [items copy] : @[];
+        }
+        NSInteger beforeCount = pasteboard.changeCount;
+        pasteboard.string = text;
+        NSInteger afterCount = pasteboard.changeCount;
+        NSString *readBack = pasteboard.string;
+        if (afterCount != beforeCount) {
+            result.newChangeCount = afterCount;
+        }
+        if (afterCount == beforeCount) {
+            result.errorMessage = @"pasteboard write did not advance changeCount (rejected or restricted)";
+            return result;
+        }
+        if (!lara_clipboard_text_matches(readBack, text)) {
+            result.errorMessage = @"pasteboard read-back did not match written text";
+            return result;
+        }
+        result.ok = YES;
+    } @catch (NSException *exception) {
+        result.errorMessage = [NSString stringWithFormat:@"pasteboard write exception: %@", exception.name];
+    }
     return result;
 }
 
-static BOOL lara_automation_send_paste_text(NSString *text) {
-    if (!lara_automation_prepare_hid(NO, YES)) { return NO; }
-    lara_automation_set_pasteboard_main(text);
+static NSString * _Nullable lara_clipboard_verify_matches_on_main(NSString *text,
+                                                                   NSInteger expectedChangeCount) {
+    @try {
+        UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
+        if (!pasteboard) { return @"pasteboard unavailable"; }
+        if (pasteboard.changeCount != expectedChangeCount) {
+            return @"pasteboard changed since automation write";
+        }
+        if (!lara_clipboard_text_matches(pasteboard.string, text)) {
+            return @"pasteboard content no longer matches automation text";
+        }
+        return nil;
+    } @catch (NSException *exception) {
+        return [NSString stringWithFormat:@"pasteboard verification exception: %@", exception.name];
+    }
+}
+
+static NSString * _Nullable lara_clipboard_restore_on_main(NSArray * _Nullable savedItems,
+                                                            NSInteger expectedChangeCount) {
+    @try {
+        UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
+        if (!pasteboard) { return @"pasteboard unavailable"; }
+        if (pasteboard.changeCount != expectedChangeCount) {
+            // Another writer changed the clipboard; do not clobber it.
+            return @"pasteboard changed before restore";
+        }
+        NSInteger beforeCount = pasteboard.changeCount;
+        if (savedItems.count > 0) {
+            pasteboard.items = savedItems;
+        } else {
+            pasteboard.items = @[];
+        }
+        if (pasteboard.changeCount == beforeCount) {
+            return @"pasteboard restore did not persist";
+        }
+        return nil;
+    } @catch (NSException *exception) {
+        return [NSString stringWithFormat:@"pasteboard restore exception: %@", exception.name];
+    }
+}
+
+static LaraClipboardReadResultObj *lara_clipboard_read_on_main(void) {
+    LaraClipboardReadResultObj *result = [LaraClipboardReadResultObj new];
+    result.result = LaraClipboardReadUnavailable;
+    @try {
+        UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
+        if (!pasteboard) {
+            result.errorMessage = @"pasteboard unavailable";
+            return result;
+        }
+        NSInteger itemCount = pasteboard.numberOfItems;
+        NSString *string = pasteboard.string;
+        if (string == nil) {
+            if (itemCount == 0) {
+                result.result = LaraClipboardReadText;
+                result.text = @"";
+            } else {
+                result.result = LaraClipboardReadNonText;
+                result.errorMessage = @"clipboard has no text representation";
+            }
+            return result;
+        }
+        NSUInteger bytes = [string lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (bytes > kLaraAutomationMaxClipboardBytes) {
+            result.result = LaraClipboardReadTooLarge;
+            result.errorMessage = [NSString stringWithFormat:
+                @"clipboard text exceeds %lu byte limit",
+                (unsigned long)kLaraAutomationMaxClipboardBytes];
+            return result;
+        }
+        result.result = LaraClipboardReadText;
+        result.text = string;
+        return result;
+    } @catch (NSException *exception) {
+        result.result = LaraClipboardReadUnavailable;
+        result.errorMessage = [NSString stringWithFormat:@"pasteboard read exception: %@", exception.name];
+        return result;
+    }
+}
+
+static LaraClipboardReadResultObj *lara_clipboard_read_locked(void) {
+    __block LaraClipboardReadResultObj *result = nil;
+    if ([NSThread isMainThread]) {
+        result = lara_clipboard_read_on_main();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                result = lara_clipboard_read_on_main();
+            }
+        });
+    }
+    return result;
+}
+
+static BOOL lara_automation_send_paste_text_locked(NSString *text) {
+    if (!lara_automation_prepare_hid(NO, YES)) {
+        lara_automation_set_diag(@"typeText", @"HID keyboard preconditions unavailable (entitlement, symbols, or client)");
+        return NO;
+    }
+
+    __block LaraClipboardWriteResultObj *writeResult = nil;
+    if ([NSThread isMainThread]) {
+        writeResult = lara_clipboard_write_verified_on_main(text, YES);
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                writeResult = lara_clipboard_write_verified_on_main(text, YES);
+            }
+        });
+    }
+    if (!writeResult.ok) {
+        if (writeResult.previousItems != nil && writeResult.newChangeCount != 0) {
+            // The write advanced changeCount but failed verification; try to
+            // restore the original items so automation text is not left behind.
+            __block NSString *rollbackError = nil;
+            if ([NSThread isMainThread]) {
+                rollbackError = lara_clipboard_restore_on_main(writeResult.previousItems,
+                                                               writeResult.newChangeCount);
+            } else {
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    @autoreleasepool {
+                        rollbackError = lara_clipboard_restore_on_main(writeResult.previousItems,
+                                                                       writeResult.newChangeCount);
+                    }
+                });
+            }
+            (void)rollbackError;
+        }
+        lara_automation_set_diag(@"typeText", writeResult.errorMessage ?: @"pasteboard write verification failed");
+        return NO;
+    }
+    NSArray *savedItems = writeResult.previousItems;
+    NSInteger expectedChangeCount = writeResult.newChangeCount;
+
+    BOOL keyOK = NO;
+    NSString *keyFailure = nil;
     @synchronized(gGestureLock) {
-        BOOL cmdDown = NO, vDown = NO;
-        BOOL ok = NO;
-        do {
-            if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, YES)) { break; }
-            cmdDown = YES;
-            lara_automation_sleep_us(30000);
-            if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, YES)) { break; }
-            vDown = YES;
-            lara_automation_sleep_us(30000);
-            if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, NO)) { break; }
-            vDown = NO;
-            lara_automation_sleep_us(30000);
-            if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, NO)) { break; }
-            cmdDown = NO;
-            ok = YES;
-        } while (0);
-        if (vDown) { (void)lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, NO); }
-        if (cmdDown) { (void)lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, NO); }
+        __block NSString *verifyError = nil;
+        if ([NSThread isMainThread]) {
+            verifyError = lara_clipboard_verify_matches_on_main(text, expectedChangeCount);
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    verifyError = lara_clipboard_verify_matches_on_main(text, expectedChangeCount);
+                }
+            });
+        }
+        if (verifyError) {
+            keyFailure = [NSString stringWithFormat:@"pasteboard verification before paste failed: %@", verifyError];
+        } else {
+            BOOL cmdDown = NO, vDown = NO;
+            do {
+                if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, YES)) {
+                    keyFailure = @"failed to construct or dispatch Cmd key down";
+                    break;
+                }
+                cmdDown = YES;
+                lara_automation_sleep_us(30000);
+                if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, YES)) {
+                    keyFailure = @"failed to construct or dispatch V key down";
+                    break;
+                }
+                vDown = YES;
+                lara_automation_sleep_us(30000);
+                if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, NO)) {
+                    keyFailure = @"failed to construct or dispatch V key up";
+                    break;
+                }
+                vDown = NO;
+                lara_automation_sleep_us(30000);
+                if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, NO)) {
+                    keyFailure = @"failed to construct or dispatch Cmd key up";
+                    break;
+                }
+                cmdDown = NO;
+                keyOK = YES;
+            } while (0);
+            if (vDown) { (void)lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, NO); }
+            if (cmdDown) { (void)lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, NO); }
+        }
+    }
+
+    // Give the foreground app a short window to service the paste before
+    // restoring the previous clipboard items (prevents the injected text from
+    // staying pasteable). The restore only touches the clipboard if its
+    // changeCount still matches our verified write.
+    lara_automation_sleep_us(keyOK ? 150000 : 0);
+    __block NSString *restoreError = nil;
+    if ([NSThread isMainThread]) {
+        restoreError = lara_clipboard_restore_on_main(savedItems, expectedChangeCount);
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                restoreError = lara_clipboard_restore_on_main(savedItems, expectedChangeCount);
+            }
+        });
+    }
+
+    if (!keyOK) {
+        lara_automation_set_diag(@"typeText", keyFailure ?: @"HID keyboard dispatch failed");
+        return NO;
+    }
+    if (restoreError) {
+        lara_automation_set_diag(@"typeText", [NSString stringWithFormat:
+            @"text dispatched; previous clipboard restore failed: %@", restoreError]);
+    } else {
+        lara_automation_set_diag(@"typeText", nil);
+    }
+    return YES;
+}
+
+BOOL lara_automation_type_text(const char * _Nullable text) {
+    if (!text) {
+        lara_automation_init_once();
+        lara_automation_set_diag(@"typeText", @"text is NULL");
+        return NO;
+    }
+    lara_automation_init_once();
+    @autoreleasepool {
+        NSString *string = [NSString stringWithUTF8String:text];
+        if (!string) {
+            lara_automation_set_diag(@"typeText", @"text is not valid UTF-8");
+            return NO;
+        }
+        if (string.length == 0) {
+            lara_automation_set_diag(@"typeText", @"text must not be empty");
+            return NO;
+        }
+        if (!lara_clipboard_lock()) {
+            lara_automation_set_diag(@"typeText", @"clipboard is busy (main-thread call while another clipboard operation is in progress)");
+            return NO;
+        }
+        BOOL ok = lara_automation_send_paste_text_locked(string);
+        lara_clipboard_unlock();
         return ok;
     }
 }
 
-BOOL lara_automation_type_text(const char * _Nullable text) {
-    if (!text) { return NO; }
-    lara_automation_init_once();
-    @autoreleasepool {
-        NSString *string = [NSString stringWithUTF8String:text];
-        if (!string) { return NO; }
-        // Check HID availability before mutating the pasteboard.
-        if (!lara_automation_prepare_hid(NO, YES)) { return NO; }
-        if ([NSThread isMainThread]) {
-            return lara_automation_send_paste_text(string);
-        }
-        @synchronized(gClipboardLock) {
-            return lara_automation_send_paste_text(string);
-        }
-    }
-}
-
 BOOL lara_automation_set_clipboard(const char * _Nullable text) {
-    if (!text) { return NO; }
+    if (!text) {
+        lara_automation_init_once();
+        lara_automation_set_diag(@"setClipboard", @"text is NULL");
+        return NO;
+    }
     lara_automation_init_once();
     @autoreleasepool {
         NSString *string = [NSString stringWithUTF8String:text];
-        if (!string) { return NO; }
+        if (!string) {
+            lara_automation_set_diag(@"setClipboard", @"text is not valid UTF-8");
+            return NO;
+        }
+        if (!lara_clipboard_lock()) {
+            lara_automation_set_diag(@"setClipboard", @"clipboard is busy (main-thread call while another clipboard operation is in progress)");
+            return NO;
+        }
+        __block LaraClipboardWriteResultObj *writeResult = nil;
         if ([NSThread isMainThread]) {
-            lara_automation_set_pasteboard_main(string);
-            return YES;
+            writeResult = lara_clipboard_write_verified_on_main(string, NO);
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    writeResult = lara_clipboard_write_verified_on_main(string, NO);
+                }
+            });
         }
-        @synchronized(gClipboardLock) {
-            lara_automation_set_pasteboard_main(string);
+        BOOL ok = writeResult.ok;
+        lara_clipboard_unlock();
+        if (!ok) {
+            lara_automation_set_diag(@"setClipboard", writeResult.errorMessage ?: @"pasteboard write verification failed");
+            return NO;
         }
+        lara_automation_set_diag(@"setClipboard", nil);
         return YES;
     }
 }
 
-NSString * _Nullable lara_automation_get_clipboard(void) {
+LaraClipboardReadResult lara_automation_read_clipboard(NSString * _Nullable * _Nullable outText) {
+    if (outText) { *outText = nil; }
     lara_automation_init_once();
     @autoreleasepool {
-        if ([NSThread isMainThread]) {
-            return lara_automation_get_pasteboard_main();
+        if (!lara_clipboard_lock()) {
+            lara_automation_set_diag(@"getClipboard", @"clipboard is busy (main-thread call while another clipboard operation is in progress)");
+            return LaraClipboardReadUnavailable;
         }
-        @synchronized(gClipboardLock) {
-            return lara_automation_get_pasteboard_main();
+        LaraClipboardReadResultObj *result = lara_clipboard_read_locked();
+        lara_clipboard_unlock();
+        if (result.result == LaraClipboardReadText) {
+            if (outText) { *outText = result.text; }
+            lara_automation_set_diag(@"getClipboard", nil);
+        } else {
+            lara_automation_set_diag(@"getClipboard", result.errorMessage ?: @"clipboard read failed");
         }
+        return result.result;
     }
+}
+
+NSString * _Nullable lara_automation_get_clipboard(void) {
+    NSString *text = nil;
+    LaraClipboardReadResult result = lara_automation_read_clipboard(&text);
+    return (result == LaraClipboardReadText) ? text : nil;
 }
 
 BOOL lara_automation_open_app(const char * _Nullable bundleIdentifier) {
     if (!bundleIdentifier || !bundleIdentifier[0]) { return NO; }
+    lara_automation_init_once();
     @autoreleasepool {
         NSString *bundle = [NSString stringWithUTF8String:bundleIdentifier];
-        if (!bundle || bundle.length == 0) { return NO; }
+        if (!bundle || bundle.length == 0) {
+            lara_automation_set_diag(@"app.launch", @"bundle identifier is not valid UTF-8");
+            return NO;
+        }
         BOOL result = NO;
         @try {
             Class workspaceClass = lara_workspace_class();
-            if (!workspaceClass) { return NO; }
+            if (!workspaceClass) {
+                lara_automation_set_diag(@"app.launch", @"LSApplicationWorkspace unavailable");
+                return NO;
+            }
             SEL defaultSel = NSSelectorFromString(@"defaultWorkspace");
-            if (![workspaceClass respondsToSelector:defaultSel]) { return NO; }
+            if (![workspaceClass respondsToSelector:defaultSel]) {
+                lara_automation_set_diag(@"app.launch", @"LSApplicationWorkspace defaultWorkspace unavailable");
+                return NO;
+            }
             IMP defaultImp = class_getMethodImplementation(object_getClass((id)workspaceClass), defaultSel);
-            if (!defaultImp) { return NO; }
+            if (!defaultImp) {
+                lara_automation_set_diag(@"app.launch", @"LSApplicationWorkspace defaultWorkspace IMP unavailable");
+                return NO;
+            }
             id (*defaultFn)(id, SEL) = (void *)defaultImp;
             id workspace = defaultFn((id)workspaceClass, defaultSel);
-            if (!workspace) { return NO; }
+            if (!workspace) {
+                lara_automation_set_diag(@"app.launch", @"LSApplicationWorkspace defaultWorkspace returned nil");
+                return NO;
+            }
             SEL openSel = NSSelectorFromString(@"openApplicationWithBundleID:");
-            if (![workspace respondsToSelector:openSel]) { return NO; }
+            if (![workspace respondsToSelector:openSel]) {
+                lara_automation_set_diag(@"app.launch", @"openApplicationWithBundleID: unavailable");
+                return NO;
+            }
             IMP openImp = class_getMethodImplementation(object_getClass(workspace), openSel);
-            if (!openImp) { return NO; }
+            if (!openImp) {
+                lara_automation_set_diag(@"app.launch", @"openApplicationWithBundleID: IMP unavailable");
+                return NO;
+            }
             BOOL (*openFn)(id, SEL, NSString *) = (void *)openImp;
             result = openFn(workspace, openSel, bundle) ? YES : NO;
         } @catch (NSException *exception) {
-            (void)exception;
-            result = NO;
+            lara_automation_set_diag(@"app.launch", [NSString stringWithFormat:@"exception %@", exception.name]);
+            return NO;
         }
+        lara_automation_set_diag(@"app.launch", result ? nil : @"openApplicationWithBundleID: returned NO");
         return result;
     }
 }
@@ -718,38 +1368,80 @@ static BOOL lara_automation_open_url_public(NSURL *url) {
     if ([NSThread isMainThread]) {
         UIApplication *app = UIApplication.sharedApplication;
         if (!app) { return NO; }
+        NSLock *lock = [NSLock new];
+        __block BOOL done = NO;
+        __block BOOL opened = NO;
         [app openURL:url options:@{} completionHandler:^(BOOL success) {
-            (void)success;
+            [lock lock];
+            opened = success;
+            done = YES;
+            [lock unlock];
         }];
-        return YES;
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+        for (;;) {
+            [lock lock];
+            BOOL finished = done;
+            [lock unlock];
+            if (finished) { break; }
+            if ([deadline timeIntervalSinceNow] <= 0.0) { break; }
+            @autoreleasepool {
+                [[NSRunLoop mainRunLoop] runMode:NSRunLoopCommonModes
+                                      beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            }
+        }
+        [lock lock];
+        BOOL finished = done;
+        BOOL result = opened;
+        [lock unlock];
+        return (finished && result) ? YES : NO;
     }
+    NSLock *lock = [NSLock new];
+    __block BOOL done = NO;
     __block BOOL opened = NO;
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             UIApplication *app = UIApplication.sharedApplication;
             if (!app) {
+                [lock lock];
+                done = YES;
+                opened = NO;
+                [lock unlock];
                 dispatch_semaphore_signal(semaphore);
                 return;
             }
             [app openURL:url options:@{} completionHandler:^(BOOL success) {
+                [lock lock];
                 opened = success;
+                done = YES;
+                [lock unlock];
                 dispatch_semaphore_signal(semaphore);
             }];
         }
     });
     dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC));
     if (dispatch_semaphore_wait(semaphore, timeout) != 0) { return NO; }
-    return opened;
+    [lock lock];
+    BOOL finished = done;
+    BOOL result = opened;
+    [lock unlock];
+    return (finished && result) ? YES : NO;
 }
 
 BOOL lara_automation_open_url(const char * _Nullable urlString) {
     if (!urlString || !urlString[0]) { return NO; }
+    lara_automation_init_once();
     @autoreleasepool {
         NSString *str = [NSString stringWithUTF8String:urlString];
-        if (!str || str.length == 0) { return NO; }
+        if (!str || str.length == 0) {
+            lara_automation_set_diag(@"app.openURL", @"URL is not valid UTF-8");
+            return NO;
+        }
         NSURL *url = [NSURL URLWithString:str];
-        if (!url || url.scheme.length == 0) { return NO; }
+        if (!url || url.scheme.length == 0) {
+            lara_automation_set_diag(@"app.openURL", @"URL is invalid or has no scheme");
+            return NO;
+        }
         BOOL openedViaWorkspace = NO;
         @try {
             Class workspaceClass = lara_workspace_class();
@@ -775,7 +1467,12 @@ BOOL lara_automation_open_url(const char * _Nullable urlString) {
             (void)exception;
             openedViaWorkspace = NO;
         }
-        if (openedViaWorkspace) { return YES; }
-        return lara_automation_open_url_public(url);
+        if (openedViaWorkspace) {
+            lara_automation_set_diag(@"app.openURL", nil);
+            return YES;
+        }
+        BOOL opened = lara_automation_open_url_public(url);
+        lara_automation_set_diag(@"app.openURL", opened ? nil : @"workspace and UIApplication openURL fallback did not confirm opening");
+        return opened;
     }
 }

@@ -14,11 +14,22 @@
 //    4. UIKit `UIWindow +createScreenIOSurface` + `UICreateCGImageFromIOSurface`
 //    5. QuartzCore `CARenderServerRenderDisplay` into an IOSurface
 //
-//  Captured images are redrawn into an 8-bit sRGB bitmap with the current
-//  interface orientation applied (and optional maxWidth downscale) before
-//  encoding with UIImagePNGRepresentation / UIImageJPEGRepresentation. This
-//  avoids 16-bit / wide-gamut capture buffers failing JPEG encoding and handles
+//  Captured images are redrawn with the current interface orientation applied
+//  (and optional maxWidth downscale), then always converted to an explicit
+//  8-bit standard-range sRGB bitmap before encoding with UIImagePNGRepresentation
+//  / UIImageJPEGRepresentation. This avoids 16-bit / wide-gamut / non-sRGB
+//  capture buffers failing encoding or producing off-color output and handles
 //  orientation consistently across strategies.
+//
+//  Orientation metadata uses UIKit UIInterfaceOrientation naming (the same
+//  convention as uiAutomation.geometry.orientation). LandscapeLeft maps to
+//  +90 degrees in UIKit's y-down context and LandscapeRight to -90 degrees.
+//
+//  Capture work is serialized by gShotCaptureMutex. Main-thread callers never
+//  block on that mutex (they try-lock and report busy), and background callers
+//  dispatch to main asynchronously with a bounded capture timeout instead of
+//  holding the mutex across dispatch_sync(main), so a main-thread API call
+//  cannot deadlock with a background request.
 //
 
 #import "LaraScreenshot.h"
@@ -32,6 +43,10 @@
 #import <math.h>
 #import <stdint.h>
 #import <limits.h>
+#import <errno.h>
+#import <time.h>
+#import <pthread.h>
+#import <dispatch/dispatch.h>
 
 static NSString * const LaraScreenshotErrorDomain = @"com.roooot.lara.screenshot";
 
@@ -76,10 +91,12 @@ static LaraIOSurfaceGetBaseAddressFn gIOSurfaceGetBaseAddress;
 static LaraIOSurfaceGetBytesPerRowFn gIOSurfaceGetBytesPerRow;
 
 static dispatch_once_t gScreenshotOnce;
-static NSObject *gScreenshotLock;
 static NSObject *gScreenshotStateLock;
+static pthread_mutex_t gShotCaptureMutex = PTHREAD_MUTEX_INITIALIZER;
 static NSString * _Nullable gScreenshotLastError;
 static NSString * _Nullable gScreenshotLastStrategy;
+static BOOL gScreenshotHasLastResult;
+static BOOL gScreenshotLastSucceeded;
 
 static const uint32_t kLaraIOSurfacePixelFormatBGRA = 0x42475241u; // 'BGRA'
 static const uint32_t kLaraIOSurfaceLockReadOnly = 0x00000001u;
@@ -87,6 +104,26 @@ static const double kLaraScreenshotMaxWidthLimit = 8192.0;
 static const size_t kLaraScreenshotMaxDimension = 16384;
 static const double kLaraScreenshotMaxPixels = 64.0 * 1024.0 * 1024.0;
 static const NSUInteger kLaraScreenshotMaxEncodedBytes = 32u * 1024u * 1024u;
+static const NSTimeInterval kLaraScreenshotLockTimeoutSeconds = 12.0;
+static const NSTimeInterval kLaraScreenshotCaptureTimeoutSeconds = 10.0;
+
+typedef struct {
+    BOOL valid;
+    BOOL mainScreen;
+    BOOL foregroundScene;
+    CGSize pixelSize;
+    UIInterfaceOrientation orientation;
+} LaraScreenshotTarget;
+
+@interface LaraScreenshotCaptureBox : NSObject
+@property (atomic, getter=isCancelled) BOOL cancelled;
+@property (nonatomic, strong, nullable) UIImage *captured;
+@property (nonatomic, copy, nullable) NSArray<NSString *> *attempts;
+@property (nonatomic, copy, nullable) NSString *strategy;
+@property (nonatomic) UIInterfaceOrientation orientation;
+@end
+@implementation LaraScreenshotCaptureBox
+@end
 
 static void lara_shot_load(void *handle, const char *name, void *dst, size_t dstSize) {
     void *sym = dlsym(handle, name);
@@ -100,7 +137,6 @@ static void lara_shot_load(void *handle, const char *name, void *dst, size_t dst
 
 static void lara_screenshot_init(void) {
     dispatch_once(&gScreenshotOnce, ^{
-        gScreenshotLock = [NSObject new];
         gScreenshotStateLock = [NSObject new];
 
         void *uikit = dlopen("/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore",
@@ -178,29 +214,79 @@ static NSString *lara_shot_orientation_name(UIInterfaceOrientation orientation) 
     }
 }
 
-static UIInterfaceOrientation lara_shot_screen_orientation_on_main(void) {
-    UIScreen *screen = UIScreen.mainScreen;
-    if (!screen) { return UIInterfaceOrientationPortrait; }
-    id<UICoordinateSpace> current = screen.coordinateSpace;
-    id<UICoordinateSpace> fixed = screen.fixedCoordinateSpace;
-    if (!current || !fixed) { return UIInterfaceOrientationPortrait; }
-    CGPoint origin = [fixed convertPoint:CGPointZero fromCoordinateSpace:current];
-    CGPoint x = [fixed convertPoint:CGPointMake(1.0, 0.0) fromCoordinateSpace:current];
-    CGPoint y = [fixed convertPoint:CGPointMake(0.0, 1.0) fromCoordinateSpace:current];
-    CGFloat a = x.x - origin.x;
-    CGFloat b = x.y - origin.y;
-    if (b > 0.5) { return UIInterfaceOrientationLandscapeLeft; }
-    if (b < -0.5) { return UIInterfaceOrientationLandscapeRight; }
-    if (a < -0.5) { return UIInterfaceOrientationPortraitUpsideDown; }
-    return UIInterfaceOrientationPortrait;
+static UIWindowScene * _Nullable lara_shot_foreground_scene_on_main(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (!app) { return nil; }
+    UIWindowScene *active = nil;
+    UIWindowScene *inactive = nil;
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) { continue; }
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.activationState == UISceneActivationStateForegroundActive) {
+            if (!active) { active = windowScene; }
+        } else if (windowScene.activationState == UISceneActivationStateForegroundInactive) {
+            if (!inactive) { inactive = windowScene; }
+        }
+    }
+    return active ?: inactive;
+}
+
+// Interface orientation implied by current->fixed screen transform. UIKit
+// landscape naming is opposite to UIDeviceOrientation: b > 0 is
+// UIInterfaceOrientationLandscapeRight (and b < 0 is LandscapeLeft).
+static UIInterfaceOrientation lara_shot_orientation_from_spaces(id<UICoordinateSpace> _Nullable current,
+                                                                id<UICoordinateSpace> _Nullable fixed) {
+    if (!current || !fixed) { return UIInterfaceOrientationUnknown; }
+    UIInterfaceOrientation orientation = UIInterfaceOrientationUnknown;
+    @try {
+        CGPoint origin = [fixed convertPoint:CGPointZero fromCoordinateSpace:current];
+        CGPoint x = [fixed convertPoint:CGPointMake(1.0, 0.0) fromCoordinateSpace:current];
+        CGPoint y = [fixed convertPoint:CGPointMake(0.0, 1.0) fromCoordinateSpace:current];
+        CGFloat a = x.x - origin.x;
+        CGFloat b = x.y - origin.y;
+        CGFloat c = y.x - origin.x;
+        CGFloat d = y.y - origin.y;
+        if (!isfinite(a) || !isfinite(b) || !isfinite(c) || !isfinite(d)) {
+            return UIInterfaceOrientationUnknown;
+        }
+        if (fabs(hypot((double)a, (double)b) - 1.0) > 0.25 ||
+            fabs(hypot((double)c, (double)d) - 1.0) > 0.25) {
+            return UIInterfaceOrientationUnknown;
+        }
+        if (fabs(b) > 0.5 && fabs(b) > fabs(a)) {
+            orientation = (b > 0) ? UIInterfaceOrientationLandscapeRight
+                                  : UIInterfaceOrientationLandscapeLeft;
+        } else if (fabs(a) > 0.5 && fabs(a) > fabs(b)) {
+            orientation = (a < 0) ? UIInterfaceOrientationPortraitUpsideDown
+                                  : UIInterfaceOrientationPortrait;
+        }
+    } @catch (NSException *exception) {
+        (void)exception;
+        orientation = UIInterfaceOrientationUnknown;
+    }
+    return orientation;
+}
+
+static UIInterfaceOrientation lara_shot_orientation_from_device_on_main(void) {
+    UIDevice *device = UIDevice.currentDevice;
+    if (!device) { return UIInterfaceOrientationUnknown; }
+    switch (device.orientation) {
+        case UIDeviceOrientationPortrait: return UIInterfaceOrientationPortrait;
+        case UIDeviceOrientationPortraitUpsideDown: return UIInterfaceOrientationPortraitUpsideDown;
+        case UIDeviceOrientationLandscapeLeft: return UIInterfaceOrientationLandscapeRight;
+        case UIDeviceOrientationLandscapeRight: return UIInterfaceOrientationLandscapeLeft;
+        // faceUp / faceDown / unknown: keep last known interface orientation
+        // from the scene/screen; do not guess from the physical device.
+        default: return UIInterfaceOrientationUnknown;
+    }
 }
 
 // Rotation angle (radians, positive = clockwise in UIKit's y-down context) that
-// turns the fixed-portrait capture into the current interface orientation.
+// turns the fixed-portrait capture into the given UIInterfaceOrientation.
 static CGFloat lara_shot_rotation_for_orientation(UIInterfaceOrientation orientation) {
     switch (orientation) {
-        case UIInterfaceOrientationLandscapeLeft: return -(CGFloat)M_PI_2;
-        case UIInterfaceOrientationLandscapeRight: return (CGFloat)M_PI_2;
+        case UIInterfaceOrientationLandscapeLeft: return (CGFloat)M_PI_2;
+        case UIInterfaceOrientationLandscapeRight: return -(CGFloat)M_PI_2;
         case UIInterfaceOrientationPortraitUpsideDown: return (CGFloat)M_PI;
         default: return 0.0;
     }
@@ -237,8 +323,7 @@ static NSArray<NSString *> *lara_shot_display_names(void) {
     return names;
 }
 
-static CGSize lara_shot_screen_pixel_size_on_main(void) {
-    UIScreen *screen = UIScreen.mainScreen;
+static CGSize lara_shot_screen_pixel_size_on_main(UIScreen * _Nullable screen) {
     if (!screen) { return CGSizeZero; }
     CGRect native = screen.nativeBounds;
     if (native.size.width >= 1.0 && native.size.height >= 1.0) {
@@ -252,22 +337,66 @@ static CGSize lara_shot_screen_pixel_size_on_main(void) {
     return CGSizeZero;
 }
 
-static CGColorSpaceRef _Nullable lara_shot_srgb_colorspace(void) {
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (!space) {
-        space = CGColorSpaceCreateDeviceRGB();
+// Resolve the active foreground scene/screen and its orientation consistently.
+// Falls back to UIScreen.mainScreen (screen coordinate spaces) and device
+// orientation when there is no foreground scene (e.g. lara backgrounded).
+static LaraScreenshotTarget lara_shot_target_on_main(void) {
+    LaraScreenshotTarget target;
+    memset(&target, 0, sizeof(target));
+    target.orientation = UIInterfaceOrientationUnknown;
+
+    UIWindowScene *scene = lara_shot_foreground_scene_on_main();
+    UIScreen *mainScreen = UIScreen.mainScreen;
+    UIScreen *screen = scene.screen ?: mainScreen;
+    if (!screen) { return target; }
+    target.foregroundScene = (scene != nil);
+    target.mainScreen = (screen == mainScreen || [screen isEqual:mainScreen]) ? YES : NO;
+    target.pixelSize = lara_shot_screen_pixel_size_on_main(screen);
+
+    UIInterfaceOrientation orientation = UIInterfaceOrientationUnknown;
+    if (scene) {
+        orientation = scene.interfaceOrientation;
     }
-    return space;
+    if (orientation == UIInterfaceOrientationUnknown && screen) {
+        orientation = lara_shot_orientation_from_spaces(screen.coordinateSpace, screen.fixedCoordinateSpace);
+    }
+    if (orientation == UIInterfaceOrientationUnknown) {
+        orientation = lara_shot_orientation_from_device_on_main();
+    }
+    target.orientation = orientation;
+    target.valid = (target.pixelSize.width >= 1.0 && target.pixelSize.height >= 1.0) ? YES : NO;
+    return target;
+}
+
+static CGColorSpaceRef _Nullable lara_shot_srgb_colorspace(void) {
+    // Explicit standard sRGB color space; nil means the platform cannot create
+    // it and conversion/encoding must fail honestly rather than silently
+    // producing a device-RGB/wide image.
+    return CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+}
+
+static BOOL lara_shot_colorspace_is_srgb(CGColorSpaceRef _Nullable space) {
+    if (!space) { return NO; }
+    CFStringRef name = CGColorSpaceCopyName(space);
+    if (!name) { return NO; }
+    BOOL equal = (CFEqual(name, kCGColorSpaceSRGB) || CFEqual(name, CFSTR("sRGB"))) ? YES : NO;
+    CFRelease(name);
+    return equal;
+}
+
+static BOOL lara_shot_size_within_budget(size_t width, size_t height) {
+    if (width == 0 || height == 0) { return NO; }
+    if (width > kLaraScreenshotMaxDimension || height > kLaraScreenshotMaxDimension) { return NO; }
+    if (width > SIZE_MAX / height) { return NO; }
+    double pixels = (double)width * (double)height;
+    return (pixels > 0.0 && pixels <= kLaraScreenshotMaxPixels) ? YES : NO;
 }
 
 static CGImageRef _Nullable lara_shot_copy_cgimage_8bit(CGImageRef _Nullable source) {
     if (!source) { return NULL; }
     size_t width = CGImageGetWidth(source);
     size_t height = CGImageGetHeight(source);
-    if (width == 0 || height == 0 ||
-        width > kLaraScreenshotMaxDimension || height > kLaraScreenshotMaxDimension) {
-        return NULL;
-    }
+    if (!lara_shot_size_within_budget(width, height)) { return NULL; }
     CGColorSpaceRef space = lara_shot_srgb_colorspace();
     if (!space) { return NULL; }
     CGContextRef ctx = CGBitmapContextCreate(NULL, width, height, 8, 0, space,
@@ -308,24 +437,134 @@ static void lara_shot_set_surface_int(CFMutableDictionaryRef dict, CFStringRef k
     }
 }
 
-static CGImageRef _Nullable lara_shot_render_display_cgimage(NSMutableArray<NSString *> *attempts) {
+static BOOL lara_shot_clear_surface(void *surface, size_t width, size_t height) {
+    if (!surface) { return NO; }
+    BOOL ok = NO;
+    if (gIOSurfaceLock(surface, 0, NULL) == 0) {
+        void *base = gIOSurfaceGetBaseAddress(surface);
+        size_t bpr = gIOSurfaceGetBytesPerRow(surface);
+        if (base && bpr >= width * 4u && height > 0 && bpr <= SIZE_MAX / height) {
+            memset(base, 0, bpr * height);
+            ok = YES;
+        }
+        gIOSurfaceUnlock(surface, 0, NULL);
+    }
+    return ok;
+}
+
+static CGImageRef _Nullable lara_shot_try_copy_rendered_surface(void *surface,
+                                                                 size_t width,
+                                                                 size_t height,
+                                                                 NSString *displayName,
+                                                                 NSMutableArray<NSString *> *attempts) {
+    CGImageRef result = NULL;
+    BOOL locked = NO;
+    @try {
+        if (gIOSurfaceLock(surface, kLaraIOSurfaceLockReadOnly, NULL) != 0) {
+            [attempts addObject:[NSString stringWithFormat:@"render_server_display (%@): IOSurfaceLock failed", displayName]];
+            return NULL;
+        }
+        locked = YES;
+        void *base = gIOSurfaceGetBaseAddress(surface);
+        size_t bpr = gIOSurfaceGetBytesPerRow(surface);
+        if (!base || height == 0 || bpr < width * 4u || bpr > SIZE_MAX / height) {
+            [attempts addObject:[NSString stringWithFormat:@"render_server_display (%@): invalid surface layout", displayName]];
+            return NULL;
+        }
+        // Detect a no-op/failed render: the surface was cleared before the
+        // render call, so an all-zero buffer means no pixels were written.
+        const uint8_t *bytes = (const uint8_t *)base;
+        size_t total = bpr * height;
+        BOOL hasNonZero = NO;
+        for (size_t i = 0; i < total; i++) {
+            if (bytes[i] != 0) { hasNonZero = YES; break; }
+        }
+        if (!hasNonZero) {
+            [attempts addObject:[NSString stringWithFormat:@"render_server_display (%@): render produced no pixels", displayName]];
+            return NULL;
+        }
+        CGColorSpaceRef space = lara_shot_srgb_colorspace();
+        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, base, total, NULL);
+        CGImageRef raw = NULL;
+        if (space && provider) {
+            raw = CGImageCreate(width, height, 8, 32, bpr, space,
+                                kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little,
+                                provider, NULL, false, kCGRenderingIntentDefault);
+        }
+        if (raw) {
+            result = lara_shot_copy_cgimage_8bit(raw);
+            CGImageRelease(raw);
+        }
+        if (provider) { CGDataProviderRelease(provider); }
+        if (space) { CGColorSpaceRelease(space); }
+        if (!result) {
+            [attempts addObject:[NSString stringWithFormat:@"render_server_display (%@): could not copy rendered display", displayName]];
+        }
+    } @catch (NSException *exception) {
+        [attempts addObject:[NSString stringWithFormat:@"render_server_display (%@): exception %@", displayName, exception.name]];
+        if (result) { CGImageRelease(result); result = NULL; }
+    } @finally {
+        if (locked) { gIOSurfaceUnlock(surface, kLaraIOSurfaceLockReadOnly, NULL); }
+    }
+    return result;
+}
+
+static CGImageRef _Nullable lara_shot_render_display_cgimage(NSMutableArray<NSString *> *attempts,
+                                                              LaraScreenshotTarget target) {
     if (!lara_shot_render_display_symbols_available()) {
         [attempts addObject:@"render_server_display: symbols unavailable"];
         return NULL;
     }
-    CGSize pixelSize = lara_shot_screen_pixel_size_on_main();
+    if (!target.valid) {
+        [attempts addObject:@"render_server_display: screen size unavailable"];
+        return NULL;
+    }
+    if (!target.mainScreen) {
+        [attempts addObject:@"render_server_display: active display is not the main display (unsupported)"];
+        return NULL;
+    }
+    CGSize pixelSize = target.pixelSize;
     if (!(pixelSize.width >= 1.0 && pixelSize.height >= 1.0)) {
         [attempts addObject:@"render_server_display: screen size unavailable"];
         return NULL;
     }
-    size_t width = (size_t)llround(pixelSize.width);
-    size_t height = (size_t)llround(pixelSize.height);
-    if (width == 0 || height == 0 ||
-        width > kLaraScreenshotMaxDimension || height > kLaraScreenshotMaxDimension) {
-        [attempts addObject:[NSString stringWithFormat:@"render_server_display: invalid target size %zux%zu", width, height]];
+    if (!isfinite(pixelSize.width) || !isfinite(pixelSize.height)) {
+        [attempts addObject:@"render_server_display: non-finite target size"];
         return NULL;
     }
-    size_t bytesPerRow = ((width * 4u) + 63u) & ~(size_t)63u;
+    double rawWidth = round(pixelSize.width);
+    double rawHeight = round(pixelSize.height);
+    if (rawWidth < 1.0 || rawHeight < 1.0 ||
+        rawWidth > (double)kLaraScreenshotMaxDimension ||
+        rawHeight > (double)kLaraScreenshotMaxDimension) {
+        [attempts addObject:[NSString stringWithFormat:@"render_server_display: invalid target size %.0fx%.0f",
+                             rawWidth, rawHeight]];
+        return NULL;
+    }
+    size_t width = (size_t)rawWidth;
+    size_t height = (size_t)rawHeight;
+    // Enforce the pixel budget BEFORE allocating the IOSurface/bitmap.
+    if (!lara_shot_size_within_budget(width, height)) {
+        [attempts addObject:[NSString stringWithFormat:@"render_server_display: target %zux%zu exceeds pixel budget",
+                             width, height]];
+        return NULL;
+    }
+    if (width > SIZE_MAX / 4u) {
+        [attempts addObject:@"render_server_display: target width overflow"];
+        return NULL;
+    }
+    size_t rawRowBytes = width * 4u;
+    if (rawRowBytes > SIZE_MAX - 63u) {
+        [attempts addObject:@"render_server_display: row size overflow"];
+        return NULL;
+    }
+    size_t bytesPerRow = (rawRowBytes + 63u) & ~(size_t)63u;
+    if (height > SIZE_MAX / bytesPerRow) {
+        [attempts addObject:@"render_server_display: allocation size overflow"];
+        return NULL;
+    }
+    size_t allocSize = bytesPerRow * height;
+
     CFMutableDictionaryRef props = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
                                                              &kCFTypeDictionaryKeyCallBacks,
                                                              &kCFTypeDictionaryValueCallBacks);
@@ -338,7 +577,7 @@ static CGImageRef _Nullable lara_shot_render_display_cgimage(NSMutableArray<NSSt
     lara_shot_set_surface_int(props, CFSTR("IOSurfaceBytesPerElement"), 4);
     lara_shot_set_surface_int(props, CFSTR("IOSurfaceBytesPerRow"), (int64_t)bytesPerRow);
     lara_shot_set_surface_int(props, CFSTR("IOSurfacePixelFormat"), (int64_t)kLaraIOSurfacePixelFormatBGRA);
-    lara_shot_set_surface_int(props, CFSTR("IOSurfaceAllocSize"), (int64_t)(bytesPerRow * height));
+    lara_shot_set_surface_int(props, CFSTR("IOSurfaceAllocSize"), (int64_t)allocSize);
     void *surface = gIOSurfaceCreate(props);
     CFRelease(props);
     if (!surface) {
@@ -348,43 +587,42 @@ static CGImageRef _Nullable lara_shot_render_display_cgimage(NSMutableArray<NSSt
 
     CGImageRef result = NULL;
     NSArray<NSString *> *displayNames = lara_shot_display_names();
-    for (NSString *displayName in displayNames) {
-        gRenderServerRenderDisplay(0, (__bridge CFStringRef)displayName, surface, 0, 0);
-        if (gIOSurfaceLock(surface, kLaraIOSurfaceLockReadOnly, NULL) != 0) {
-            continue;
-        }
-        void *base = gIOSurfaceGetBaseAddress(surface);
-        size_t bpr = gIOSurfaceGetBytesPerRow(surface);
-        if (base && bpr >= width * 4u) {
-            CGColorSpaceRef space = lara_shot_srgb_colorspace();
-            CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, base, bpr * height, NULL);
-            CGImageRef raw = NULL;
-            if (space && provider) {
-                raw = CGImageCreate(width, height, 8, 32, bpr, space,
-                                    kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little,
-                                    provider, NULL, false, kCGRenderingIntentDefault);
+    @try {
+        for (NSString *displayName in displayNames) {
+            if (!lara_shot_clear_surface(surface, width, height)) {
+                [attempts addObject:[NSString stringWithFormat:@"render_server_display (%@): could not clear IOSurface", displayName]];
+                continue;
             }
-            if (raw) {
-                result = lara_shot_copy_cgimage_8bit(raw);
-                CGImageRelease(raw);
+            @try {
+                // CARenderServerRenderDisplay is declared void in QuartzCore;
+                // its return value is not checked. Cleared-surface/no-pixels
+                // validation below detects a no-op or failed render.
+                gRenderServerRenderDisplay(0, (__bridge CFStringRef)displayName, surface, 0, 0);
+            } @catch (NSException *exception) {
+                [attempts addObject:[NSString stringWithFormat:@"render_server_display (%@): exception %@", displayName, exception.name]];
+                break;
             }
-            if (provider) { CGDataProviderRelease(provider); }
-            if (space) { CGColorSpaceRelease(space); }
+            CGImageRef copied = lara_shot_try_copy_rendered_surface(surface, width, height, displayName, attempts);
+            if (copied) {
+                result = copied;
+                break;
+            }
         }
-        gIOSurfaceUnlock(surface, kLaraIOSurfaceLockReadOnly, NULL);
-        if (result) { break; }
-    }
-    CFRelease(surface);
-    if (!result) {
-        [attempts addObject:@"render_server_display: could not copy rendered display"];
+    } @catch (NSException *exception) {
+        [attempts addObject:[NSString stringWithFormat:@"render_server_display: exception %@", exception.name]];
+    } @finally {
+        if (surface) { CFRelease(surface); }
     }
     return result;
 }
 
 static UIImage * _Nullable lara_shot_capture_on_main(NSMutableArray<NSString *> *attempts,
-                                                     NSMutableArray<NSString *> *strategyOut) {
+                                                     NSMutableArray<NSString *> *strategyOut,
+                                                     UIInterfaceOrientation *outOrientation) {
     UIImage *captured = nil;
     NSString *strategy = nil;
+    LaraScreenshotTarget target = lara_shot_target_on_main();
+    if (outOrientation) { *outOrientation = target.orientation; }
 
     if (!captured && gCreateScreenImage) {
         @try {
@@ -427,6 +665,7 @@ static UIImage * _Nullable lara_shot_capture_on_main(NSMutableArray<NSString *> 
     }
 
     if (!captured && gRenderServerCaptureDisplay) {
+        NSUInteger attemptsBefore = attempts.count;
         NSArray<NSString *> *displayNames = lara_shot_display_names();
         for (NSString *displayName in displayNames) {
             @try {
@@ -434,25 +673,32 @@ static UIImage * _Nullable lara_shot_capture_on_main(NSMutableArray<NSString *> 
                                                                  (__bridge CFStringRef)displayName,
                                                                  NULL);
                 if (cgImage) {
-                    UIImage *image = lara_shot_image_from_cgimage(cgImage, @"render_server_capture_display", attempts);
-                    CGImageRelease(cgImage);
+                    UIImage *image = nil;
+                    @try {
+                        image = lara_shot_image_from_cgimage(cgImage, @"render_server_capture_display", attempts);
+                    } @finally {
+                        CGImageRelease(cgImage);
+                    }
                     if (image) {
                         captured = image;
                         strategy = @"render_server_capture_display";
                         break;
                     }
+                } else {
+                    [attempts addObject:[NSString stringWithFormat:@"render_server_capture_display (%@): returned nil", displayName]];
                 }
             } @catch (NSException *exception) {
                 [attempts addObject:[NSString stringWithFormat:@"render_server_capture_display: exception %@", exception.name]];
                 break;
             }
         }
-        if (!captured && !strategy) {
+        if (!captured && attempts.count == attemptsBefore) {
             [attempts addObject:@"render_server_capture_display: returned no image"];
         }
     }
 
     if (!captured && lara_shot_screen_surface_available()) {
+        const void *surface = NULL;
         @try {
             Class windowClass = NSClassFromString(@"UIWindow");
             SEL sel = NSSelectorFromString(@"createScreenIOSurface");
@@ -462,19 +708,24 @@ static UIImage * _Nullable lara_shot_capture_on_main(NSMutableArray<NSString *> 
             }
             if (imp) {
                 const void *(*createSurface)(id, SEL) = (void *)imp;
-                const void *surface = createSurface((id)windowClass, sel);
+                surface = createSurface((id)windowClass, sel);
                 if (surface) {
-                    CGImageRef cgImage = gCreateCGImageFromIOSurface(surface);
-                    CFRelease(surface);
-                    if (cgImage) {
-                        UIImage *image = lara_shot_image_from_cgimage(cgImage, @"screen_iosurface", attempts);
-                        CGImageRelease(cgImage);
-                        if (image) {
-                            captured = image;
-                            strategy = @"screen_iosurface";
+                    CGImageRef cgImage = NULL;
+                    @try {
+                        cgImage = gCreateCGImageFromIOSurface(surface);
+                        if (cgImage) {
+                            UIImage *image = lara_shot_image_from_cgimage(cgImage, @"screen_iosurface", attempts);
+                            if (image) {
+                                captured = image;
+                                strategy = @"screen_iosurface";
+                            }
+                        } else {
+                            [attempts addObject:@"screen_iosurface: UICreateCGImageFromIOSurface returned nil"];
                         }
-                    } else {
-                        [attempts addObject:@"screen_iosurface: UICreateCGImageFromIOSurface returned nil"];
+                    } @catch (NSException *exception) {
+                        [attempts addObject:[NSString stringWithFormat:@"screen_iosurface: exception %@", exception.name]];
+                    } @finally {
+                        if (cgImage) { CGImageRelease(cgImage); }
                     }
                 } else {
                     [attempts addObject:@"screen_iosurface: createScreenIOSurface returned nil"];
@@ -484,15 +735,21 @@ static UIImage * _Nullable lara_shot_capture_on_main(NSMutableArray<NSString *> 
             }
         } @catch (NSException *exception) {
             [attempts addObject:[NSString stringWithFormat:@"screen_iosurface: exception %@", exception.name]];
+        } @finally {
+            if (surface) { CFRelease(surface); }
         }
     }
 
     if (!captured && lara_shot_render_display_symbols_available()) {
         @try {
-            CGImageRef cgImage = lara_shot_render_display_cgimage(attempts);
+            CGImageRef cgImage = lara_shot_render_display_cgimage(attempts, target);
             if (cgImage) {
-                UIImage *image = lara_shot_image_from_cgimage(cgImage, @"render_server_display", attempts);
-                CGImageRelease(cgImage);
+                UIImage *image = nil;
+                @try {
+                    image = lara_shot_image_from_cgimage(cgImage, @"render_server_display", attempts);
+                } @finally {
+                    CGImageRelease(cgImage);
+                }
                 if (image) {
                     captured = image;
                     strategy = @"render_server_display";
@@ -530,25 +787,36 @@ static NSDictionary<NSString *, id> * _Nullable lara_shot_encode_image(UIImage *
                                                                       double maxWidth,
                                                                       UIInterfaceOrientation screenOrientation,
                                                                       NSString *strategy,
+                                                                      NSArray<NSString *> *captureAttempts,
                                                                       NSError * _Nullable * _Nullable outError) {
+    NSMutableArray<NSString *> *errorAttempts = [NSMutableArray array];
+    if (captureAttempts) { [errorAttempts addObjectsFromArray:captureAttempts]; }
+    NSString *strategyName = strategy ?: @"unknown";
+#define LARA_SHOT_ENCODE_FAIL(code, message) do { \
+        [errorAttempts addObject:[NSString stringWithFormat:@"%@: %@", strategyName, (message)]]; \
+        lara_shot_set_error(outError, (code), (message), [errorAttempts copy]); \
+        return nil; \
+    } while (0)
+
     CGImageRef sourceCG = source.CGImage;
     if (!sourceCG) {
-        lara_shot_set_error(outError, LaraScreenshotErrorCaptureFailed,
-                            @"Captured image has no CGImage", nil);
-        return nil;
+        LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorCaptureFailed, @"Captured image has no CGImage");
     }
     size_t rawWidth = CGImageGetWidth(sourceCG);
     size_t rawHeight = CGImageGetHeight(sourceCG);
     if (rawWidth == 0 || rawHeight == 0 ||
         rawWidth > kLaraScreenshotMaxDimension || rawHeight > kLaraScreenshotMaxDimension) {
-        lara_shot_set_error(outError, LaraScreenshotErrorCaptureFailed,
-                            [NSString stringWithFormat:@"Captured image has invalid dimensions %zux%zu",
-                             rawWidth, rawHeight], nil);
-        return nil;
+        LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorCaptureFailed,
+                              ([NSString stringWithFormat:@"Captured image has invalid dimensions %zux%zu",
+                                rawWidth, rawHeight]));
     }
 
     CGSize uprightSize = CGSizeZero;
     CGRect drawRect = lara_shot_draw_rect_for_image(source, &uprightSize);
+    if (!(uprightSize.width >= 1.0 && uprightSize.height >= 1.0) ||
+        !isfinite(uprightSize.width) || !isfinite(uprightSize.height)) {
+        LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorRenderFailed, @"Captured image has invalid oriented size");
+    }
     // Only apply screen-orientation rotation when the source is a raw fixed
     // capture (orientation Up). An image that already carries an orientation
     // is drawn upright by UIKit and must not be rotated a second time. Also
@@ -571,29 +839,35 @@ static NSDictionary<NSString *, id> * _Nullable lara_shot_encode_image(UIImage *
     CGSize orientedSize = swapDimensions
         ? CGSizeMake(uprightSize.height, uprightSize.width)
         : uprightSize;
-    if (!(orientedSize.width >= 1.0 && orientedSize.height >= 1.0)) {
-        lara_shot_set_error(outError, LaraScreenshotErrorRenderFailed,
-                            @"Captured image has invalid oriented size", nil);
-        return nil;
-    }
-    double orientedPixels = (double)orientedSize.width * (double)orientedSize.height;
-    if (orientedPixels > kLaraScreenshotMaxPixels) {
-        lara_shot_set_error(outError, LaraScreenshotErrorRenderFailed,
-                            @"Captured image exceeds pixel budget", nil);
-        return nil;
+    if (!(orientedSize.width >= 1.0 && orientedSize.height >= 1.0) ||
+        !isfinite(orientedSize.width) || !isfinite(orientedSize.height)) {
+        LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorRenderFailed, @"Captured image has invalid oriented size");
     }
 
+    // Apply maxWidth downscaling BEFORE enforcing the output pixel budget so an
+    // oversized capture can still be rescued by requesting a smaller width.
     double scale = 1.0;
     if (maxWidth > 0.0 && (double)orientedSize.width > maxWidth) {
         scale = maxWidth / (double)orientedSize.width;
     }
-    CGFloat targetWidth = (CGFloat)MAX(1.0, round((double)orientedSize.width * scale));
-    CGFloat targetHeight = (CGFloat)MAX(1.0, round((double)orientedSize.height * scale));
-    if ((double)targetWidth * (double)targetHeight > kLaraScreenshotMaxPixels) {
-        lara_shot_set_error(outError, LaraScreenshotErrorRenderFailed,
-                            @"Requested output image exceeds pixel budget", nil);
-        return nil;
+    if (!isfinite(scale) || scale <= 0.0) {
+        LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorRenderFailed, @"Invalid output scale");
     }
+    double targetWidthD = round((double)orientedSize.width * scale);
+    double targetHeightD = round((double)orientedSize.height * scale);
+    if (!isfinite(targetWidthD) || !isfinite(targetHeightD) ||
+        targetWidthD < 1.0 || targetHeightD < 1.0 ||
+        targetWidthD > (double)kLaraScreenshotMaxDimension ||
+        targetHeightD > (double)kLaraScreenshotMaxDimension) {
+        LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorRenderFailed, @"Requested output image has invalid dimensions");
+    }
+    size_t targetWidthPx = (size_t)targetWidthD;
+    size_t targetHeightPx = (size_t)targetHeightD;
+    if (!lara_shot_size_within_budget(targetWidthPx, targetHeightPx)) {
+        LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorRenderFailed, @"Requested output image exceeds pixel budget");
+    }
+    CGFloat targetWidth = (CGFloat)targetWidthPx;
+    CGFloat targetHeight = (CGFloat)targetHeightPx;
 
     UIGraphicsImageRendererFormat *formatSettings = [UIGraphicsImageRendererFormat defaultFormat];
     formatSettings.scale = 1.0;
@@ -620,18 +894,25 @@ static NSDictionary<NSString *, id> * _Nullable lara_shot_encode_image(UIImage *
         CGContextRestoreGState(cg);
     }];
     if (!rendered || !rendered.CGImage) {
-        lara_shot_set_error(outError, LaraScreenshotErrorRenderFailed,
-                            @"Could not redraw captured image", nil);
-        return nil;
+        LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorRenderFailed, @"Could not redraw captured image");
     }
 
-    CGImageRef encodeCG = rendered.CGImage;
+    // Always enforce the documented 8-bit sRGB contract. If the renderer
+    // already produced an explicit 8-bit sRGB bitmap we can encode it directly;
+    // otherwise a required copy is performed and failure is an encode error.
+    CGImageRef renderedCG = rendered.CGImage;
+    CGImageRef encodeCG = renderedCG;
     CGImageRef copiedCG = NULL;
-    if (CGImageGetBitsPerComponent(encodeCG) != 8 || CGImageGetBitsPerPixel(encodeCG) != 32) {
-        copiedCG = lara_shot_copy_cgimage_8bit(encodeCG);
-        if (copiedCG) {
-            encodeCG = copiedCG;
+    BOOL needsSRGBCopy = (CGImageGetBitsPerComponent(renderedCG) != 8 ||
+                          CGImageGetBitsPerPixel(renderedCG) != 32 ||
+                          !lara_shot_colorspace_is_srgb(CGImageGetColorSpace(renderedCG)));
+    if (needsSRGBCopy) {
+        copiedCG = lara_shot_copy_cgimage_8bit(renderedCG);
+        if (!copiedCG) {
+            LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorEncodeFailed,
+                                  @"Could not convert captured image to 8-bit sRGB bitmap");
         }
+        encodeCG = copiedCG;
     }
     UIImage *encodeImage = [UIImage imageWithCGImage:encodeCG
                                               scale:1.0
@@ -647,14 +928,13 @@ static NSDictionary<NSString *, id> * _Nullable lara_shot_encode_image(UIImage *
     size_t finalHeight = CGImageGetHeight(encodeCG);
     if (copiedCG) { CGImageRelease(copiedCG); }
     if (!encoded || encoded.length == 0) {
-        lara_shot_set_error(outError, LaraScreenshotErrorEncodeFailed,
-                            isJPEG ? @"JPEG encoding failed" : @"PNG encoding failed", nil);
-        return nil;
+        LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorEncodeFailed,
+                              (isJPEG ? @"JPEG encoding failed" : @"PNG encoding failed"));
     }
     if (encoded.length > kLaraScreenshotMaxEncodedBytes) {
-        lara_shot_set_error(outError, LaraScreenshotErrorEncodeFailed,
-                            @"Encoded screenshot exceeds 32 MiB limit", nil);
-        return nil;
+        NSString *message = [NSString stringWithFormat:@"Encoded screenshot exceeds %lu MiB limit",
+                             (unsigned long)(kLaraScreenshotMaxEncodedBytes / (1024u * 1024u))];
+        LARA_SHOT_ENCODE_FAIL(LaraScreenshotErrorEncodeFailed, message);
     }
 
     NSMutableDictionary<NSString *, id> *result = [NSMutableDictionary dictionary];
@@ -664,12 +944,26 @@ static NSDictionary<NSString *, id> * _Nullable lara_shot_encode_image(UIImage *
     result[@"width"] = @((long long)finalWidth);
     result[@"height"] = @((long long)finalHeight);
     result[@"bytes"] = @((unsigned long long)encoded.length);
-    result[@"strategy"] = strategy ?: @"unknown";
+    result[@"strategy"] = strategyName;
     result[@"orientation"] = lara_shot_orientation_name(screenOrientation);
+    result[@"rotationApplied"] = @(angle != 0.0);
+    result[@"colorSpace"] = @"sRGB";
     if (isJPEG) {
         result[@"quality"] = @(quality);
     }
     return [result copy];
+#undef LARA_SHOT_ENCODE_FAIL
+}
+
+static void lara_shot_record_result(NSString * _Nullable error,
+                                    NSString * _Nullable strategy,
+                                    BOOL succeeded) {
+    @synchronized(gScreenshotStateLock) {
+        gScreenshotLastError = error;
+        gScreenshotLastStrategy = strategy;
+        gScreenshotHasLastResult = YES;
+        gScreenshotLastSucceeded = succeeded;
+    }
 }
 
 NSString *lara_screenshot_status_json(void) {
@@ -692,26 +986,46 @@ NSString *lara_screenshot_status_json(void) {
         NSMutableDictionary<NSString *, id> *status = [NSMutableDictionary dictionary];
         status[@"available"] = @(available);
         status[@"supported"] = @(available);
+        // Symbol-only availability is preserved for compatibility; extra fields
+        // make the semantics and runtime outcome explicit.
+        status[@"symbolsAvailable"] = @(available);
+        status[@"availabilityBasis"] = @"symbols_only";
+        status[@"runtimeVerified"] = @NO;
+        status[@"availabilityNote"] = @"available/supported reflect private symbol presence only; capture can still fail when locked/backgrounded or when a private call no-ops";
         status[@"formats"] = @[@"png", @"jpeg"];
         status[@"defaultFormat"] = @"png";
         status[@"supportsQuality"] = @YES;
         status[@"supportsMaxWidth"] = @YES;
         status[@"maxWidthRange"] = @[@16, @8192];
+        status[@"maxDimension"] = @((unsigned long long)kLaraScreenshotMaxDimension);
+        status[@"maxPixels"] = @((unsigned long long)kLaraScreenshotMaxPixels);
+        status[@"maxEncodedBytes"] = @((unsigned long long)kLaraScreenshotMaxEncodedBytes);
+        status[@"colorSpace"] = @"sRGB";
+        status[@"bitsPerComponent"] = @8;
+        status[@"captureTimeoutSeconds"] = @(kLaraScreenshotCaptureTimeoutSeconds);
+        status[@"lockTimeoutSeconds"] = @(kLaraScreenshotLockTimeoutSeconds);
         status[@"strategies"] = [strategies copy];
         status[@"uikitScreenImageAvailable"] = @(uikit);
         status[@"uikitScreenImageWithRotationAvailable"] = @(uikitRotation);
         status[@"renderServerCaptureDisplayAvailable"] = @(renderCapture);
         status[@"screenIOSurfaceAvailable"] = @(screenSurface);
         status[@"renderServerDisplayAvailable"] = @(renderDisplay);
+        status[@"displayScope"] = @"active_foreground_screen";
+        status[@"renderServerDisplayMainDisplayOnly"] = @YES;
 
         NSString *lastError = nil;
         NSString *lastStrategy = nil;
+        BOOL hasLast = NO;
+        BOOL lastSucceeded = NO;
         @synchronized(gScreenshotStateLock) {
             lastError = gScreenshotLastError;
             lastStrategy = gScreenshotLastStrategy;
+            hasLast = gScreenshotHasLastResult;
+            lastSucceeded = gScreenshotLastSucceeded;
         }
         status[@"lastError"] = lastError ? (id)lastError : (id)[NSNull null];
         status[@"lastStrategy"] = lastStrategy ? (id)lastStrategy : (id)[NSNull null];
+        status[@"lastCaptureSucceeded"] = hasLast ? (id)@(lastSucceeded) : (id)[NSNull null];
 
         NSData *data = [NSJSONSerialization dataWithJSONObject:status options:0 error:nil];
         if (data) {
@@ -722,6 +1036,117 @@ NSString *lara_screenshot_status_json(void) {
     }
 }
 
+static int lara_shot_acquire_capture_lock(void) {
+    if ([NSThread isMainThread]) {
+        // Never block main on a background capture that may be waiting for the
+        // main thread. Report busy instead of deadlocking.
+        return pthread_mutex_trylock(&gShotCaptureMutex) == 0 ? 0 : EBUSY;
+    }
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:kLaraScreenshotLockTimeoutSeconds];
+    for (;;) {
+        int rc = pthread_mutex_trylock(&gShotCaptureMutex);
+        if (rc == 0) { return 0; }
+        if (rc != EBUSY) { return rc; }
+        if ([deadline timeIntervalSinceNow] <= 0.0) { return ETIMEDOUT; }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 5 * 1000 * 1000; // 5 ms
+        nanosleep(&ts, NULL);
+    }
+}
+
+static NSDictionary<NSString *, id> * _Nullable lara_shot_capture_locked(NSString *normalizedFormat,
+                                                                          double quality,
+                                                                          double maxWidth,
+                                                                          NSError * _Nullable * _Nullable error) {
+    NSMutableArray<NSString *> *attempts = [NSMutableArray array];
+    NSMutableArray<NSString *> *strategyOut = [NSMutableArray array];
+    UIImage *captured = nil;
+    UIInterfaceOrientation screenOrientation = UIInterfaceOrientationUnknown;
+    NSString *naturalStrategy = nil;
+
+    if ([NSThread isMainThread]) {
+        captured = lara_shot_capture_on_main(attempts, strategyOut, &screenOrientation);
+        naturalStrategy = strategyOut.firstObject;
+    } else {
+        LaraScreenshotCaptureBox *box = [LaraScreenshotCaptureBox new];
+        dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                if ([box isCancelled]) {
+                    dispatch_semaphore_signal(semaphore);
+                    return;
+                }
+                NSMutableArray<NSString *> *localAttempts = [NSMutableArray array];
+                NSMutableArray<NSString *> *localStrategy = [NSMutableArray array];
+                UIInterfaceOrientation localOrientation = UIInterfaceOrientationUnknown;
+                UIImage *localCaptured = lara_shot_capture_on_main(localAttempts, localStrategy, &localOrientation);
+                if ([box isCancelled]) {
+                    dispatch_semaphore_signal(semaphore);
+                    return;
+                }
+                box.captured = localCaptured;
+                box.attempts = localAttempts;
+                box.strategy = localStrategy.firstObject;
+                box.orientation = localOrientation;
+                dispatch_semaphore_signal(semaphore);
+            }
+        });
+        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(kLaraScreenshotCaptureTimeoutSeconds * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(semaphore, timeout) != 0) {
+            box.cancelled = YES;
+            NSString *message = [NSString stringWithFormat:
+                @"Screenshot capture timed out after %.1f seconds waiting for the main thread",
+                kLaraScreenshotCaptureTimeoutSeconds];
+            lara_shot_record_result(message, nil, NO);
+            lara_shot_set_error(error, LaraScreenshotErrorCaptureFailed, message,
+                                @[@"capture: timed out waiting for main thread"]);
+            return nil;
+        }
+        if ([box isCancelled]) {
+            NSString *message = @"Screenshot capture was cancelled";
+            lara_shot_record_result(message, nil, NO);
+            lara_shot_set_error(error, LaraScreenshotErrorCaptureFailed, message,
+                                @[@"capture: cancelled"]);
+            return nil;
+        }
+        captured = box.captured;
+        if (box.attempts) { attempts = [box.attempts mutableCopy]; }
+        naturalStrategy = box.strategy;
+        screenOrientation = box.orientation;
+    }
+
+    if (!captured) {
+        if (attempts.count == 0) {
+            [attempts addObject:@"no supported capture API found"];
+        }
+        NSString *detail = [attempts componentsJoinedByString:@"; "];
+        NSString *message = [NSString stringWithFormat:@"Screenshot capture failed: %@", detail];
+        lara_shot_record_result(message, nil, NO);
+        lara_shot_set_error(error, LaraScreenshotErrorCaptureFailed, message, [attempts copy]);
+        return nil;
+    }
+
+    NSError *encodeError = nil;
+    NSDictionary<NSString *, id> *result = lara_shot_encode_image(captured,
+                                                                   normalizedFormat,
+                                                                   quality,
+                                                                   maxWidth,
+                                                                   screenOrientation,
+                                                                   naturalStrategy ?: @"unknown",
+                                                                   [attempts copy],
+                                                                   &encodeError);
+    if (!result) {
+        NSString *message = encodeError.localizedDescription ?: @"Screenshot encoding failed";
+        lara_shot_record_result(message, naturalStrategy, NO);
+        if (error) { *error = encodeError; }
+        return nil;
+    }
+    lara_shot_record_result(nil, naturalStrategy, YES);
+    return result;
+}
+
 NSDictionary<NSString *, id> * _Nullable lara_screenshot_capture(NSString * _Nullable format,
                                                                  double quality,
                                                                  double maxWidth,
@@ -730,14 +1155,18 @@ NSDictionary<NSString *, id> * _Nullable lara_screenshot_capture(NSString * _Nul
         lara_screenshot_init();
         if (error) { *error = nil; }
 
-        NSString *normalizedFormat = format ? format.lowercaseString : @"png";
+        NSString *trimmed = format ? [format stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"png";
+        NSString *normalizedFormat = trimmed.lowercaseString;
         if ([normalizedFormat isEqualToString:@"jpg"]) { normalizedFormat = @"jpeg"; }
         if (![normalizedFormat isEqualToString:@"png"] && ![normalizedFormat isEqualToString:@"jpeg"]) {
             lara_shot_set_error(error, LaraScreenshotErrorInvalidParameters,
                                 @"format must be 'png' or 'jpeg'", nil);
             return nil;
         }
-        if (!isfinite(quality) || quality < 0.0 || quality > 1.0) {
+        BOOL isJPEG = [normalizedFormat isEqualToString:@"jpeg"];
+        // quality is documented as ignored for PNG; only validate it for JPEG.
+        if (isJPEG && (!isfinite(quality) || quality < 0.0 || quality > 1.0)) {
             lara_shot_set_error(error, LaraScreenshotErrorInvalidParameters,
                                 @"quality must be between 0 and 1", nil);
             return nil;
@@ -753,62 +1182,32 @@ NSDictionary<NSString *, id> * _Nullable lara_screenshot_capture(NSString * _Nul
             return nil;
         }
 
-        @synchronized(gScreenshotLock) {
-            NSMutableArray<NSString *> *attempts = [NSMutableArray array];
-            NSMutableArray<NSString *> *strategyOut = [NSMutableArray array];
-            __block UIImage *captured = nil;
-            __block NSString *naturalStrategy = nil;
-            __block UIInterfaceOrientation screenOrientation = UIInterfaceOrientationPortrait;
-
-            void (^captureBlock)(void) = ^{
-                @autoreleasepool {
-                    screenOrientation = lara_shot_screen_orientation_on_main();
-                    captured = lara_shot_capture_on_main(attempts, strategyOut);
-                    naturalStrategy = strategyOut.firstObject;
-                }
-            };
-            if ([NSThread isMainThread]) {
-                captureBlock();
-            } else {
-                dispatch_sync(dispatch_get_main_queue(), captureBlock);
-            }
-
-            if (!captured) {
-                NSString *detail = attempts.count > 0
-                    ? [attempts componentsJoinedByString:@"; "]
-                    : @"no supported capture API found";
-                NSString *message = [NSString stringWithFormat:@"Screenshot capture failed: %@", detail];
-                @synchronized(gScreenshotStateLock) {
-                    gScreenshotLastError = message;
-                    gScreenshotLastStrategy = nil;
-                }
-                lara_shot_set_error(error, LaraScreenshotErrorCaptureFailed, message, attempts);
-                return nil;
-            }
-
-            NSError *encodeError = nil;
-            NSDictionary<NSString *, id> *result = lara_shot_encode_image(captured,
-                                                                           normalizedFormat,
-                                                                           quality,
-                                                                           maxWidth,
-                                                                           screenOrientation,
-                                                                           naturalStrategy ?: @"unknown",
-                                                                           &encodeError);
-            if (!result) {
-                NSString *message = encodeError.localizedDescription ?: @"Screenshot encoding failed";
-                @synchronized(gScreenshotStateLock) {
-                    gScreenshotLastError = message;
-                    gScreenshotLastStrategy = nil;
-                }
-                if (error) { *error = encodeError; }
-                return nil;
-            }
-            @synchronized(gScreenshotStateLock) {
-                gScreenshotLastError = nil;
-                gScreenshotLastStrategy = naturalStrategy;
-            }
-            return result;
+        int lockResult = lara_shot_acquire_capture_lock();
+        if (lockResult != 0) {
+            NSString *message = [NSThread isMainThread]
+                ? @"Screenshot capture already in progress (main-thread caller)"
+                : [NSString stringWithFormat:@"Timed out after %.1f seconds waiting for another screenshot capture",
+                   kLaraScreenshotLockTimeoutSeconds];
+            lara_shot_record_result(message, nil, NO);
+            lara_shot_set_error(error, LaraScreenshotErrorCaptureFailed, message,
+                                @[@"capture: lock busy or timed out"]);
+            return nil;
         }
+
+        NSDictionary<NSString *, id> *result = nil;
+        @try {
+            result = lara_shot_capture_locked(normalizedFormat, quality, maxWidth, error);
+        } @catch (NSException *exception) {
+            NSString *message = [NSString stringWithFormat:
+                @"Screenshot capture failed: unexpected exception %@", exception.name ?: @"unknown"];
+            lara_shot_record_result(message, nil, NO);
+            lara_shot_set_error(error, LaraScreenshotErrorCaptureFailed, message,
+                                @[[NSString stringWithFormat:@"capture: exception %@", exception.name ?: @"unknown"]]);
+            result = nil;
+        } @finally {
+            pthread_mutex_unlock(&gShotCaptureMutex);
+        }
+        return result;
     }
 }
 
