@@ -313,39 +313,54 @@ Added to `lara/views/tweaks/ScreenTimeView.swift` and `lara/kexploit/screentime.
   `bedtime_activation_*` blueprint of type `downtime` (never hardcodes a DSID).
   It reads `Blueprint.enabled` and the `Blueprint.schedule` (`STBlueprintSchedule`)
   `day0Start`/`day0End` ... `day6Start`/`day6End` date fields, exposing each day's
-  active flag and floating hour/minute (day 0..6 = Sunday..Saturday, per the
-  ScreenTime store's fixed weekday-index convention).
+  active flag and floating hour/minute. Live probing confirmed day 0..6 maps
+  Sunday..Saturday (`day0` = Sunday).
   It also reads the `bedtime_configuration_*` policy category row: `Payload.Mode`
   as both `policyMode` and `behaviorMode`, boolean `askForMoreTime` (`true` for
   `"Ask"`), and the `Categories`/`CategoriesVersion2` arrays. Supported editable
-  behavior modes are `"Ask"` and `"Block"` (inferred from `STDeviceBedtime`
-  `askForMoreTime`; validated/normalized case-insensitively). Any other mode is
-  returned/displayed as-is but is not overwritten unless explicitly changed.
-- **Floating GMT schedule times (verified by live read-only probe)**: `dayNStart`
-  / `dayNEnd` are NSDate values representing floating GMT year-1 dates (e.g.
+  behavior modes are `"Ask"` and `"Block"` (both live validated; normalized
+  case-insensitively). Any other mode is returned/displayed as-is but is not
+  overwritten unless explicitly changed.
+- **Floating GMT schedule times (live validated)**: `dayNStart` / `dayNEnd` are
+  NSDate values representing floating GMT year-1 dates (e.g.
   `0001-01-01 23:00:00 +0000`), not local dates and not `NSDateComponents`.
-  `stx_epoch_to_hm` and writes therefore use a fixed GMT/Gregorian calendar/epoch
-  (`0001-01-01 00:00:00 UTC` = Unix `-62135596800`), ignoring the device timezone.
-  `setStartTime:endTime:forDay:` has encoding `v40@0:8@16@24Q32` and takes
-  **NSDate** objects directly; the code always constructs year-1 GMT NSDates for
-  start/end and calls it per active day. Inactive days have `dayNStart`/`dayNEnd`
-  cleared.
+  The verified base epoch is **`-62135769600.0`** for `0001-01-01 00:00:00 UTC`
+  (`dateWithTimeIntervalSince1970:-62135769600 + 23*3600` gives the expected
+  `0001-01-01 23:00:00 +0000`; an existing `day0Start` read at
+  `-62135686800`). `stx_epoch_to_hm` and writes use a fixed GMT/Gregorian
+  calendar/epoch, ignoring the device timezone.
+  **Do not call `STBlueprintSchedule setStartTime:endTime:forDay:`**: on-device it
+  caused a RemoteCall return fault/session break when passed NSDate objects.
+  Updates use the dynamic CoreData setters `setDayNStart:`/`setDayNEnd:` (with
+  KVC `setValue:forKey:` fallback) and NSDate values built from the corrected
+  epoch. Live test changed day0 Sunday 23:00–05:00 to 23:15–05:15 while day1
+  stayed 23:00–05:00, observed `downtimeScheduleText` become
+  `Sun 23:15 to 05:15, Mon–Sat 23:00 to 05:00`, saved via
+  `saveContext:error:`, then restored exact original values. Inactive days clear
+  `dayNStart`/`dayNEnd` via the same setters.
 - **Saving**: the editor sends all 7 per-day entries (active + start/end) plus
   optional policy mode. The bridge strictly validates day indices/times/duplicates,
   updates each day independently, updates `Blueprint.enabled`, and if requested
   changes only `Payload.Mode` on the `bedtime_configuration_*` row (preserving
   `Categories`, `CategoriesVersion2`, `ExemptApps`, and all other keys, recomputing
-  `ServerHash` as sorted-key XML SHA-1 and writing a binary plist). Before any write
-  it backs up the full old schedule state plus the old policy payload/mode to
-  `Documents/ScreenTimeBackups/downtime-*.plist`. It stages all changes in one
-  `saveContext:error:` transaction, pre-verifies in memory, then refreshes and
-  refetches to verify `Blueprint.enabled`, every active day's exact times, inactive
-  days cleared, policy `Mode`/`ServerHash`/payload bytes, and all other
-  `BlueprintConfiguration` rows unchanged. Failure paths roll back the view context.
+  `ServerHash` as sorted-key XML SHA-1 and writing a binary plist). Live validation
+  changed `bedtime_configuration_family_18610590672` Mode from `"Ask"` (421-byte
+  payload, hash `7e7b90dc4640d249f3769254d3fc419e4caf4626`) to `"Block"` (423-byte
+  payload, hash `ce63fad7e76164f790e9cf0505a43374d428497c`), read it back
+  correctly, and restored the exact original Ask payload/hash.
+  Before any write the bridge backs up the full old schedule state plus the old
+  policy payload/mode to `Documents/ScreenTimeBackups/downtime-*.plist`. It stages
+  all changes in one `saveContext:error:` transaction, pre-verifies in memory, then
+  refreshes and refetches to verify `Blueprint.enabled`, every active day's exact
+  times, inactive days cleared, policy `Mode`/`ServerHash`/payload bytes, and all
+  other `BlueprintConfiguration` rows unchanged. Failure paths roll back the view
+  context.
 - **Controller acquisition**: removed the raw-memory isa scan path that could return
-  false candidates; controller discovery now always resolves `STDaemonPersistenceController`
-  / `DaemonFactory`, creates a daemon via `makeDaemon` + `start` (cached per
-  ScreenTimeAgent pid), then reads `ConcreteDependencyFactory.$__lazy_storage_$_persistenceController`.
+  false candidates; controller discovery now always resolves
+  `STDaemonPersistenceController` / `DaemonFactory`, creates a daemon via
+  `makeDaemon` + `start` (cached per ScreenTimeAgent pid; repeated direct creates
+  verified on-device without crash), then reads
+  `ConcreteDependencyFactory.$__lazy_storage_$_persistenceController`.
 
 Bridge functions declared in `screentime.h`:
 
@@ -365,12 +380,10 @@ Bridge functions declared in `screentime.h`:
   `policyMode` is `nil`/empty to preserve the current policy mode, or `"Ask"`/`"Block"`
   to update it.
 
-**Validation/caveats from live read-only probes (no writes)**: the GMT year-1
-date behavior, `setStartTime:endTime:forDay:` NSDate argument type/encoding, and
-repeated `DaemonFactory makeDaemon`+`start` behavior were confirmed on-device
-before this offline revision. The second behavior mode string `"Block"` is inferred
-from `askForMoreTime = false`/ScreenTime semantics and still needs a first live
-write validation; `"Ask"` is confirmed present in the current payload. The
-`day0..day6` = Sunday..Saturday mapping remains an offline assumption to verify on
-the first live read. No writes or scripted probes were performed as part of this
-revision itself.
+**Live-validation status**: the corrected epoch (`-62135769600`), Sunday=day0
+mapping, direct dynamic `setDayNStart:`/`setDayNEnd:` writes with read-back, Mode
+`"Ask"`/`"Block"` payload/hash behavior, and repeated direct `DaemonFactory
+makeDaemon`+`start` were all verified on-device (ScreenTimeAgent pid 600, iPhone
+iOS 27.0.1) and the test changes were restored to their exact original values.
+The tweak UI itself still needs a normal build/device run after this offline code
+update.

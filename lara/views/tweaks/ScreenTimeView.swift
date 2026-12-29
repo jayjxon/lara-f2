@@ -1121,7 +1121,7 @@ struct ScreenTimeDowntimeEditorView: View {
                 }
                 .disabled(isWorking || !hasChanges)
             } footer: {
-                Text("Save updates Blueprint.enabled, per-day BlueprintSchedule start/end NSDates via setStartTime:endTime:forDay:, and optionally bedtime_configuration_* Payload.Mode. Old values are backed up first and read-back is verified.")
+                Text("Save updates Blueprint.enabled, per-day BlueprintSchedule start/end NSDates via the dayNStart/dayNEnd setters, and optionally bedtime_configuration_* Payload.Mode. Old values are backed up first and read-back is verified.")
             }
         }
         .navigationTitle(L("Edit Downtime"))
