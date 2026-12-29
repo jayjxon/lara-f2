@@ -32,11 +32,11 @@ struct ScreenTimeAlwaysAllowedItem: Identifiable {
 
 struct ScreenTimeDowntimeDay: Identifiable {
     let day: Int
-    let active: Bool
-    let startHour: Int
-    let startMinute: Int
-    let endHour: Int
-    let endMinute: Int
+    var active: Bool
+    var startHour: Int
+    var startMinute: Int
+    var endHour: Int
+    var endMinute: Int
 
     var id: Int { day }
 }
@@ -58,12 +58,23 @@ struct ScreenTimeDowntimeInfo {
     var endMinute: Int
     var policyIdentifier: String
     var policyMode: String
+    var behaviorMode: String
+    var askForMoreTime: Bool
     var policyAvailable: Bool
+    var policyError: String
+    var policyCategories: [String]
+    var policyCategoriesVersion2: [String]
 }
 
 private let screenTimeWeekdayNames = [
     "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
 ]
+
+private let screenTimeShortWeekdayNames = [
+    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+]
+
+private let screenTimeSupportedDowntimeModes = ["Ask", "Block"]
 
 private func screenTimeString(_ value: Any?) -> String {
     (value as? String) ?? ""
@@ -91,6 +102,10 @@ private func screenTimeTimeString(hour: Int, minute: Int) -> String {
     String(format: "%02d:%02d", hour, minute)
 }
 
+private func screenTimeTimeRange(startHour: Int, startMinute: Int, endHour: Int, endMinute: Int) -> String {
+    "\(screenTimeTimeString(hour: startHour, minute: startMinute))–\(screenTimeTimeString(hour: endHour, minute: endMinute))"
+}
+
 private func screenTimeWeekdayLabel(_ day: Int) -> String {
     if day >= 0 && day < screenTimeWeekdayNames.count {
         return screenTimeWeekdayNames[day]
@@ -98,11 +113,57 @@ private func screenTimeWeekdayLabel(_ day: Int) -> String {
     return "Day \(day)"
 }
 
+private func screenTimeShortWeekdayLabel(_ day: Int) -> String {
+    if day >= 0 && day < screenTimeShortWeekdayNames.count {
+        return screenTimeShortWeekdayNames[day]
+    }
+    return "D\(day)"
+}
+
 private func screenTimeWeekdaySummary(_ days: [Int]) -> String {
     let sorted = Array(Set(days)).sorted()
     if sorted.isEmpty { return "none" }
     if sorted.count == 7 { return "every day" }
     return sorted.map { screenTimeWeekdayLabel($0) }.joined(separator: ", ")
+}
+
+private func screenTimeDowntimeBehaviorLabel(_ mode: String) -> String {
+    switch mode.lowercased() {
+    case "ask": return "Ask for More Time"
+    case "block": return "Block at Downtime"
+    default: return mode.isEmpty ? "Unknown" : mode
+    }
+}
+
+private func screenTimeDowntimeScheduleSummary(_ info: ScreenTimeDowntimeInfo) -> String {
+    let days: [ScreenTimeDowntimeDay]
+    if info.days.count == 7 {
+        days = info.days.sorted { $0.day < $1.day }
+    } else {
+        days = info.activeDays.sorted().map { day in
+            ScreenTimeDowntimeDay(day: day, active: true,
+                                  startHour: info.startHour, startMinute: info.startMinute,
+                                  endHour: info.endHour, endMinute: info.endMinute)
+        }
+    }
+    let active = days.filter { $0.active }
+    if active.isEmpty { return "No active days" }
+    let first = active[0]
+    let allSame = active.allSatisfy {
+        $0.startHour == first.startHour && $0.startMinute == first.startMinute &&
+        $0.endHour == first.endHour && $0.endMinute == first.endMinute
+    }
+    let timeRange = screenTimeTimeRange(startHour: first.startHour, startMinute: first.startMinute,
+                                        endHour: first.endHour, endMinute: first.endMinute)
+    if allSame {
+        return "\(timeRange) · \(screenTimeWeekdaySummary(active.map { $0.day }))"
+    }
+    return active.map { day in
+        "\(screenTimeShortWeekdayLabel(day.day)) \(screenTimeTimeRange(startHour: day.startHour,
+                                                                       startMinute: day.startMinute,
+                                                                       endHour: day.endHour,
+                                                                       endMinute: day.endMinute))"
+    }.joined(separator: ", ")
 }
 
 private func parseAlwaysAllowedItem(_ dict: [String: Any]) -> ScreenTimeAlwaysAllowedItem? {
@@ -143,6 +204,15 @@ private func parseDowntimeInfo(_ dict: [String: Any]) -> ScreenTimeDowntimeInfo?
     } else {
         activeDays = []
     }
+    let policyMode = screenTimeString(dict["policyMode"])
+    let rawBehaviorMode = screenTimeString(dict["behaviorMode"])
+    let behaviorMode = rawBehaviorMode.isEmpty ? policyMode : rawBehaviorMode
+    let askForMoreTime: Bool
+    if let rawAsk = dict["askForMoreTime"] {
+        askForMoreTime = screenTimeBool(rawAsk)
+    } else {
+        askForMoreTime = behaviorMode.caseInsensitiveCompare("Ask") == .orderedSame
+    }
     return ScreenTimeDowntimeInfo(
         identifier: identifier,
         type: screenTimeString(dict["type"]),
@@ -159,8 +229,13 @@ private func parseDowntimeInfo(_ dict: [String: Any]) -> ScreenTimeDowntimeInfo?
         endHour: screenTimeInt(dict["endHour"]),
         endMinute: screenTimeInt(dict["endMinute"]),
         policyIdentifier: screenTimeString(dict["policyIdentifier"]),
-        policyMode: screenTimeString(dict["policyMode"]),
-        policyAvailable: screenTimeBool(dict["policyAvailable"])
+        policyMode: policyMode,
+        behaviorMode: behaviorMode,
+        askForMoreTime: askForMoreTime,
+        policyAvailable: screenTimeBool(dict["policyAvailable"]),
+        policyError: screenTimeString(dict["policyError"]),
+        policyCategories: screenTimeStringArray(dict["policyCategories"]),
+        policyCategoriesVersion2: screenTimeStringArray(dict["policyCategoriesVersion2"])
     )
 }
 
@@ -285,7 +360,7 @@ struct ScreenTimeView: View {
                 }
 
                 Section(header: HeaderLabel(text: "Downtime", icon: "moon")) {
-                    Text("Reads the bedtime_activation_* Blueprint (type downtime), its BlueprintSchedule day fields, and the bedtime_configuration_* policy mode. Saving can toggle Downtime and rewrite active days plus start/end times; old values are backed up before saving.")
+                    Text("Reads the bedtime_activation_* Blueprint (type downtime), its per-day BlueprintSchedule fields, and the bedtime_configuration_* behavior mode. Saving can toggle Downtime, edit each day's start/end independently, and change Ask/Block behavior; old schedule and policy payload values are backed up before saving.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     if let err = downtimeErrorMessage {
@@ -313,9 +388,14 @@ struct ScreenTimeView: View {
                                 .foregroundColor(.secondary)
                             if info.schedulePresent {
                                 if info.hasScheduleTimes {
-                                    Text("\(screenTimeTimeString(hour: info.startHour, minute: info.startMinute))–\(screenTimeTimeString(hour: info.endHour, minute: info.endMinute)) · \(screenTimeWeekdaySummary(info.activeDays))")
+                                    Text(screenTimeDowntimeScheduleSummary(info))
                                         .font(.caption2)
                                         .foregroundColor(.secondary)
+                                    if info.mixedSchedule {
+                                        Text("Per-day times differ")
+                                            .font(.caption2)
+                                            .foregroundColor(.orange)
+                                    }
                                 } else {
                                     Text("BlueprintSchedule present with no active days")
                                         .font(.caption2)
@@ -327,11 +407,16 @@ struct ScreenTimeView: View {
                                     .foregroundColor(.orange)
                             }
                             if info.policyAvailable {
-                                Text("Policy mode: \(info.policyMode) (\(info.policyIdentifier))")
+                                let mode = info.behaviorMode.isEmpty ? info.policyMode : info.behaviorMode
+                                Text("Behavior: \(screenTimeDowntimeBehaviorLabel(mode)) (\(mode)) · \(info.policyIdentifier)")
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
+                            } else if !info.policyError.isEmpty {
+                                Text("Behavior mode unavailable: \(info.policyError)")
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
                             } else {
-                                Text("Downtime policy mode unavailable")
+                                Text("Downtime behavior mode unavailable")
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             }
@@ -730,16 +815,16 @@ struct ScreenTimeDowntimeEditorView: View {
     let baseInfo: ScreenTimeDowntimeInfo
     let onSaved: (ScreenTimeDowntimeInfo) -> Void
     @State private var enabled: Bool
-    @State private var startTime: Date
-    @State private var endTime: Date
-    @State private var activeDays: Set<Int>
+    @State private var policyModeSelection: String
+    @State private var daySchedules: [ScreenTimeDowntimeDay]
+    @State private var commonStartTime: Date
+    @State private var commonEndTime: Date
     @State private var isWorking = false
     @State private var errorMessage: String?
     @State private var successMessage: String?
     @State private var baselineEnabled: Bool
-    @State private var baselineStartMinutes: Int
-    @State private var baselineEndMinutes: Int
-    @State private var baselineActiveDays: Set<Int>
+    @State private var baselinePolicyMode: String
+    @State private var baselineDaySchedules: [ScreenTimeDowntimeDay]
 
     init(mgr: laramgr,
          info: ScreenTimeDowntimeInfo,
@@ -747,18 +832,42 @@ struct ScreenTimeDowntimeEditorView: View {
         self.mgr = mgr
         self.baseInfo = info
         self.onSaved = onSaved
-        let sh = info.hasScheduleTimes ? info.startHour : 22
-        let sm = info.hasScheduleTimes ? info.startMinute : 0
-        let eh = info.hasScheduleTimes ? info.endHour : 7
-        let em = info.hasScheduleTimes ? info.endMinute : 0
+        let defaultSH = info.hasScheduleTimes ? info.startHour : 22
+        let defaultSM = info.hasScheduleTimes ? info.startMinute : 0
+        let defaultEH = info.hasScheduleTimes ? info.endHour : 7
+        let defaultEM = info.hasScheduleTimes ? info.endMinute : 0
+        var normalizedDays: [ScreenTimeDowntimeDay] = []
+        for day in 0..<7 {
+            if let existing = info.days.first(where: { $0.day == day }) {
+                var copy = existing
+                if !copy.active && copy.startHour == 0 && copy.startMinute == 0 &&
+                    copy.endHour == 0 && copy.endMinute == 0 {
+                    // Keep useful defaults for days that are currently off, so toggling one on is convenient.
+                    copy.startHour = defaultSH
+                    copy.startMinute = defaultSM
+                    copy.endHour = defaultEH
+                    copy.endMinute = defaultEM
+                }
+                normalizedDays.append(copy)
+            } else {
+                normalizedDays.append(ScreenTimeDowntimeDay(day: day,
+                                                             active: info.activeDays.contains(day),
+                                                             startHour: defaultSH,
+                                                             startMinute: defaultSM,
+                                                             endHour: defaultEH,
+                                                             endMinute: defaultEM))
+            }
+        }
+        let initialMode = !info.behaviorMode.isEmpty ? info.behaviorMode : info.policyMode
+        let policySelection = initialMode.isEmpty ? "Ask" : initialMode
         _enabled = State(initialValue: info.enabled)
-        _startTime = State(initialValue: ScreenTimeDowntimeEditorView.dateForTime(hour: sh, minute: sm))
-        _endTime = State(initialValue: ScreenTimeDowntimeEditorView.dateForTime(hour: eh, minute: em))
-        _activeDays = State(initialValue: Set(info.activeDays))
+        _policyModeSelection = State(initialValue: policySelection)
+        _daySchedules = State(initialValue: normalizedDays)
+        _commonStartTime = State(initialValue: ScreenTimeDowntimeEditorView.dateForTime(hour: defaultSH, minute: defaultSM))
+        _commonEndTime = State(initialValue: ScreenTimeDowntimeEditorView.dateForTime(hour: defaultEH, minute: defaultEM))
         _baselineEnabled = State(initialValue: info.enabled)
-        _baselineStartMinutes = State(initialValue: sh * 60 + sm)
-        _baselineEndMinutes = State(initialValue: eh * 60 + em)
-        _baselineActiveDays = State(initialValue: Set(info.activeDays))
+        _baselinePolicyMode = State(initialValue: initialMode)
+        _baselineDaySchedules = State(initialValue: normalizedDays)
     }
 
     private static func dateForTime(hour: Int, minute: Int) -> Date {
@@ -769,22 +878,109 @@ struct ScreenTimeDowntimeEditorView: View {
         return Calendar.current.date(from: comps) ?? Date()
     }
 
-    private var startMinutes: Int {
-        Calendar.current.component(.hour, from: startTime) * 60 + Calendar.current.component(.minute, from: startTime)
+    private func indexForDay(_ day: Int) -> Int {
+        if let idx = daySchedules.firstIndex(where: { $0.day == day }) {
+            return idx
+        }
+        if daySchedules.isEmpty { return 0 }
+        return min(max(day, 0), daySchedules.count - 1)
     }
 
-    private var endMinutes: Int {
-        Calendar.current.component(.hour, from: endTime) * 60 + Calendar.current.component(.minute, from: endTime)
+    private func activeBinding(day: Int) -> Binding<Bool> {
+        let idx = indexForDay(day)
+        return Binding(
+            get: {
+                idx < self.daySchedules.count ? self.daySchedules[idx].active : false
+            },
+            set: { isOn in
+                if idx < self.daySchedules.count {
+                    self.daySchedules[idx].active = isOn
+                }
+            }
+        )
+    }
+
+    private func dateBinding(day: Int, isStart: Bool) -> Binding<Date> {
+        let idx = indexForDay(day)
+        return Binding(
+            get: {
+                if idx < self.daySchedules.count {
+                    let schedule = self.daySchedules[idx]
+                    return ScreenTimeDowntimeEditorView.dateForTime(
+                        hour: isStart ? schedule.startHour : schedule.endHour,
+                        minute: isStart ? schedule.startMinute : schedule.endMinute
+                    )
+                }
+                return ScreenTimeDowntimeEditorView.dateForTime(hour: 0, minute: 0)
+            },
+            set: { newDate in
+                guard idx < self.daySchedules.count else { return }
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
+                if isStart {
+                    self.daySchedules[idx].startHour = comps.hour ?? 0
+                    self.daySchedules[idx].startMinute = comps.minute ?? 0
+                } else {
+                    self.daySchedules[idx].endHour = comps.hour ?? 0
+                    self.daySchedules[idx].endMinute = comps.minute ?? 0
+                }
+            }
+        )
+    }
+
+    private func schedulesEquivalent(_ a: [ScreenTimeDowntimeDay], _ b: [ScreenTimeDowntimeDay]) -> Bool {
+        for day in 0..<7 {
+            let da = a.first(where: { $0.day == day })
+            let db = b.first(where: { $0.day == day })
+            let activeA = da?.active ?? false
+            let activeB = db?.active ?? false
+            if activeA != activeB { return false }
+            if activeA, let da = da, let db = db {
+                if da.startHour != db.startHour || da.startMinute != db.startMinute ||
+                    da.endHour != db.endHour || da.endMinute != db.endMinute {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private func schedulesAreMixed(_ days: [ScreenTimeDowntimeDay]) -> Bool {
+        let active = days.filter { $0.active }.sorted { $0.day < $1.day }
+        guard let first = active.first else { return false }
+        return active.contains {
+            $0.startHour != first.startHour || $0.startMinute != first.startMinute ||
+            $0.endHour != first.endHour || $0.endMinute != first.endMinute
+        }
+    }
+
+    private var activeDayCount: Int {
+        daySchedules.filter { $0.active }.count
+    }
+
+    private var currentPolicyMode: String {
+        baseInfo.behaviorMode.isEmpty ? baseInfo.policyMode : baseInfo.behaviorMode
+    }
+
+    private var policySelectionValid: Bool {
+        screenTimeSupportedDowntimeModes.contains(policyModeSelection)
+    }
+
+    private var policyModeForSave: String? {
+        guard baseInfo.policyAvailable, policySelectionValid else { return nil }
+        return policyModeSelection
+    }
+
+    private var policyDirty: Bool {
+        guard baseInfo.policyAvailable, policySelectionValid else { return false }
+        return policyModeSelection.caseInsensitiveCompare(baselinePolicyMode) != .orderedSame
     }
 
     private var scheduleChanged: Bool {
-        startMinutes != baselineStartMinutes ||
-        endMinutes != baselineEndMinutes ||
-        activeDays != baselineActiveDays
+        baseInfo.schedulePresent && !schedulesEquivalent(daySchedules, baselineDaySchedules)
     }
 
     private var hasChanges: Bool {
-        enabled != baselineEnabled || (baseInfo.schedulePresent && scheduleChanged)
+        enabled != baselineEnabled || scheduleChanged || policyDirty
     }
 
     var body: some View {
@@ -803,16 +999,7 @@ struct ScreenTimeDowntimeEditorView: View {
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
-                    if baseInfo.policyAvailable {
-                        Text("Downtime category policy mode: \(baseInfo.policyMode) (\(baseInfo.policyIdentifier))")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    } else {
-                        Text("Downtime category policy mode unavailable")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Text("Changes apply immediately on Save. Old Downtime values are backed up as a plist in Documents/ScreenTimeBackups before saving, and the saved state is read back and verified.")
+                    Text("Changes apply immediately on Save. Old schedule and behavior payload are backed up as a plist in Documents/ScreenTimeBackups before saving, and the saved state is read back and verified.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -823,42 +1010,82 @@ struct ScreenTimeDowntimeEditorView: View {
                     .disabled(isWorking)
             }
 
-            if baseInfo.schedulePresent {
-                Section(header: HeaderLabel(text: "Schedule", icon: "clock")) {
-                    DatePicker("Start Time", selection: $startTime, displayedComponents: .hourAndMinute)
-                        .disabled(isWorking)
-                    DatePicker("End Time", selection: $endTime, displayedComponents: .hourAndMinute)
-                        .disabled(isWorking)
-                    if baseInfo.mixedSchedule {
-                        Text("Active days currently use different start/end times; saving applies the times above to every selected day.")
+            Section(header: HeaderLabel(text: "Behavior Mode", icon: "hand.raised")) {
+                if baseInfo.policyAvailable {
+                    Picker("Behavior Mode", selection: $policyModeSelection) {
+                        Text("Ask for More Time (Ask)").tag("Ask")
+                        Text("Block at Downtime (Block)").tag("Block")
+                    }
+                    .disabled(isWorking)
+                    Text("Current saved mode: \(screenTimeDowntimeBehaviorLabel(currentPolicyMode)) (\(currentPolicyMode)) · \(baseInfo.policyIdentifier)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if !policySelectionValid {
+                        Text("Current mode \"\(policyModeSelection)\" is not Ask or Block; choose a supported mode to change it.")
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
-                    Text("Active Days")
+                    if !baseInfo.policyCategories.isEmpty || !baseInfo.policyCategoriesVersion2.isEmpty {
+                        Text("Policy categories preserved (\(baseInfo.policyCategories.count) / v2: \(baseInfo.policyCategoriesVersion2.count))")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Text("Saving changes only Payload.Mode; Categories, CategoriesVersion2, ExemptApps, and all other keys are preserved and ServerHash is recomputed.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                } else {
+                    Text(baseInfo.policyError.isEmpty
+                         ? "Downtime policy configuration row unavailable; behavior mode editing is disabled. Enabled/schedule edits can still be saved."
+                         : "Downtime policy mode unavailable: \(baseInfo.policyError). Enabled/schedule edits can still be saved.")
+                        .font(.footnote)
+                        .foregroundColor(.orange)
+                }
+            }
+
+            if baseInfo.schedulePresent {
+                Section(header: HeaderLabel(text: "Schedule (Per Day)", icon: "clock")) {
+                    Text("Screen Time stores these as floating GMT year-1 timestamps. Times below are shown and saved as floating wall-clock values with no local timezone conversion.")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    ForEach(0..<7, id: \.self) { day in
-                        Toggle(screenTimeWeekdayLabel(day), isOn: Binding(
-                            get: { self.activeDays.contains(day) },
-                            set: { isOn in
-                                if isOn {
-                                    self.activeDays.insert(day)
-                                } else {
-                                    self.activeDays.remove(day)
-                                }
-                            }
-                        ))
-                        .disabled(isWorking)
+                    if schedulesAreMixed(daySchedules) {
+                        Text("Active days currently use different start/end times.")
+                            .font(.caption)
+                            .foregroundColor(.orange)
                     }
-                    if activeDays.isEmpty {
-                        Text("No active days selected; saving will clear all schedule day fields.")
+                    ForEach(0..<7, id: \.self) { day in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle(screenTimeWeekdayLabel(day), isOn: activeBinding(day: day))
+                                .disabled(isWorking)
+                            if self.daySchedules[self.indexForDay(day)].active {
+                                DatePicker("Start Time", selection: dateBinding(day: day, isStart: true), displayedComponents: .hourAndMinute)
+                                    .disabled(isWorking)
+                                DatePicker("End Time", selection: dateBinding(day: day, isStart: false), displayedComponents: .hourAndMinute)
+                                    .disabled(isWorking)
+                            }
+                        }
+                    }
+                    if activeDayCount == 0 {
+                        Text("No active days selected; saving clears all schedule day fields.")
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
                 }
+
+                Section(header: HeaderLabel(text: "Apply Common Time", icon: "arrow.triangle.branch")) {
+                    DatePicker("Common Start", selection: $commonStartTime, displayedComponents: .hourAndMinute)
+                        .disabled(isWorking)
+                    DatePicker("Common End", selection: $commonEndTime, displayedComponents: .hourAndMinute)
+                        .disabled(isWorking)
+                    Button {
+                        applyCommonTimeToActiveDays()
+                    } label: {
+                        Label("Apply Times to All Active Days", systemImage: "arrow.down.circle")
+                    }
+                    .disabled(isWorking || activeDayCount == 0)
+                }
             } else {
                 Section(header: HeaderLabel(text: "Schedule", icon: "clock")) {
-                    Text("This Downtime blueprint has no BlueprintSchedule attached. Only the enabled toggle can be saved until a schedule exists.")
+                    Text("This Downtime blueprint has no BlueprintSchedule attached. Only enabled and behavior mode can be saved until a schedule exists.")
                         .font(.footnote)
                         .foregroundColor(.orange)
                 }
@@ -894,10 +1121,25 @@ struct ScreenTimeDowntimeEditorView: View {
                 }
                 .disabled(isWorking || !hasChanges)
             } footer: {
-                Text("Save updates Blueprint.enabled and uses STBlueprintSchedule setStartTime:endTime:forDay: for selected days (clearing unselected days). The category policy payload/mode is not modified here.")
+                Text("Save updates Blueprint.enabled, per-day BlueprintSchedule start/end NSDates via setStartTime:endTime:forDay:, and optionally bedtime_configuration_* Payload.Mode. Old values are backed up first and read-back is verified.")
             }
         }
         .navigationTitle(L("Edit Downtime"))
+    }
+
+    private func applyCommonTimeToActiveDays() {
+        let startComps = Calendar.current.dateComponents([.hour, .minute], from: commonStartTime)
+        let endComps = Calendar.current.dateComponents([.hour, .minute], from: commonEndTime)
+        let sh = startComps.hour ?? 0
+        let sm = startComps.minute ?? 0
+        let eh = endComps.hour ?? 0
+        let em = endComps.minute ?? 0
+        for idx in daySchedules.indices where daySchedules[idx].active {
+            daySchedules[idx].startHour = sh
+            daySchedules[idx].startMinute = sm
+            daySchedules[idx].endHour = eh
+            daySchedules[idx].endMinute = em
+        }
     }
 
     private func save() {
@@ -910,14 +1152,19 @@ struct ScreenTimeDowntimeEditorView: View {
         let targetIdentifier = baseInfo.identifier
         let targetEnabled = enabled
         let updateSchedule = baseInfo.schedulePresent
-        let targetStartMinutes = startMinutes
-        let targetEndMinutes = endMinutes
-        let targetActiveDays = activeDays
-        let sh = targetStartMinutes / 60
-        let sm = targetStartMinutes % 60
-        let eh = targetEndMinutes / 60
-        let em = targetEndMinutes % 60
-        let dayNumbers = targetActiveDays.sorted().map { NSNumber(value: $0) }
+        let targetDays = daySchedules.sorted { $0.day < $1.day }
+        let dayPayload: [[String: NSNumber]] = targetDays.map { day in
+            let active = day.active
+            return [
+                "day": NSNumber(value: day.day),
+                "active": NSNumber(value: active),
+                "startHour": NSNumber(value: active ? day.startHour : 0),
+                "startMinute": NSNumber(value: active ? day.startMinute : 0),
+                "endHour": NSNumber(value: active ? day.endHour : 0),
+                "endMinute": NSNumber(value: active ? day.endMinute : 0)
+            ]
+        }
+        let targetPolicyMode = policyModeForSave
         isWorking = true
         DispatchQueue.global(qos: .userInitiated).async {
             var err: NSError?
@@ -925,38 +1172,55 @@ struct ScreenTimeDowntimeEditorView: View {
                                               targetIdentifier,
                                               targetEnabled,
                                               updateSchedule,
-                                              dayNumbers,
-                                              sh, sm, eh, em,
+                                              dayPayload,
+                                              targetPolicyMode,
                                               &err)
             DispatchQueue.main.async {
                 self.isWorking = false
                 if ok {
                     self.baselineEnabled = targetEnabled
                     if updateSchedule {
-                        self.baselineStartMinutes = targetStartMinutes
-                        self.baselineEndMinutes = targetEndMinutes
-                        self.baselineActiveDays = targetActiveDays
+                        self.baselineDaySchedules = targetDays
+                    }
+                    if let mode = targetPolicyMode {
+                        self.baselinePolicyMode = mode
                     }
                     self.successMessage = "Saved and verified. Changes are already active."
                     var updated = self.baseInfo
                     updated.enabled = targetEnabled
                     if updateSchedule {
-                        updated.days = (0..<7).map { day in
-                            let active = targetActiveDays.contains(day)
-                            return ScreenTimeDowntimeDay(day: day,
-                                                         active: active,
-                                                         startHour: active ? sh : 0,
-                                                         startMinute: active ? sm : 0,
-                                                         endHour: active ? eh : 0,
-                                                         endMinute: active ? em : 0)
+                        let normalized = targetDays.map { day -> ScreenTimeDowntimeDay in
+                            var copy = day
+                            if !copy.active {
+                                copy.startHour = 0
+                                copy.startMinute = 0
+                                copy.endHour = 0
+                                copy.endMinute = 0
+                            }
+                            return copy
                         }
-                        updated.activeDays = targetActiveDays.sorted()
-                        updated.hasScheduleTimes = !targetActiveDays.isEmpty
-                        updated.mixedSchedule = false
-                        updated.startHour = sh
-                        updated.startMinute = sm
-                        updated.endHour = eh
-                        updated.endMinute = em
+                        updated.days = normalized
+                        updated.activeDays = normalized.filter { $0.active }.map { $0.day }
+                        updated.hasScheduleTimes = !updated.activeDays.isEmpty
+                        if let firstActive = normalized.first(where: { $0.active }) {
+                            updated.startHour = firstActive.startHour
+                            updated.startMinute = firstActive.startMinute
+                            updated.endHour = firstActive.endHour
+                            updated.endMinute = firstActive.endMinute
+                        } else {
+                            updated.startHour = 0
+                            updated.startMinute = 0
+                            updated.endHour = 0
+                            updated.endMinute = 0
+                        }
+                        updated.mixedSchedule = self.schedulesAreMixed(normalized)
+                    }
+                    if let mode = targetPolicyMode {
+                        updated.policyMode = mode
+                        updated.behaviorMode = mode
+                        updated.askForMoreTime = (mode.caseInsensitiveCompare("Ask") == .orderedSame)
+                        updated.policyAvailable = true
+                        updated.policyError = ""
                     }
                     self.onSaved(updated)
                 } else {
