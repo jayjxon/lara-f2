@@ -44,6 +44,18 @@ void lara_usdbg_js_set_timeout(void *ctxObj, double seconds);
 bool lara_usdbg_safe_mem_read(uint64_t addr, void *buf, uint64_t len);
 bool lara_usdbg_safe_mem_write(uint64_t addr, const void *buf, uint64_t len);
 
+// Experimental UI automation primitives (see classes/LaraAutomation.m).
+bool lara_automation_is_available(void);
+bool lara_automation_tap(double x, double y);
+bool lara_automation_long_press(double x, double y, double duration);
+bool lara_automation_swipe(double x1, double y1, double x2, double y2, double duration);
+bool lara_automation_press_home(void);
+bool lara_automation_type_text(const char * _Nonnull text);
+bool lara_automation_set_clipboard(const char * _Nonnull text);
+NSString * _Nullable lara_automation_get_clipboard(void);
+bool lara_automation_open_app(const char * _Nonnull bundleIdentifier);
+bool lara_automation_open_url(const char * _Nonnull urlString);
+
 long findcachedataoff(const char *mgkey);
 void LaraClearIconCache(void);
 
