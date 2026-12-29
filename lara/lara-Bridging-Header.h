@@ -51,7 +51,7 @@ bool lara_usdbg_safe_mem_write(uint64_t addr, const void *buf, uint64_t len);
 // SpringBoard UI automation state/app helpers (see classes/LaraUIAutomationSupport.h).
 #import "classes/LaraUIAutomationSupport.h"
 // Shared RemoteCall/ObjC bridge (for UI automation overlay helpers).
-#import "classes/cyanide_status/CYRemoteCompatBridge.h"
+#import "classes/LaraOverlayBridge.h"
 
 long findcachedataoff(const char *mgkey);
 void LaraClearIconCache(void);

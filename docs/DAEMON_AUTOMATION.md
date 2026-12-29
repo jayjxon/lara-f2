@@ -25,6 +25,18 @@ Settings → USB / Remote Debug:
   Separate opt-in for `ui.*` and `app.*` methods. It also gates creating a UI
   session (`ui.session.begin`) and is checked again when validating/touching a
   session or starting an action; disabling it atomically ends the active session.
+- **Show UI Automation Overlay** (`lara.daemon.uiOverlay`, default **on**)
+  While a UI session is active, shows a persistent SpringBoard top bar
+  (`UI AUTOMATION ACTIVE`) and transient markers/HUD for actions. Disable to
+  hide all automation overlays. Screenshots exclude the overlay by default
+  (`includeOverlay:true` keeps it). The overlay also requires a SpringBoard
+  RemoteCall session; if the fallback cannot be created the session still works
+  and `overlay.lastError` explains why the overlay is unavailable.
+- **SpringBoard RemoteCall fallback auto-init** requires **Allow Dangerous
+  Writes** (in addition to Allow UI Automation RPC), because it attaches a
+  synthetic RemoteCall worker to SpringBoard. If Dangerous Writes is off, UI
+  automation can still use an already-initialized SpringBoard session (for
+  example from `/cmd rcinit_springboard`) but cannot auto-create one.
 
 Launching with `-daemon` enables daemon mode **for that process only**; it does
 not persist `lara.daemon.enabled`. Persistent daemon mode is restored at launch
@@ -202,8 +214,11 @@ Sessions are in-memory leases, not long-lived tokens:
   `-32003`.
 - `ui.session.status` returns `{active, sessionId?, expiresAt?, lastActivityAt?,
   remainingSeconds, ttlSeconds, minTtlSeconds, maxTtlSeconds, defaultTtlSeconds,
-  screenPower:{applied, restorePending, error, keys}}`. `/v1/status` and
-  `daemon.status` also include the current `uiSession` snapshot.
+  screenPower:{applied, prefsApplied, fallback, fallbackActive, fallbackPending,
+  fallbackSpringBoardPid, restorePending, error, fallbackError, keys}}`; the RPC
+  also adds `overlay` status. `/v1/status` and `daemon.status` include the
+  current `uiSession` snapshot. `sessionId` may also be passed as the `session`
+  alias (shown as `sessionAlias:true` in the method manifest).
 - Any holder of the auth token can read the active `sessionId` from status and
   use/end the session; the session ID is not a separate secret/capability.
 
@@ -233,16 +248,22 @@ Sessions are in-memory leases, not long-lived tokens:
   writing VFS preferences on the status path. If the process is killed, the
   persisted journal is the recovery path.
 
-While a session is active, lara writes SpringBoard preferences
+While a session is active, lara tries to write SpringBoard preferences
 `SBDisableIdleSleep = true` **and** `SBDisableAutoDim = true` in the
 `com.apple.springboard` domain, leaving `SBDontDimOrLockOnAC` untouched. If the
 fixed-size VFS preference write cannot grow a no-padding SpringBoard plist (common
-on stripped-entitlement sideloaded builds), lara falls back to setting
+on stripped-entitlement sideloaded builds), lara asynchronously attempts to set
 SpringBoard's own `UIApplication.sharedApplication.idleTimerDisabled = true`
-through the RemoteCall session and clears the recovery journal; the fallback is
-undone (`idleTimerDisabled = false`) on session end/expiry/foreground recovery.
-A failure of both paths is reported in `screenPower.error` and
-`screenPower.applied` stays false.
+through a SpringBoard RemoteCall session. The fallback runs outside session
+locks (never blocking main/state queues on RemoteCall init) and persists an
+ownership marker (including the SpringBoard pid) before setting the override;
+the marker is retained until SpringBoard confirms `idleTimerDisabled=false` (or a
+different SpringBoard pid proves the old process died). `screenPower.fallback`
+reports `none`, `pending`, or `active`; `screenPower.applied` is true when either
+the plist keys or the SpringBoard idle-timer override are active. If both paths
+fail, `screenPower.error` reports the preference and fallback failure and
+`screenPower.applied` stays false. Repeated UI operations do not re-run the
+preference write while the fallback is active.
 
 - **Crash-consistent originals:** before touching SpringBoard preferences, lara
   reads the existing keys and records whether each key (idle/auto-dim) and the
@@ -262,33 +283,41 @@ A failure of both paths is reported in `screenPower.error` and
 - **VFS-only padding limitation:** `PreferenceStore.write` prefers SBX, which
   can resize the plist normally; when only VFS is ready it must keep the
   original file size and uses a binary plist padded with a reserved
-  `laraPrefsPadding` string. The SpringBoard keys growing the plist therefore
-  require SBX (or enough existing padding); if VFS-only cannot fit, the write
-  fails, `screenPower.applied` stays false, `screenPower.error` is surfaced, and
-  the operation is retried when preference readiness/foreground/session paths
-  run. On restore, `laraPrefsPadding` is stripped if it was not originally
-  present, but under VFS-only fallback the fixed-size constraint may retain/add
-  that padding key; exact key removal for idle/auto-dim still works, while the
-  padding artifact is a known limitation of the VFS-only path.
-- `screenPower.applied: true` means both keys were verified as `true` in the
-  plist file; it does **not** prove SpringBoard has reloaded them. **Caveat:**
-  SpringBoard caches preferences; the screen-sleep/auto-dim change may require a
-  respring or otherwise not take effect immediately. Restoring works the same
-  way and any read-back/write failure is surfaced as `screenPower.error` with
-  `restorePending` remaining true. A failed restore does not falsely clear
-  `applied` if the keys may still be set, and it keeps the idle-timer guard
-  disabled (`true`) until the saved state is cleared.
+  `laraPrefsPadding` string. `fitBinaryPlist` searches the full feasible padding
+  range (including shrink needed for growing keys), not just a ±256-byte window.
+  If VFS-only still cannot fit, the write fails and the asynchronous SpringBoard
+  idle-timer fallback is attempted. On restore, `laraPrefsPadding` is stripped if
+  it was not originally present, but under VFS-only fallback the fixed-size
+  constraint may retain/add that padding key; exact key removal for idle/auto-dim
+  still works, while the padding artifact is a known limitation of the VFS-only
+  path.
+- `screenPower.applied: true` means either both plist keys were verified as
+  `true` (`prefsApplied:true`) or the SpringBoard idle-timer fallback is active
+  (`fallback:"active"`); it does **not** prove SpringBoard has reloaded plist
+  keys. **Caveat:** SpringBoard caches preferences; the screen-sleep/auto-dim
+  change may require a respring or otherwise not take effect immediately.
+- **Fallback restore / crash consistency:** the persisted journal carries the
+  fallback ownership marker and SpringBoard pid. On session end/expiry/disable/
+  background/daemon teardown, release runs off the session locks; if SpringBoard
+  confirms `idleTimerDisabled=false` (or the SpringBoard pid changed) the marker
+  and journal are cleared. If the RelateCall session is unavailable, the marker
+  remains (`screenPower.restorePending:true`, `fallbackActive:true`,
+  `screenPower.error` explains the pending release) and is retried on foreground/
+  readiness or next launch. A clean background teardown ends the session and
+  attempts restore synchronously before the SpringBoard session is destroyed.
+  A force-kill/crash leaves the marker on disk and next launch/foreground
+  recovery releases SpringBoard's override when possible.
 - **Idle timer:** `UIApplication.shared.isIdleTimerDisabled` updates go through
   a lock-protected generation counter; only the latest generation applies on
   the main thread (immediate if already on main, async dispatch otherwise), so
-  a stale async `true`/`false` cannot reorder past a newer state. If prefs
-  restore fails, the idle timer stays disabled rather than releasing the guard
-  while SpringBoard may still sleep-disabled.
-- `handleWillTerminate` takes the transition lock and attempts a synchronous
-  restore; if the process is killed before/during that, the journal drives
-  next-launch recovery. Journal/UserDefaults recovery itself still requires the
-  app to launch again, so a reboot/uninstall without relaunch can leave
-  SpringBoard preferences as written until the next lara launch.
+  a stale async `true`/`false` cannot reorder past a newer state. SpringBoard's
+  `isIdleTimerDisabled` release is only attempted when lara owns the fallback
+  marker, never unconditionally for another session.
+- `handleWillTerminate` hides the overlay immediately and leaves persistent
+  screen-power state on disk for next-launch recovery instead of blocking
+  termination on RemoteCall/VFS. Journal/UserDefaults recovery itself still
+  requires the app to launch again, so a reboot/uninstall without relaunch can
+  leave SpringBoard preferences/override as written until the next lara launch.
 
 ## Methods
 
