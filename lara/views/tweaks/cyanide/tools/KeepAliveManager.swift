@@ -22,10 +22,78 @@ final class KeepAliveManager: ObservableObject {
 
     private var player: AVAudioPlayer?
     private var observersInstalled = false
+    private var externalOwners: Set<String> = []
     private let lock = NSRecursiveLock()
 
     private init() {
         enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+    }
+
+    private var shouldRunLocked: Bool {
+        enabled || !externalOwners.isEmpty
+    }
+
+    /// Thread-safe snapshot for daemon/status code that runs off the main thread.
+    func snapshot() -> (enabled: Bool, running: Bool, lastMessage: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (enabled, running, lastMessage)
+    }
+
+    /// Daemon-style ownership independent of the user's stored cyanideKeepAlive
+    /// preference. Releasing a hold restores the user preference state instead
+    /// of overwriting it.
+    @discardableResult
+    func acquire(owner: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        externalOwners.insert(owner)
+        if running, player?.isPlaying == true { return true }
+        if armLocked() {
+            running = true
+            installObserversIfNeeded()
+            lastMessage = "Keep Alive running."
+            cyLog("[keepalive] acquired by \(owner)")
+            return true
+        }
+        running = false
+        cyLog("[keepalive] acquire failed for \(owner)")
+        return false
+    }
+
+    func release(owner: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        externalOwners.remove(owner)
+        if !shouldRunLocked {
+            stopLocked(reason: "released by \(owner)", logMessage: "Keep Alive disabled.")
+            return
+        }
+        if running, player?.isPlaying == true { return }
+        if armLocked() {
+            running = true
+            installObserversIfNeeded()
+        } else {
+            running = false
+        }
+    }
+
+    func isHeld(by owner: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return externalOwners.contains(owner)
+    }
+
+    private func stopLocked(reason: String, logMessage: String) {
+        let wasArmed = player != nil || running
+        player?.stop()
+        player = nil
+        running = false
+        deactivateSession()
+        if wasArmed {
+            lastMessage = logMessage
+            cyLog("[keepalive] stopped (\(reason))")
+        }
     }
 
     private func wavURL() -> URL {
@@ -79,6 +147,9 @@ final class KeepAliveManager: ObservableObject {
     }
 
     private func deactivateSession() {
+        // Legacy Settings Keep Alive uses the same AVAudioSession; do not tear
+        // it down while that independent player is still enabled.
+        if UserDefaults.standard.bool(forKey: "keepAlive") { return }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -124,7 +195,7 @@ final class KeepAliveManager: ObservableObject {
     private func revive(_ reason: String) {
         lock.lock()
         defer { lock.unlock() }
-        guard enabled else { return }
+        guard shouldRunLocked else { return }
         if let player, player.isPlaying { return }
         if armLocked() {
             running = true
@@ -139,7 +210,7 @@ final class KeepAliveManager: ObservableObject {
     private func rebuild(_ reason: String) {
         lock.lock()
         defer { lock.unlock() }
-        guard enabled else { return }
+        guard shouldRunLocked else { return }
         player?.stop()
         player = nil
         if armLocked() {
@@ -184,15 +255,8 @@ final class KeepAliveManager: ObservableObject {
         enabled = newValue
         UserDefaults.standard.set(newValue, forKey: Self.enabledKey)
         if !newValue {
-            let wasArmed = player != nil || running
-            player?.stop()
-            player = nil
-            running = false
-            deactivateSession()
-            if wasArmed {
-                lastMessage = "Keep Alive disabled."
-                cyLog("[keepalive] disabled")
-            }
+            guard externalOwners.isEmpty else { return }
+            stopLocked(reason: "user disabled", logMessage: "Keep Alive disabled.")
             return
         }
         if running, player?.isPlaying == true { return }

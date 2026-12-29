@@ -41,13 +41,16 @@ struct lara: App {
             toggleka()
         }
 
-        if CommandLine.arguments.contains("-daemon") {
-            UserDefaults.standard.set(true, forKey: LaraDaemon.enabledKey)
-        }
         if UserDefaults.standard.bool(forKey: "lara.usbdebug.enabled") {
             USBDebugServer.shared.start()
         }
-        LaraDaemon.shared.startIfConfigured()
+        if CommandLine.arguments.contains("-daemon") {
+            // One-shot for this process only; does not persist lara.daemon.enabled.
+            LaraDaemon.shared.start(persist: false)
+        } else {
+            LaraDaemon.shared.startIfConfigured()
+        }
+        UIAutomationSessionManager.shared.recoverLeftoverIfNeeded()
         
         if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") {
             globallogger.capture()
@@ -577,7 +580,7 @@ struct lara: App {
             print("[lifecycle] scene background")
             fflush(stdout)
             handlebg("background")
-            if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") && !LaraDaemon.shared.enabled { globallogger.stopcapture() }
+            if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") && !LaraDaemon.shared.isKeepingProcessAlive { globallogger.stopcapture() }
 
         case .active:
             print("[lifecycle] scene active")
@@ -594,8 +597,8 @@ struct lara: App {
     private func handlebg(_ reason: String) {
         print("[lifecycle] handlebg start reason=\(reason) dsrunning=\(mgr.dsrunning) dsready=\(mgr.dsready) rcready=\(mgr.rcready) inFlight=\(mgr.lifecycleTeardownInFlight)")
         fflush(stdout)
-        if LaraDaemon.shared.enabled {
-            print("[lifecycle] daemon mode active: keeping RemoteCall/carrier alive on \(reason)")
+        if LaraDaemon.shared.shouldSuppressBackgroundTeardown() {
+            print("[lifecycle] daemon mode active with healthy keepalive: keeping RemoteCall/carrier alive on \(reason)")
             fflush(stdout)
             return
         }

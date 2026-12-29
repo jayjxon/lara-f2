@@ -1,71 +1,240 @@
 # Daemon mode and UI automation RPC (experimental)
 
-The debug HTTP bridge now has an opt-in **in-process daemon mode** and a
-versioned JSON-RPC surface for app/UI automation. This is experimental; it
-reuses lara's existing Keep Alive silent-audio session and skips the normal
-background RemoteCall/carrier teardown while enabled.
+The debug HTTP bridge has an opt-in **in-process daemon mode**, a versioned
+JSON-RPC surface, and a lease-based UI automation session. This is experimental;
+daemon mode reuses lara's existing Keep Alive silent-audio session through an
+internal ownership hold (it does not overwrite the stored `cyanideKeepAlive`
+preference) and suppresses the normal background RemoteCall/carrier teardown
+only while that keepalive is actually running.
 
 ## Enable
 
 Settings → USB / Remote Debug:
 
 - **Persistent Background Daemon** (`lara.daemon.enabled`)
-  Starts the HTTP bridge if needed, enables the silent-audio Keep Alive loop,
-  and keeps the exploit/RemoteCall state alive on scene `.inactive` /
-  `.background`.
+  Starts the HTTP bridge if needed, holds Keep Alive on, and keeps the
+  exploit/RemoteCall state alive on scene `.inactive` / `.background` while the
+  keepalive audio loop is healthy. If the keepalive dies, lara attempts to re-arm
+  it; if that fails, normal background teardown runs instead of leaving a live
+  RemoteCall/carrier without a keepalive. While enabled, the daemon also owns its
+  own listener reference, so the UI "Enable Debug Server" toggle can stay off
+  while the listener shows **Running (daemon)**. Stopping the daemon releases its
+  listener ownership (the listener stops unless the user toggle also owns it),
+  ends any active UI session, and performs normal background teardown if lara is
+  in the background.
 - **Allow UI Automation RPC** (`lara.daemon.uiAutomation`)
-  Separate opt-in for mutating `ui.*` and `app.*` RPC methods.
+  Separate opt-in for `ui.*` and `app.*` methods. It also gates creating a UI
+  session (`ui.session.begin`).
 
-The app can also be launched with `-daemon` to force daemon mode on at startup.
-It is still an app process: iOS can kill it, and a force-quit while a kernel
-carrier is active can wedge SpringBoard/kernel state. Stop the daemon before
-closing lara.
+Launching with `-daemon` enables daemon mode **for that process only**; it does
+not persist `lara.daemon.enabled`. Persistent daemon mode is restored at launch
+only when the Settings toggle was left on. Daemon mode is still an app process:
+iOS can kill it, and a force-quit while a kernel carrier is active can wedge
+SpringBoard/kernel state. Stop the daemon before closing lara.
 
-## Transport and auth
+## Transport, auth, limits
 
-All endpoints use the existing `X-Lara-Token` header.
+All endpoints use the existing `X-Lara-Token` header. The token is generated with
+`SecRandomCopyBytes`; random-generation failures fail closed (empty token never
+authenticates) and confirmation-token generation failures return an error.
 
-- `GET /v1/status` — exploit/daemon/device/capability summary
-- `GET /v1/capabilities` — method manifest
-- `POST /v1/rpc` — JSON-RPC 2.0 style request:
+- `GET /v1/status` — exploit/daemon/device/capability summary, UI automation
+  provider status, and active UI session state
+- `GET /v1/capabilities` — method manifest, session policy, and error codes
+- `POST /v1/rpc` — JSON-RPC 2.0 request (single object or batch array up to 32)
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"ui.tap","params":{"x":196,"y":420}}
-```
+Limits: `/v1/rpc` bodies are capped at **1 MiB** (HTTP 413 before JSON parse),
+other HTTP bodies at 64 MiB, headers at 64 KiB, `GET /logs`/`system.logs lines`
+at `0...10000`, `ui.typeText` text at 65,536 UTF-8 bytes, `ui.setClipboard` text
+at 262,144 UTF-8 bytes, `app.openURL` URL at 4,096 bytes, and `app.launch`
+bundle IDs at 256 bytes (ASCII letters/digits/`.`/`_`/`-`). `Transfer-Encoding`,
+duplicate headers, invalid/negative `Content-Length`, and malformed headers are
+rejected.
 
-Result/error envelope follows JSON-RPC 2.0. Domain errors currently use:
+JSON-RPC semantics:
 
-- `-32001` permission denied (UI automation toggle off)
-- `-32002` provider unavailable / action failed
-- `-32601` method not found
-- `-32602` invalid params
+- Requests must be JSON objects with `"jsonrpc":"2.0"` and a non-empty string
+  `"method"`. `"params"` is optional and must be an object.
+- `"id"` may be a string, number, or null. Requests without an `id` are
+  notifications: they execute but return HTTP 204 with no body. Batches containing
+  only notifications return 204; otherwise the response is a JSON array.
+- Read-only methods can be called without a UI session unless noted.
+
+Error codes:
+
+| Code | Meaning |
+|---|---|
+| `-32700` | Parse error (invalid JSON) |
+| `-32600` | Invalid Request (bad jsonrpc/method/id/params shape, oversized batch, body too large) |
+| `-32601` | Method not found |
+| `-32602` | Invalid params (wrong type, bool where number required, non-finite/out-of-range, bounds/size/URL/bundle validation) |
+| `-32603` | Internal error (e.g. session id generation failure) |
+| `-32001` | Permission denied (UI automation toggle off, or `daemon.enable`/`daemon.disable` without Allow Dangerous Writes) |
+| `-32002` | Provider unavailable / action failed (HID symbols, entitlement, client, geometry, app launch, clipboard failure) |
+| `-32003` | UI session missing, expired, or invalid |
+
+### RPC mutation gating
+
+- `daemon.enable` / `daemon.disable` are mutating and require **Allow Dangerous
+  Writes** (otherwise `-32001`). A token alone cannot flip daemon mode, start the
+  keepalive audio loop, or start the listener.
+- `ui.session.begin` requires **Allow UI Automation RPC** (`-32001` otherwise).
+- `ui.*` (including `ui.getClipboard`) and `app.*` methods require both **Allow
+  UI Automation RPC** and a valid active UI session; they accept a `sessionId`
+  param (or alias `session`) and return `-32003` when it is missing, expired, or
+  invalid. Each accepted call refreshes the lease to now + TTL.
+- `ui.session.end` is idempotent, accepts an optional `sessionId` (omitted ends
+  any active session), and `ui.session.status` is readable without a session.
+
+## UI automation session lease and screen-awake behavior
+
+Sessions are in-memory leases, not long-lived tokens:
+
+- `ui.session.begin {ttlSeconds?}` returns
+  `{sessionId, expiresAt, lastActivityAt, ttlSeconds, screenPower}`. Optional
+  `ttlSeconds` defaults to **60** and is bounded **10...300**; invalid values
+  return `-32602`.
+- Each accepted UI/app request refreshes the lease to `now + ttlSeconds`. A
+  server-side timer ends the session automatically after an idle TTL even if no
+  further request arrives.
+- `ui.session.end {sessionId?}` ends the matching active session (or any active
+  session if omitted) and returns `{ended, session}`. Ending an already-idle
+  session is a no-op success; ending with a different active `sessionId` returns
+  `-32003`.
+- `ui.session.status` returns `{active, sessionId?, expiresAt?, lastActivityAt?,
+  remainingSeconds, ttlSeconds, minTtlSeconds, maxTtlSeconds, defaultTtlSeconds,
+  screenPower:{applied, restorePending, error, keys}}`.
+- `/v1/status` and `daemon.status` also include the current `uiSession`
+  snapshot.
+
+While a session is active, lara writes SpringBoard preferences
+`SBDisableIdleSleep = true` **and** `SBDisableAutoDim = true` in the
+`com.apple.springboard` domain, leaving `SBDontDimOrLockOnAC` untouched. The
+original presence/value (including absent-vs-present) of both keys is persisted
+in UserDefaults before writing, using `PreferenceStore` (binary plist fitting,
+cfprefsd flush, and read-back verification). When the session ends explicitly,
+expires, UI automation is disabled, the daemon stops, or the app terminates,
+lara restores the original values (removing keys that were originally absent),
+flushes cfprefsd, verifies, and clears the persisted originals. A session marker
+is also persisted; if the process dies while a session is active, the next
+launch restores the saved originals and clears the marker. If VFS/SBX is not
+ready or the write fails, the error is reported in `screenPower.error` and the
+operation is retried on readiness / foreground / next UI request. lara also sets
+`UIApplication.shared.isIdleTimerDisabled` as a best-effort foreground aid.
+
+**Caveat:** SpringBoard caches preferences; the screen-sleep/auto-dim change may
+require a respring or otherwise not take effect immediately. Restoring works the
+same way. Errors are surfaced rather than thrown away.
 
 ## Methods
 
-Read-only:
-- `system.status`, `system.capabilities`, `system.logs`
+Read-only (no session needed unless noted):
+
+- `system.status`, `system.capabilities`, `system.logs {lines?}`
 - `device.state`
-- `daemon.status`
-- `ui.capabilities`, `ui.getClipboard`
+- `daemon.status` (includes `uiSession`)
+- `ui.capabilities` (truthful HID/entitlement/client/geometry/capability status;
+  accepts no session)
+- `ui.session.status`
+- `ui.getClipboard` — **requires Allow UI Automation RPC + active session**
+  (clipboard contents are privacy-sensitive)
 
-Mutating:
-- `daemon.enable`, `daemon.disable`
-- `ui.tap {x,y}`, `ui.longPress {x,y,duration}`
-- `ui.swipe {x1,y1,x2,y2,duration}`
-- `ui.typeText {text}` (clipboard + HID Cmd+V)
-- `ui.pressHome`
-- `ui.setClipboard {text}`
-- `app.launch {bundleId}`, `app.openURL {url}`
+Mutating / lifecycle:
 
-Coordinates are screen points in the current display bounds. Touch events are
-normalized internally to the fixed-portrait digitizer space, so orientation
-mapping is still pending. HID dispatch uses private IOKit symbols resolved at
-runtime; `ui.capabilities` and the `/v1/status` capability flag report whether
-the current process can initialize the client. On builds/processes without HID
-authorization these methods return `-32002` instead of crashing.
+- `daemon.enable`, `daemon.disable` — require Allow Dangerous Writes
+- `ui.session.begin {ttlSeconds?}` — requires Allow UI Automation RPC
+- `ui.session.end {sessionId?}`
+- `ui.tap {x, y, sessionId}`
+- `ui.longPress {x, y, duration?, sessionId}` (`duration` 0.15...5.0 s, default 0.8)
+- `ui.swipe {x1, y1, x2, y2, duration?, sessionId}` (`duration` 0.05...8.0 s,
+  default 0.35)
+- `ui.typeText {text, sessionId}` (clipboard + HID Cmd+V; text cap 65,536 bytes)
+- `ui.pressHome {sessionId}`
+- `ui.setClipboard {text, sessionId}` (text cap 262,144 bytes)
+- `ui.getClipboard {sessionId}`
+- `app.launch {bundleId, sessionId}`
+- `app.openURL {url, sessionId}` (valid non-file URL with scheme)
+
+Example flow:
+
+```bash
+# POST /v1/rpc with X-Lara-Token
+{"jsonrpc":"2.0","id":1,"method":"ui.session.begin","params":{"ttlSeconds":60}}
+# -> result.sessionId = "<id>", expiresAt, screenPower
+
+{"jsonrpc":"2.0","id":2,"method":"ui.tap",
+ "params":{"x":196,"y":420,"sessionId":"<id>"}}
+
+{"jsonrpc":"2.0","id":3,"method":"ui.session.end","params":{"sessionId":"<id>"}}
+```
+
+### Coordinates and geometry
+
+Coordinates are screen points in the current scene/interface orientation,
+bounded by the active `UIWindowScene` coordinate space. Internally lara converts
+them to the fixed-portrait digitizer coordinate space using
+`scene.coordinateSpace` → `UIScreen.fixedCoordinateSpace`, then normalizes to
+`0...1`. Non-finite values and coordinates outside the current bounds are
+rejected with `-32602`; unavailable geometry is rejected with `-32002` (there is
+no hard-coded fallback resolution). `ui.capabilities` reports geometry validity,
+current screen size, fixed-portrait size, and orientation.
+
+### HID injection limitation
+
+Touch/keyboard injection uses private IOKit HID symbols resolved at runtime
+(including fallback to `IOHIDEventSystemClientCreateSimpleClient` and cached
+load results). Availability does **not** claim success from symbols or client
+creation alone: lara checks the process entitlement
+`com.apple.private.hid.client.event-dispatch` at runtime (via `SecTask`), and
+reports separate `symbolsLoaded`, `touchLoaded`, `keyboardLoaded`,
+`clientCreated`, `entitlementChecked`, `entitled`/`authorized`, `available`, and
+`keyboardAvailable` fields. The entitlement is included in
+`Config/lara.entitlements` and `lara/other/lara.entitlements`, but only a build
+signed with it will pass the runtime check; without it these RPCs return
+`-32002` instead of pretending to work or crashing. Keyboard/consumer events do
+not use the touch digitizer sender ID. Partial failures send best-effort key-up /
+touch-up cleanup; sleeps are interruptible (`EINTR`-safe) deadline loops.
+
+Gesture calls serialize on a gesture lock separate from HID state and clipboard
+serialization, fetch/convert geometry on the main thread before taking the
+gesture lock, and never call `dispatch_sync(main)` while holding the gesture
+lock. `ui.typeText` checks HID/entitlement availability before touching the
+pasteboard, rejects invalid UTF-8, and serializes clipboard set + Cmd+V with
+clipboard operations.
+
+### Pasteboard background behavior
+
+`ui.setClipboard` / `ui.getClipboard` run on the main thread safely and are
+serialized with `ui.typeText`. On iOS, pasteboard access from the background is
+restricted: background writes may return success without persisting and
+background reads may return empty; `ui.typeText` relies on pasteboard + Cmd+V,
+so it may not work reliably in the background. This is an iOS limitation, not a
+reported success guarantee.
+
+### App launch / URL opening
+
+`app.launch` uses `LSApplicationWorkspace` `openApplicationWithBundleID:`
+(with a cached private-framework load fallback) and requires the class/method;
+`ui.capabilities.appControlAvailable` reports whether it is usable.
+`app.openURL` first tries `LSApplicationWorkspace` `openURL:withOptions:` (not
+`openSensitiveURL:`) and falls back to `UIApplication openURL:options:`; private
+calls are wrapped in `@try/@catch`, and the public fallback checks the semaphore
+timeout instead of reading uninitialized state. `ui.capabilities` reports
+`openURLSupported: true`.
+
+### Capabilities truthfulness
+
+`GET /v1/status` `capabilities` reports raw booleans from the runtime check:
+`touchInjection`, `keyboardInjection`, `hidLoaded`, `hidAuthorized`,
+`appControl`, `appOpenURL`, `clipboard`, `clipboardRead`, `uiSession`, plus the
+full `uiAutomation` status object. `ui.capabilities` remains the detailed
+source for symbol/entitlement/client/geometry fields and session policy.
 
 ## Security
 
-The RPC endpoint uses the same token as the USB debug bridge. Mutating UI/app
-methods are separately gated by the UI Automation toggle and are intended for
-trusted tailnet/local access only. Do not expose the listener publicly.
+The RPC endpoint uses the same token as the USB debug bridge. HTTP mutating
+endpoints still require Allow Dangerous Writes plus the preview/digest/token
+two-step flow; that flow does not apply to `/v1/rpc`, which instead enforces the
+RPC-specific gates above. Sensitive confirmation previews log redacted query
+values (names only) plus the digest. UI/app automation is intended for trusted
+USB/local access only; do not expose the listener publicly.

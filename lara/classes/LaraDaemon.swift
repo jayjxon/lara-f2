@@ -19,7 +19,11 @@ final class LaraDaemon: ObservableObject {
 
     static let enabledKey = "lara.daemon.enabled"
     static let uiAutomationKey = "lara.daemon.uiAutomation"
-    static let autoStartKey = "lara.daemon.autoStart"
+
+    // KeepAliveManager ownership token; never stored in cyanideKeepAlive.
+    private static let keepAliveOwner = "lara.daemon"
+    // USBDebugServer listener ownership token.
+    private static let serverOwner = "daemon"
 
     static var isEnabled: Bool {
         UserDefaults.standard.bool(forKey: enabledKey)
@@ -30,19 +34,59 @@ final class LaraDaemon: ObservableObject {
     }
 
     @Published private(set) var enabled = false
+    @Published private(set) var uiAutomationEnabled = false
     @Published private(set) var running = false
     @Published private(set) var startedAt: Date?
     @Published private(set) var lastError: String?
 
-    private var audioWasAlreadyEnabled = false
+    private var cancellables = Set<AnyCancellable>()
+    private var observers: [NSObjectProtocol] = []
+    private var failClosedTeardownInFlight = false
+
     private init() {
         enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        uiAutomationEnabled = UserDefaults.standard.bool(forKey: Self.uiAutomationKey)
+
+        KeepAliveManager.shared.$running
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recomputeStatusOnMain() }
+            .store(in: &cancellables)
+        KeepAliveManager.shared.$lastMessage
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recomputeStatusOnMain() }
+            .store(in: &cancellables)
+        USBDebugServer.shared.$isRunning
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recomputeStatusOnMain() }
+            .store(in: &cancellables)
+        USBDebugServer.shared.$lastError
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recomputeStatusOnMain() }
+            .store(in: &cancellables)
+        USBDebugServer.shared.$isDaemonOwned
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recomputeStatusOnMain() }
+            .store(in: &cancellables)
+
+        let token = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleForeground()
+        }
+        observers.append(token)
+    }
+
+    private func syncMain<T>(_ body: () -> T) -> T {
+        if Thread.isMainThread { return body() }
+        return DispatchQueue.main.sync(execute: body)
     }
 
     /// Called from App.init(); starts the daemon if it was left enabled.
     func startIfConfigured() {
         if UserDefaults.standard.bool(forKey: Self.enabledKey) {
-            start()
+            start(persist: true)
         }
     }
 
@@ -50,72 +94,197 @@ final class LaraDaemon: ObservableObject {
         if newValue { start() } else { stop() }
     }
 
-    func start() {
-        enabled = true
-        UserDefaults.standard.set(true, forKey: Self.enabledKey)
-        lastError = nil
-        if startedAt == nil { startedAt = Date() }
+    /// Starts the daemon. `persist` is false for the one-shot `-daemon` launch
+    /// argument so it does not permanently flip the Settings toggle.
+    func start(persist: Bool = true) {
+        syncMain {
+            if persist {
+                UserDefaults.standard.set(true, forKey: Self.enabledKey)
+            }
+            enabled = true
+            if startedAt == nil { startedAt = Date() }
 
-        let doStart = { [weak self] in
-            guard let self else { return }
-            // Keep the process alive in the background using the existing
-            // silent-audio keepalive that also survives audio interruptions.
-            self.audioWasAlreadyEnabled = KeepAliveManager.shared.enabled
-            if !KeepAliveManager.shared.enabled {
-                KeepAliveManager.shared.apply(enabled: true)
+            // Always acquire/retry our KeepAlive hold: on relaunch the user
+            // preference may already be true while the audio player is stopped.
+            let keepAliveOK = KeepAliveManager.shared.acquire(owner: Self.keepAliveOwner)
+            USBDebugServer.shared.start(owner: Self.serverOwner)
+            recomputeStatusOnMain()
+            if !keepAliveOK {
+                print("[daemon] started but KeepAlive audio is not running: \(KeepAliveManager.shared.snapshot().lastMessage ?? "unknown error")")
+            } else {
+                print("[daemon] started running=\(running) persist=\(persist)")
             }
-            if !KeepAliveManager.shared.running {
-                self.lastError = KeepAliveManager.shared.lastMessage ?? "KeepAlive audio did not start"
-            }
-            if !USBDebugServer.shared.isRunning {
-                USBDebugServer.shared.start()
-            }
-            self.running = KeepAliveManager.shared.running || USBDebugServer.shared.isRunning
-            print("[daemon] started running=\(self.running) keepalive=\(KeepAliveManager.shared.running) server=\(USBDebugServer.shared.isRunning)")
             fflush(stdout)
-        }
-        if Thread.isMainThread {
-            doStart()
-        } else {
-            DispatchQueue.main.async(execute: doStart)
         }
     }
 
     func stop() {
-        enabled = false
-        UserDefaults.standard.set(false, forKey: Self.enabledKey)
-        let doStop = { [weak self] in
-            guard let self else { return }
-            if !self.audioWasAlreadyEnabled && KeepAliveManager.shared.enabled {
-                KeepAliveManager.shared.apply(enabled: false)
-            }
-            self.running = false
-            self.startedAt = nil
-            self.lastError = nil
-            // Do not force-stop the debug server; it has its own setting.
-            print("[daemon] stopped")
+        var needBackgroundTeardown = false
+        syncMain {
+            let wasEnabled = enabled || KeepAliveManager.shared.isHeld(by: Self.keepAliveOwner)
+            UserDefaults.standard.set(false, forKey: Self.enabledKey)
+            enabled = false
+            KeepAliveManager.shared.release(owner: Self.keepAliveOwner)
+            USBDebugServer.shared.stop(owner: Self.serverOwner)
+            UIAutomationSessionManager.shared.endAll(reason: "daemon stopped")
+            running = false
+            startedAt = nil
+            lastError = nil
+            failClosedTeardownInFlight = false
+            needBackgroundTeardown = wasEnabled && UIApplication.shared.applicationState != .active
+            print("[daemon] stopped backgroundTeardown=\(needBackgroundTeardown)")
             fflush(stdout)
         }
+        if needBackgroundTeardown {
+            runBackgroundTeardown()
+        }
+    }
+
+    /// True only when daemon mode is enabled AND the background audio keepalive
+    /// is actually running. Used to decide whether background teardown can be
+    /// safely suppressed without leaving live RemoteCall/carrier state behind.
+    var isKeepingProcessAlive: Bool {
+        syncMain {
+            guard enabled else { return false }
+            return KeepAliveManager.shared.snapshot().running
+        }
+    }
+
+    /// Called from background lifecycle handling. If enabled but KeepAlive died,
+    /// attempt to re-arm once; only suppress teardown if it is actually running.
+    func shouldSuppressBackgroundTeardown() -> Bool {
+        syncMain {
+            guard enabled else { return false }
+            let snap = KeepAliveManager.shared.snapshot()
+            if snap.running { return true }
+            print("[daemon] keepalive not running on background; retrying arm before teardown")
+            fflush(stdout)
+            _ = KeepAliveManager.shared.acquire(owner: Self.keepAliveOwner)
+            recomputeStatusOnMain()
+            return KeepAliveManager.shared.snapshot().running
+        }
+    }
+
+    private func runBackgroundTeardown(completion: (() -> Void)? = nil) {
+        let work = {
+            var bgTask = UIBackgroundTaskIdentifier.invalid
+            bgTask = UIApplication.shared.beginBackgroundTask(
+                withName: "lara-daemon-stop-teardown",
+                expirationHandler: {
+                    if bgTask != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgTask)
+                        bgTask = .invalid
+                    }
+                })
+            USBDebugServer.shared.destroyDaemonSessionsNow()
+            globallogger.stopcapture()
+            laramgr.shared.suspendForBackground {
+                if bgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                    bgTask = .invalid
+                }
+                completion?()
+            }
+        }
         if Thread.isMainThread {
-            doStop()
+            work()
         } else {
-            DispatchQueue.main.async(execute: doStop)
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    private func keepAliveFailedInBackground() {
+        guard !failClosedTeardownInFlight else { return }
+        failClosedTeardownInFlight = true
+        print("[daemon] keepalive stopped while backgrounded; failing closed and tearing down RemoteCall/carrier")
+        fflush(stdout)
+        UIAutomationSessionManager.shared.endAll(reason: "keepalive failed")
+        USBDebugServer.shared.stop(owner: Self.serverOwner)
+        runBackgroundTeardown { [weak self] in
+            self?.failClosedTeardownInFlight = false
+        }
+    }
+
+    private func handleForeground() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.handleForeground() }
+            return
+        }
+        guard enabled else { return }
+        if !KeepAliveManager.shared.snapshot().running {
+            _ = KeepAliveManager.shared.acquire(owner: Self.keepAliveOwner)
+        }
+        let server = USBDebugServer.shared.stateSnapshot()
+        if !server.running || !server.daemonOwned {
+            USBDebugServer.shared.start(owner: Self.serverOwner)
+        }
+        recomputeStatusOnMain()
+    }
+
+    private func recomputeStatusOnMain() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.recomputeStatusOnMain() }
+            return
+        }
+        let keepAlive = KeepAliveManager.shared.snapshot()
+        let server = USBDebugServer.shared.stateSnapshot()
+        guard enabled else {
+            if running { running = false }
+            if lastError != nil { lastError = nil }
+            return
+        }
+        let liveRunning = keepAlive.running
+        if running != liveRunning { running = liveRunning }
+
+        var error: String?
+        if !keepAlive.running {
+            error = keepAlive.lastMessage ?? "KeepAlive audio did not start"
+        } else if !server.running, let serverError = server.lastError {
+            error = "Debug server: \(serverError)"
+        }
+        if lastError != error { lastError = error }
+
+        if !keepAlive.running, UIApplication.shared.applicationState != .active {
+            keepAliveFailedInBackground()
+        }
+    }
+
+    func setUIAutomationEnabled(_ newValue: Bool) {
+        syncMain {
+            UserDefaults.standard.set(newValue, forKey: Self.uiAutomationKey)
+            if uiAutomationEnabled != newValue {
+                uiAutomationEnabled = newValue
+            }
+            if !newValue {
+                UIAutomationSessionManager.shared.endAll(reason: "UI automation disabled")
+            }
         }
     }
 
     func status() -> [String: Any] {
-        var out: [String: Any] = [
-            "enabled": enabled,
-            "running": running,
-            "backgroundAudio": KeepAliveManager.shared.running,
-            "debugServer": USBDebugServer.shared.isRunning,
-            "uiAutomation": Self.isUIAutomationEnabled,
-            "autoStart": UserDefaults.standard.bool(forKey: Self.autoStartKey),
-        ]
-        if let startedAt {
-            out["startedAt"] = ISO8601DateFormatter().string(from: startedAt)
+        syncMain {
+            let keepAlive = KeepAliveManager.shared.snapshot()
+            let server = USBDebugServer.shared.stateSnapshot()
+            var out: [String: Any] = [
+                "enabled": enabled,
+                "running": enabled && keepAlive.running,
+                "keepAliveHeldByDaemon": KeepAliveManager.shared.isHeld(by: Self.keepAliveOwner),
+                "keepAliveRunning": keepAlive.running,
+                "backgroundAudio": keepAlive.running,
+                "debugServer": server.running,
+                "debugServerOwnedByDaemon": server.daemonOwned,
+                "debugServerError": server.lastError.map { $0 as Any } ?? NSNull(),
+                "uiAutomation": uiAutomationEnabled,
+                "uiAutomationEnabled": uiAutomationEnabled,
+                "uiSession": UIAutomationSessionManager.shared.statusObject(),
+            ]
+            if let startedAt {
+                out["startedAt"] = ISO8601DateFormatter().string(from: startedAt)
+            }
+            if let lastError {
+                out["lastError"] = lastError
+            }
+            return out
         }
-        if let lastError { out["lastError"] = lastError }
-        return out
     }
 }

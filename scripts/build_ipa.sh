@@ -7,7 +7,6 @@ mkdir -p build
 echo "Build Started!"
 echo
 
-set +e
 xcodebuild \
   -project lara.xcodeproj \
   -scheme lara \
@@ -19,14 +18,7 @@ xcodebuild \
   CODE_SIGN_IDENTITY="" \
   CODE_SIGN_ENTITLEMENTS="Config/lara.entitlements" \
   archive \
-  -archivePath "$PWD/build/lara.xcarchive" 2>&1 | tee "$PWD/build/xcodebuild.log" | xcpretty
-BUILD_STATUS=${PIPESTATUS[0]}
-set -e
-if [ "$BUILD_STATUS" -ne 0 ]; then
-  echo "=== RAW BUILD ERRORS ==="
-  grep -n -E "error:|fatal error:|❌|ld: " "$PWD/build/xcodebuild.log" | head -160 || true
-  exit "$BUILD_STATUS"
-fi
+  -archivePath "$PWD/build/lara.xcarchive" 2>&1 | xcpretty
 
 APP_PATH="$PWD/build/lara.xcarchive/Products/Applications/lara.app"
 if [ ! -d "$APP_PATH" ]; then

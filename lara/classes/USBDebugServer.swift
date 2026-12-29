@@ -41,6 +41,18 @@ final class USBDebugServer: ObservableObject {
     private var rcDaemonProc: RemoteCall?
     private var rcExtraSessions: [String: RemoteCall] = [:]
     private let scriptLock = NSLock()
+    private let stateLock = NSLock()
+    private var runningSnap = false
+    private var lastErrorSnap: String?
+    private var daemonOwnedSnap = false
+    // Listener ownership: the UI/debug-server setting owns "user"; daemon mode
+    // owns "daemon". The listener stays up while any owner is present.
+    private var activeOwners: Set<String> = []
+
+    private static let maxHeaderBytes = 65_536
+    private static let maxBodyBytes = 64 * 1024 * 1024
+    private static let maxRPCBodyBytes = 1024 * 1024
+    private static let maxLogLines = 10_000
 
     struct PendingConfirm {
         let token: String
@@ -56,6 +68,7 @@ final class USBDebugServer: ObservableObject {
 
     @Published private(set) var isRunning = false
     @Published private(set) var lastError: String?
+    @Published private(set) var isDaemonOwned = false
 
     private final class ConnectionState {
         var buffer = Data()
@@ -63,15 +76,52 @@ final class USBDebugServer: ObservableObject {
 
     private init() {
         // Tear down the RemoteCall daemon session when the app leaves the foreground,
-        // so a synthetic thread is not left parked in remotemanagementd.
+        // so a synthetic thread is not left parked in remotemanagementd. Only keep it
+        // when daemon mode is genuinely keeping the process alive (audio healthy).
         NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
                                                object: nil, queue: nil) { [weak self] _ in
-            if LaraDaemon.shared.enabled { return }
+            if LaraDaemon.shared.isKeepingProcessAlive { return }
             self?.destroyDaemonSession()
         }
         NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification,
                                                object: nil, queue: nil) { [weak self] _ in
             self?.destroyDaemonSessionsSerialized()
+        }
+    }
+
+    func stateSnapshot() -> (running: Bool, lastError: String?, daemonOwned: Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (runningSnap, lastErrorSnap, daemonOwnedSnap)
+    }
+
+    private func setRunningState(_ value: Bool) {
+        stateLock.lock()
+        runningSnap = value
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isRunning != value else { return }
+            self.isRunning = value
+        }
+    }
+
+    private func setLastError(_ value: String?) {
+        stateLock.lock()
+        lastErrorSnap = value
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lastError != value else { return }
+            self.lastError = value
+        }
+    }
+
+    private func setDaemonOwned(_ value: Bool) {
+        stateLock.lock()
+        daemonOwnedSnap = value
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isDaemonOwned != value else { return }
+            self.isDaemonOwned = value
         }
     }
 
@@ -97,22 +147,31 @@ final class USBDebugServer: ObservableObject {
         }
     }
 
+    static func randomHex(_ byteCount: Int) -> String? {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else { return nil }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
     static func currentToken() -> String {
         let defaults = UserDefaults.standard
         if let existing = defaults.string(forKey: tokenKey), !existing.isEmpty {
             return existing
         }
-        var bytes = [UInt8](repeating: 0, count: 24)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let token = bytes.map { String(format: "%02x", $0) }.joined()
+        guard let token = randomHex(24) else {
+            print("[usbdebug] SecRandomCopyBytes failed; refusing to generate an auth token")
+            return ""
+        }
         defaults.set(token, forKey: tokenKey)
         return token
     }
 
     static func regenerateToken() -> String {
-        var bytes = [UInt8](repeating: 0, count: 24)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let token = bytes.map { String(format: "%02x", $0) }.joined()
+        guard let token = randomHex(24) else {
+            print("[usbdebug] SecRandomCopyBytes failed; keeping existing auth token")
+            return UserDefaults.standard.string(forKey: tokenKey) ?? ""
+        }
         UserDefaults.standard.set(token, forKey: tokenKey)
         return token
     }
@@ -126,22 +185,21 @@ final class USBDebugServer: ObservableObject {
         UserDefaults.standard.bool(forKey: lanKey)
     }
 
-    func start() {
-        queue.async { self.startLocked() }
+    func start(owner: String = "user") {
+        queue.async { self.startLocked(owner: owner) }
     }
 
-    func stop() {
-        queue.async {
-            self.listener?.cancel()
-            self.listener = nil
-            self.destroyDaemonSession()
-            DispatchQueue.main.async {
-                self.isRunning = false
-            }
-        }
+    func stop(owner: String = "user") {
+        queue.async { self.stopLocked(owner: owner) }
     }
 
-    private func startLocked() {
+    func destroyDaemonSessionsNow() {
+        queue.async { self.destroyDaemonSession() }
+    }
+
+    private func startLocked(owner: String) {
+        activeOwners.insert(owner)
+        setDaemonOwned(activeOwners.contains("daemon"))
         if listener != nil { return }
         let port = NWEndpoint.Port(rawValue: USBDebugServer.configuredPort()) ?? 4712
         let params = NWParameters.tcp
@@ -159,16 +217,19 @@ final class USBDebugServer: ObservableObject {
             }
             self.listener = listener
             listener.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
                 switch state {
                 case .ready:
-                    DispatchQueue.main.async {
-                        self?.isRunning = true
-                        self?.lastError = nil
-                    }
+                    self.setRunningState(true)
+                    self.setLastError(nil)
                     print("[usbdebug] listening on \(USBDebugServer.allowLAN() ? "0.0.0.0" : "127.0.0.1"):\(port.rawValue)")
                 case .failed(let err):
-                    self?.stop()
-                    DispatchQueue.main.async { self?.lastError = err.localizedDescription }
+                    self.listener?.cancel()
+                    self.listener = nil
+                    self.activeOwners.removeAll()
+                    self.setDaemonOwned(false)
+                    self.setRunningState(false)
+                    self.setLastError(err.localizedDescription)
                     print("[usbdebug] listener failed: \(err)")
                 default:
                     break
@@ -179,12 +240,31 @@ final class USBDebugServer: ObservableObject {
             }
             listener.start(queue: queue)
         } catch {
-            DispatchQueue.main.async { self.lastError = error.localizedDescription }
+            activeOwners.removeAll()
+            setDaemonOwned(false)
+            setRunningState(false)
+            setLastError(error.localizedDescription)
             print("[usbdebug] could not create listener: \(error)")
         }
     }
 
+    private func stopLocked(owner: String) {
+        activeOwners.remove(owner)
+        setDaemonOwned(activeOwners.contains("daemon"))
+        guard activeOwners.isEmpty else { return }
+        listener?.cancel()
+        listener = nil
+        setRunningState(false)
+        setLastError(nil)
+        destroyDaemonSession()
+    }
+
     private func handle(_ connection: NWConnection) {
+        if activeConnections.count >= 64 {
+            connection.start(queue: queue)
+            sendAndClose(connection, status: "503 Service Unavailable")
+            return
+        }
         let id = ObjectIdentifier(connection)
         let state = ConnectionState()
         activeConnections[id] = state
@@ -200,24 +280,41 @@ final class USBDebugServer: ObservableObject {
         receive(on: connection, state: state)
     }
 
+    private enum ParseResult {
+        case incomplete
+        case request(Request)
+        case error(Int, String, String)
+    }
+
     private func receive(on connection: NWConnection, state: ConnectionState) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self = self else { return }
             if let data = data, !data.isEmpty {
                 state.buffer.append(data)
-                if let headerEnd = state.buffer.range(of: Data("\r\n\r\n".utf8)),
-                   headerEnd.lowerBound > 65536 {
+                if let headerEnd = state.buffer.range(of: Data("\r\n\r\n".utf8)) {
+                    if headerEnd.lowerBound > USBDebugServer.maxHeaderBytes {
+                        self.sendAndClose(connection, status: "431 Request Header Fields Too Large")
+                        return
+                    }
+                } else if state.buffer.count > USBDebugServer.maxHeaderBytes {
                     self.sendAndClose(connection, status: "431 Request Header Fields Too Large")
                     return
                 }
-                if state.buffer.count > 67_174_400 {
+                if state.buffer.count > USBDebugServer.maxHeaderBytes + USBDebugServer.maxBodyBytes + 4 {
                     self.sendAndClose(connection, status: "413 Payload Too Large")
                     return
                 }
-                if let request = self.parseRequest(state.buffer) {
+                switch self.parseRequest(state.buffer) {
+                case .request(let request):
                     state.buffer.removeAll(keepingCapacity: true)
                     self.dispatch(request, on: connection)
                     return
+                case .error(let status, let reason, let message):
+                    state.buffer.removeAll(keepingCapacity: true)
+                    self.sendResponse(.text(status, reason, message), on: connection)
+                    return
+                case .incomplete:
+                    break
                 }
             }
             if isComplete || error != nil {
@@ -235,52 +332,17 @@ final class USBDebugServer: ObservableObject {
         })
     }
 
-    private struct Request {
-        let method: String
-        let target: String
-        let headers: [String: String]
-        let body: Data
-    }
-
-    private func parseRequest(_ buffer: Data) -> Request? {
-        guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) else { return nil }
-        let headerData = buffer.subdata(in: 0..<headerEnd.lowerBound)
-        guard let headerText = String(data: headerData, encoding: .utf8) else { return nil }
-        var lines = headerText.components(separatedBy: "\r\n")
-        let first = lines.removeFirst()
-        let parts = first.split(separator: " ", maxSplits: 2)
-        guard parts.count >= 2 else { return nil }
-        var headers: [String: String] = [:]
-        for line in lines {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
-            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            headers[key] = value
-        }
-        let rawContentLength = Int(headers["content-length"] ?? "0") ?? 0
-        let contentLength = max(0, rawContentLength)
-        let bodyStart = headerEnd.upperBound
-        guard bodyStart <= buffer.count, buffer.count - bodyStart >= contentLength else { return nil }
-        let body = buffer.subdata(in: bodyStart..<(bodyStart + contentLength))
-        return Request(method: String(parts[0]).uppercased(),
-                       target: String(parts[1]),
-                       headers: headers,
-                       body: body)
-    }
-
-    // MARK: - Routing
-
-    private func dispatch(_ req: Request, on connection: NWConnection) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let response = self.route(req)
+    private func sendResponse(_ response: Response, on connection: NWConnection) {
+        self.queue.async {
             var header = "HTTP/1.1 \(response.status) \(response.reason)\r\n"
                 + "Content-Type: \(response.contentType)\r\n"
                 + "Content-Length: \(response.body.count)\r\n"
                 + "Cache-Control: no-store\r\n"
                 + "Connection: close\r\n"
             for (k, v) in response.extraHeaders {
+                let safeKey = k.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
                 let safe = v.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
-                header += "\(k): \(safe)\r\n"
+                header += "\(safeKey): \(safe)\r\n"
             }
             header += "\r\n"
             var out = Data(header.utf8)
@@ -288,6 +350,82 @@ final class USBDebugServer: ObservableObject {
             connection.send(content: out, completion: .contentProcessed { _ in
                 connection.cancel()
             })
+        }
+    }
+
+    private struct Request {
+        let method: String
+        let target: String
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private func parseRequest(_ buffer: Data) -> ParseResult {
+        guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) else { return .incomplete }
+        if headerEnd.lowerBound > USBDebugServer.maxHeaderBytes {
+            return .error(431, "Request Header Fields Too Large", "Headers exceed 64 KiB")
+        }
+        let headerData = buffer.subdata(in: 0..<headerEnd.lowerBound)
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
+            return .error(400, "Bad Request", "Headers are not valid UTF-8")
+        }
+        var lines = headerText.components(separatedBy: "\r\n")
+        guard let first = lines.first, !first.isEmpty else {
+            return .error(400, "Bad Request", "Missing request line")
+        }
+        lines.removeFirst()
+        let parts = first.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard parts.count >= 2 else {
+            return .error(400, "Bad Request", "Malformed request line")
+        }
+        let method = String(parts[0]).uppercased()
+        let target = String(parts[1])
+        guard !target.isEmpty else {
+            return .error(400, "Bad Request", "Missing request target")
+        }
+        var headers: [String: String] = [:]
+        for line in lines {
+            guard let colon = line.firstIndex(of: ":") else {
+                return .error(400, "Bad Request", "Malformed header line")
+            }
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+            guard !key.isEmpty else {
+                return .error(400, "Bad Request", "Empty header name")
+            }
+            if headers[key] != nil {
+                return .error(400, "Bad Request", "Duplicate header field: \(key)")
+            }
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            headers[key] = value
+        }
+        if let transferEncoding = headers["transfer-encoding"], !transferEncoding.isEmpty {
+            return .error(400, "Bad Request", "Transfer-Encoding is not supported")
+        }
+        var contentLength = 0
+        if let rawLength = headers["content-length"] {
+            guard let parsedLength = Int(rawLength), parsedLength >= 0 else {
+                return .error(400, "Bad Request", "Invalid Content-Length")
+            }
+            contentLength = parsedLength
+        }
+        let targetPath = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+        let bodyCap = targetPath == "/v1/rpc" ? USBDebugServer.maxRPCBodyBytes : USBDebugServer.maxBodyBytes
+        guard contentLength <= bodyCap else {
+            return .error(413, "Payload Too Large", "Body exceeds \(bodyCap) byte limit")
+        }
+        let bodyStart = headerEnd.upperBound
+        guard bodyStart <= buffer.count else { return .incomplete }
+        guard buffer.count - bodyStart >= contentLength else { return .incomplete }
+        let body = buffer.subdata(in: bodyStart..<(bodyStart + contentLength))
+        return .request(Request(method: method, target: target, headers: headers, body: body))
+    }
+
+    // MARK: - Routing
+
+    private func dispatch(_ req: Request, on connection: NWConnection) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let response = self.route(req)
+            self.sendResponse(response, on: connection)
         }
     }
 
@@ -300,10 +438,20 @@ final class USBDebugServer: ObservableObject {
 
         static func json(_ status: Int, _ reason: String, _ object: Any,
                          headers: [String: String] = [:]) -> Response {
-            let data = (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]))
-                ?? Data("{}".utf8)
-            return Response(status: status, reason: reason, contentType: "application/json",
-                            body: data, extraHeaders: headers)
+            do {
+                guard JSONSerialization.isValidJSONObject(object) else {
+                    throw NSError(domain: "USBDebugServer", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "response is not valid JSON"])
+                }
+                let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+                return Response(status: status, reason: reason, contentType: "application/json",
+                                body: data, extraHeaders: headers)
+            } catch {
+                print("[usbdebug] response JSON serialization failed: \(error)")
+                let fallback = Data("{\"error\":\"response serialization failed\"}".utf8)
+                return Response(status: 500, reason: "Internal Server Error",
+                                contentType: "application/json", body: fallback, extraHeaders: headers)
+            }
         }
 
         static func text(_ status: Int, _ reason: String, _ message: String,
@@ -319,7 +467,7 @@ final class USBDebugServer: ObservableObject {
     }
 
     private func authorized(_ req: Request) -> Bool {
-        guard let supplied = req.headers["x-lara-token"] else { return false }
+        guard let supplied = req.headers["x-lara-token"], !supplied.isEmpty else { return false }
         let expected = USBDebugServer.currentToken()
         let a = Array(supplied.utf8)
         let b = Array(expected.utf8)
@@ -327,6 +475,36 @@ final class USBDebugServer: ObservableObject {
         var diff: UInt8 = 0
         for i in 0..<a.count { diff |= a[i] ^ b[i] }
         return diff == 0
+    }
+
+    private struct MgrSnapshot {
+        let dsready: Bool
+        let vfsready: Bool
+        let sbxready: Bool
+        let rcready: Bool
+        let hasOffsets: Bool
+        let sbProc: RemoteCall?
+    }
+
+    private func mgrSnapshot() -> MgrSnapshot {
+        let read: () -> MgrSnapshot = {
+            let mgr = laramgr.shared
+            return MgrSnapshot(dsready: mgr.dsready, vfsready: mgr.vfsready,
+                               sbxready: mgr.sbxready, rcready: mgr.rcready,
+                               hasOffsets: mgr.hasOffsets, sbProc: mgr.sbProc)
+        }
+        if Thread.isMainThread { return read() }
+        return DispatchQueue.main.sync(execute: read)
+    }
+
+    private func logSnapshot() -> [String] {
+        if Thread.isMainThread { return globallogger.logs }
+        return DispatchQueue.main.sync { globallogger.logs }
+    }
+
+    private func mainSync<T>(_ body: () -> T) -> T {
+        if Thread.isMainThread { return body() }
+        return DispatchQueue.main.sync(execute: body)
     }
 
     private func route(_ req: Request) -> Response {
@@ -368,13 +546,13 @@ final class USBDebugServer: ObservableObject {
             return handleV1RPC(req)
 
         case ("GET", "/status"):
-            let mgr = laramgr.shared
+            let snap = mgrSnapshot()
             return .json(200, "OK", [
-                "dsready": mgr.dsready,
-                "vfsready": mgr.vfsready,
-                "sbxready": mgr.sbxready,
-                "rcready": mgr.rcready,
-                "hasOffsets": mgr.hasOffsets,
+                "dsready": snap.dsready,
+                "vfsready": snap.vfsready,
+                "sbxready": snap.sbxready,
+                "rcready": snap.rcready,
+                "hasOffsets": snap.hasOffsets,
                 "port": USBDebugServer.configuredPort(),
                 "lan": USBDebugServer.allowLAN(),
                 "vfs_isready": vfs_isready(),
@@ -384,6 +562,8 @@ final class USBDebugServer: ObservableObject {
                 "rcDaemonAlive": rcSession(process: "remotemanagementd") != nil,
                 "daemon": LaraDaemon.shared.status(),
                 "uiAutomation": lara_automation_is_available(),
+                "uiAutomationStatus": automationStatusObject(),
+                "uiSession": UIAutomationSessionManager.shared.statusObject(),
             ])
 
         case ("GET", "/danger"):
@@ -395,6 +575,11 @@ final class USBDebugServer: ObservableObject {
                     "1. Call any mutating endpoint WITHOUT ?confirm=1 to receive a 409 preview with danger warning, SHA-256 digest, and short-lived confirmToken.",
                     "2. Re-read/diff the target and verify the warning and digest.",
                     "3. Repeat the EXACT same request with ?confirm=1 and header X-Lara-Confirm-Token: <token> within 120 seconds.",
+                ],
+                "rpcPolicy": [
+                    "POST /v1/rpc is not covered by the HTTP preview-token flow.",
+                    "daemon.enable and daemon.disable require 'Allow Dangerous Writes'.",
+                    "ui.* and app.* methods require 'Allow UI Automation RPC' plus an active ui.session (ui.session.begin); each accepted call needs sessionId and refreshes the lease.",
                 ],
                 "endpoints": [
                     ["method": "PUT", "path": "/file", "danger": "CRITICAL",
@@ -419,8 +604,16 @@ final class USBDebugServer: ObservableObject {
             ])
 
         case ("GET", "/logs"):
-            let n = Int(query["lines"] ?? "200") ?? 200
-            let all = globallogger.logs
+            let n: Int
+            if let rawLines = query["lines"] {
+                guard let parsed = Int(rawLines), parsed >= 0, parsed <= USBDebugServer.maxLogLines else {
+                    return .text(400, "Bad Request", "lines must be an integer 0...\(USBDebugServer.maxLogLines)")
+                }
+                n = parsed
+            } else {
+                n = 200
+            }
+            let all = logSnapshot()
             let tail = Array(all.suffix(max(0, min(n, all.count))))
             return .text(200, "OK", tail.joined(separator: "\n") + "\n")
 
@@ -681,11 +874,22 @@ final class USBDebugServer: ObservableObject {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    private func redactedTarget(_ target: String) -> String {
+        guard let comps = URLComponents(string: target), let queryItems = comps.queryItems, !queryItems.isEmpty else {
+            return target
+        }
+        let redacted = queryItems.map { item in
+            "\(item.name)=<redacted>"
+        }.joined(separator: "&")
+        return (comps.path.isEmpty ? "/" : comps.path) + "?" + redacted
+    }
+
     private func prepareConfirmation(_ req: Request, level: String, warning: String) -> Response {
         let digest = requestDigest(req)
-        var bytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let confirmToken = bytes.map { String(format: "%02x", $0) }.joined()
+        guard let confirmToken = USBDebugServer.randomHex(16) else {
+            print("[usbdebug] SecRandomCopyBytes failed; refusing to create confirmation token")
+            return .text(500, "Internal Server Error", "Could not generate a confirmation token; nothing was executed.")
+        }
         confirmLock.lock()
         let now = Date()
         pendingConfirms = pendingConfirms.filter { $0.value.expires > now }
@@ -693,7 +897,8 @@ final class USBDebugServer: ObservableObject {
             token: confirmToken, digest: digest, danger: level, warning: warning,
             expires: now.addingTimeInterval(USBDebugServer.confirmTTL))
         confirmLock.unlock()
-        print("[usbdebug] PREVIEW ONLY (\(level)) \(req.method) \(req.target) digest=\(digest)")
+        // Query values can contain plist values or sensitive paths; log only names + digest.
+        print("[usbdebug] PREVIEW ONLY (\(level)) \(req.method) \(redactedTarget(req.target)) digest=\(digest)")
         return .json(409, "Confirmation Required", [
             "requiresConfirmation": true,
             "danger": level,
@@ -791,9 +996,7 @@ final class USBDebugServer: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let name = (path as NSString).lastPathComponent
         let ms = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
-        var rnd = [UInt8](repeating: 0, count: 4)
-        _ = SecRandomCopyBytes(kSecRandomDefault, rnd.count, &rnd)
-        let suffix = rnd.map { String(format: "%02x", $0) }.joined()
+        let suffix = USBDebugServer.randomHex(4) ?? UUID().uuidString.prefix(8)
         let dest = dir.appendingPathComponent("\(ms)_\(suffix)_\(name)")
         do {
             try original.write(to: dest)
@@ -1092,7 +1295,7 @@ final class USBDebugServer: ObservableObject {
     }
 
     private func diagResponse() -> Response {
-        let mgr = laramgr.shared
+        let snap = mgrSnapshot()
         var u = utsname()
         uname(&u)
         let machine = withUnsafePointer(to: u.machine) { p in
@@ -1109,10 +1312,10 @@ final class USBDebugServer: ObservableObject {
             "os": ProcessInfo.processInfo.operatingSystemVersionString,
             "machine": machine,
             "uptimeSeconds": Int(ProcessInfo.processInfo.systemUptime),
-            "dsready": mgr.dsready,
-            "vfsready": mgr.vfsready,
-            "sbxready": mgr.sbxready,
-            "rcready": mgr.rcready,
+            "dsready": snap.dsready,
+            "vfsready": snap.vfsready,
+            "sbxready": snap.sbxready,
+            "rcready": snap.rcready,
             "vfsIsready": vfs_isready(),
             "rcDaemonProcess": daemonName.isEmpty ? NSNull() : daemonName,
             "rcDaemonAlive": daemonProc?.isTargetAlive ?? false,
@@ -1177,7 +1380,7 @@ final class USBDebugServer: ObservableObject {
 
     private func rcSession(process: String) -> RemoteCall? {
         if process == "SpringBoard" {
-            guard let p = laramgr.shared.sbProc, p.isTargetAlive, !p.isBroken else { return nil }
+            guard let p = mgrSnapshot().sbProc, p.isTargetAlive, !p.isBroken else { return nil }
             return p
         }
         rcSessionLock.lock()
@@ -1538,19 +1741,31 @@ private func usbParseArgs(_ json: String) -> [UInt64]? {
 }
 
 extension USBDebugServer {
+    private func automationStatusObject() -> [String: Any] {
+        let raw = lara_automation_status_json()
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ["available": false, "authorized": false, "symbolsLoaded": false,
+                    "error": "automation status unavailable"]
+        }
+        return obj
+    }
+
     private func v1StatusObject() -> [String: Any] {
-        let mgr = laramgr.shared
+        let snap = mgrSnapshot()
+        let status = automationStatusObject()
         return [
             "apiVersion": "1.0",
             "time": ISO8601DateFormatter().string(from: Date()),
             "device": deviceStateObject(),
             "daemon": LaraDaemon.shared.status(),
+            "uiSession": UIAutomationSessionManager.shared.statusObject(),
             "exploit": [
-                "dsready": mgr.dsready,
-                "vfsready": mgr.vfsready,
-                "sbxready": mgr.sbxready,
-                "rcready": mgr.rcready,
-                "hasOffsets": mgr.hasOffsets,
+                "dsready": snap.dsready,
+                "vfsready": snap.vfsready,
+                "sbxready": snap.sbxready,
+                "rcready": snap.rcready,
+                "hasOffsets": snap.hasOffsets,
             ],
             "transport": [
                 "port": Int(USBDebugServer.configuredPort()),
@@ -1559,46 +1774,109 @@ extension USBDebugServer {
                 "uiAutomationEnabled": LaraDaemon.isUIAutomationEnabled,
             ],
             "capabilities": [
-                "touchInjection": lara_automation_is_available(),
-                "appControl": true,
+                "touchInjection": status["available"] as? Bool ?? false,
+                "keyboardInjection": status["keyboardAvailable"] as? Bool ?? false,
+                "hidLoaded": status["symbolsLoaded"] as? Bool ?? false,
+                "hidAuthorized": status["authorized"] as? Bool ?? false,
+                "appControl": status["appControlAvailable"] as? Bool ?? false,
+                "appOpenURL": status["openURLSupported"] as? Bool ?? false,
                 "clipboard": true,
+                "clipboardRead": true,
+                "uiSession": true,
             ],
+            "uiAutomation": status,
         ]
     }
 
     private func v1CapabilitiesObject() -> [String: Any] {
         let methods: [[String: Any]] = [
-            ["name": "system.status", "mutating": false, "params": []],
-            ["name": "system.capabilities", "mutating": false, "params": []],
-            ["name": "system.logs", "mutating": false, "params": ["lines"]],
-            ["name": "daemon.status", "mutating": false, "params": []],
-            ["name": "daemon.enable", "mutating": true, "params": []],
-            ["name": "daemon.disable", "mutating": true, "params": []],
-            ["name": "device.state", "mutating": false, "params": []],
-            ["name": "ui.capabilities", "mutating": false, "params": []],
-            ["name": "ui.tap", "mutating": true, "params": ["x", "y"]],
-            ["name": "ui.longPress", "mutating": true, "params": ["x", "y", "duration"]],
-            ["name": "ui.swipe", "mutating": true, "params": ["x1", "y1", "x2", "y2", "duration"]],
-            ["name": "ui.typeText", "mutating": true, "params": ["text"]],
-            ["name": "ui.pressHome", "mutating": true, "params": []],
-            ["name": "ui.setClipboard", "mutating": true, "params": ["text"]],
-            ["name": "ui.getClipboard", "mutating": false, "params": []],
-            ["name": "app.launch", "mutating": true, "params": ["bundleId"]],
-            ["name": "app.openURL", "mutating": true, "params": ["url"]],
+            ["name": "system.status", "mutating": false, "requiresUIAutomation": false,
+             "requiresSession": false, "requiresDangerousWrites": false, "params": []],
+            ["name": "system.capabilities", "mutating": false, "requiresUIAutomation": false,
+             "requiresSession": false, "requiresDangerousWrites": false, "params": []],
+            ["name": "system.logs", "mutating": false, "requiresUIAutomation": false,
+             "requiresSession": false, "requiresDangerousWrites": false, "params": ["lines"]],
+            ["name": "device.state", "mutating": false, "requiresUIAutomation": false,
+             "requiresSession": false, "requiresDangerousWrites": false, "params": []],
+            ["name": "daemon.status", "mutating": false, "requiresUIAutomation": false,
+             "requiresSession": false, "requiresDangerousWrites": false, "params": []],
+            ["name": "daemon.enable", "mutating": true, "requiresUIAutomation": false,
+             "requiresSession": false, "requiresDangerousWrites": true, "params": []],
+            ["name": "daemon.disable", "mutating": true, "requiresUIAutomation": false,
+             "requiresSession": false, "requiresDangerousWrites": true, "params": []],
+            ["name": "ui.capabilities", "mutating": false, "requiresUIAutomation": false,
+             "requiresSession": false, "requiresDangerousWrites": false, "params": []],
+            ["name": "ui.session.begin", "mutating": true, "requiresUIAutomation": true,
+             "requiresSession": false, "requiresDangerousWrites": false, "params": ["ttlSeconds"]],
+            ["name": "ui.session.end", "mutating": true, "requiresUIAutomation": false,
+             "requiresSession": false, "requiresDangerousWrites": false, "params": ["sessionId"]],
+            ["name": "ui.session.status", "mutating": false, "requiresUIAutomation": false,
+             "requiresSession": false, "requiresDangerousWrites": false, "params": []],
+            ["name": "ui.tap", "mutating": true, "requiresUIAutomation": true,
+             "requiresSession": true, "requiresDangerousWrites": false, "params": ["x", "y", "sessionId"]],
+            ["name": "ui.longPress", "mutating": true, "requiresUIAutomation": true,
+             "requiresSession": true, "requiresDangerousWrites": false,
+             "params": ["x", "y", "duration", "sessionId"]],
+            ["name": "ui.swipe", "mutating": true, "requiresUIAutomation": true,
+             "requiresSession": true, "requiresDangerousWrites": false,
+             "params": ["x1", "y1", "x2", "y2", "duration", "sessionId"]],
+            ["name": "ui.typeText", "mutating": true, "requiresUIAutomation": true,
+             "requiresSession": true, "requiresDangerousWrites": false,
+             "params": ["text", "sessionId"]],
+            ["name": "ui.pressHome", "mutating": true, "requiresUIAutomation": true,
+             "requiresSession": true, "requiresDangerousWrites": false, "params": ["sessionId"]],
+            ["name": "ui.setClipboard", "mutating": true, "requiresUIAutomation": true,
+             "requiresSession": true, "requiresDangerousWrites": false,
+             "params": ["text", "sessionId"]],
+            ["name": "ui.getClipboard", "mutating": false, "requiresUIAutomation": true,
+             "requiresSession": true, "requiresDangerousWrites": false, "params": ["sessionId"]],
+            ["name": "app.launch", "mutating": true, "requiresUIAutomation": true,
+             "requiresSession": true, "requiresDangerousWrites": false,
+             "params": ["bundleId", "sessionId"]],
+            ["name": "app.openURL", "mutating": true, "requiresUIAutomation": true,
+             "requiresSession": true, "requiresDangerousWrites": false,
+             "params": ["url", "sessionId"]],
         ]
         return [
             "apiVersion": "1.0",
-            "transport": ["http": "/v1/rpc", "authHeader": "X-Lara-Token"],
+            "transport": ["http": "/v1/rpc", "authHeader": "X-Lara-Token",
+                          "maxBodyBytes": USBDebugServer.maxRPCBodyBytes],
             "methods": methods,
-            "notes": "Coordinates are screen points. UI/app methods require daemon UI Automation toggle.",
+            "uiSession": [
+                "requiredForUIAndAppMethods": true,
+                "defaultTtlSeconds": UIAutomationSessionManager.defaultTTL,
+                "minTtlSeconds": UIAutomationSessionManager.minTTL,
+                "maxTtlSeconds": UIAutomationSessionManager.maxTTL,
+                "refreshedOnAcceptedRequest": true,
+                "screenAwakeKeys": ["SBDisableIdleSleep", "SBDisableAutoDim"],
+            ],
+            "errorCodes": [
+                "-32700": "parse error",
+                "-32600": "invalid request",
+                "-32601": "method not found",
+                "-32602": "invalid params",
+                "-32603": "internal error",
+                "-32001": "permission denied (UI automation or dangerous writes toggle off)",
+                "-32002": "provider unavailable / action failed",
+                "-32003": "UI session missing, expired, or invalid",
+            ],
+            "notes": "Coordinates are screen points in the current orientation and are converted to fixed-portrait digitizer space. UI/app methods require the UI Automation toggle plus an active UI session (ui.session.begin) and sessionId/session on each call. ui.getClipboard also requires a session. daemon.enable/disable require Allow Dangerous Writes. HID injection additionally requires the com.apple.private.hid.client.event-dispatch entitlement; check ui.capabilities/uiAutomationStatus for actual availability.",
         ]
+    }
+
+    private func foregroundWindowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let active = scenes.first(where: { $0.activationState == .foregroundActive }) { return active }
+        if let inactive = scenes.first(where: { $0.activationState == .foregroundInactive }) { return inactive }
+        return scenes.first(where: { $0.activationState == .background }) ?? scenes.first
     }
 
     private func deviceStateObject() -> [String: Any] {
         let read: () -> [String: Any] = {
             let device = UIDevice.current
-            let screen = UIScreen.main
-            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            let scene = self.foregroundWindowScene()
+            let screen = scene?.screen ?? UIScreen.main
+            let fixed = screen.fixedCoordinateSpace.bounds
             var out: [String: Any] = [
                 "model": device.model,
                 "name": device.name,
@@ -1606,6 +1884,8 @@ extension USBDebugServer {
                 "systemVersion": device.systemVersion,
                 "screenWidth": Double(screen.bounds.width),
                 "screenHeight": Double(screen.bounds.height),
+                "fixedScreenWidth": Double(fixed.width),
+                "fixedScreenHeight": Double(fixed.height),
                 "screenScale": Double(screen.scale),
                 "brightness": Double(screen.brightness),
                 "appState": self.appStateString(UIApplication.shared.applicationState),
@@ -1620,8 +1900,7 @@ extension USBDebugServer {
             device.isBatteryMonitoringEnabled = wasMonitoring
             return out
         }
-        if Thread.isMainThread { return read() }
-        return DispatchQueue.main.sync(execute: read)
+        return mainSync(read)
     }
 
     private func appStateString(_ state: UIApplication.State) -> String {
@@ -1653,138 +1932,533 @@ extension USBDebugServer {
         }
     }
 
-    private func rpcResponse(id: Any, result: Any) -> Response {
-        .json(200, "OK", ["jsonrpc": "2.0", "id": id, "result": result])
+    private enum RPCParamResult<T> {
+        case success(T)
+        case failure(String)
     }
 
-    private func rpcError(id: Any, code: Int, message: String, data: Any? = nil) -> Response {
+    private enum RPCSessionParamResult {
+        case success(String?)
+        case failure(Int, String)
+    }
+
+    private func rpcSuccessObject(id: Any, result: Any) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "result": result]
+    }
+
+    private func rpcErrorObject(id: Any, code: Int, message: String, data: Any? = nil) -> [String: Any] {
         var err: [String: Any] = ["code": code, "message": message]
         if let data { err["data"] = data }
-        return .json(200, "OK", ["jsonrpc": "2.0", "id": id, "error": err])
+        return ["jsonrpc": "2.0", "id": id, "error": err]
     }
 
-    private func rpcDouble(_ params: [String: Any], _ key: String) -> Double? {
-        if let n = params[key] as? NSNumber { return n.doubleValue }
-        if let d = params[key] as? Double { return d }
-        return nil
+    private func rpcNumberParam(_ params: [String: Any], _ key: String) -> RPCParamResult<Double?> {
+        guard let raw = params[key] else { return .success(nil) }
+        if raw is NSNull { return .failure("\(key) must be a finite number") }
+        guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else {
+            return .failure("\(key) must be a finite number")
+        }
+        let value = n.doubleValue
+        guard value.isFinite else { return .failure("\(key) must be a finite number") }
+        return .success(value)
     }
 
-    private func rpcString(_ params: [String: Any], _ key: String) -> String? {
-        params[key] as? String
+    private func rpcRequiredNumber(_ params: [String: Any], _ key: String) -> RPCParamResult<Double> {
+        switch rpcNumberParam(params, key) {
+        case .failure(let message): return .failure(message)
+        case .success(let value):
+            if let value { return .success(value) }
+            return .failure("\(key) is required")
+        }
+    }
+
+    private func rpcStringParam(_ params: [String: Any], _ key: String, maxBytes: Int? = nil) -> RPCParamResult<String> {
+        guard let raw = params[key] else { return .failure("\(key) is required") }
+        if raw is NSNull { return .failure("\(key) must be a string") }
+        guard let value = raw as? String else { return .failure("\(key) must be a string") }
+        if let maxBytes, value.utf8.count > maxBytes {
+            return .failure("\(key) exceeds \(maxBytes) byte limit")
+        }
+        return .success(value)
+    }
+
+    private func rpcOptionalStringParam(_ params: [String: Any], _ key: String, maxBytes: Int? = nil) -> RPCParamResult<String?> {
+        guard let raw = params[key] else { return .success(nil) }
+        if raw is NSNull { return .failure("\(key) must be a string") }
+        guard let value = raw as? String else { return .failure("\(key) must be a string") }
+        if let maxBytes, value.utf8.count > maxBytes {
+            return .failure("\(key) exceeds \(maxBytes) byte limit")
+        }
+        return .success(value)
+    }
+
+    private func rpcSessionParam(_ params: [String: Any], required: Bool) -> RPCSessionParamResult {
+        let raw = params["sessionId"] ?? params["session"]
+        guard let raw, !(raw is NSNull) else {
+            if required {
+                return .failure((-32003, "UI session required; call ui.session.begin and pass sessionId"))
+            }
+            return .success(nil)
+        }
+        guard let value = raw as? String else {
+            return .failure((-32602, "sessionId must be a non-empty string"))
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            if required {
+                return .failure((-32003, "UI session required; call ui.session.begin and pass sessionId"))
+            }
+            return .failure((-32602, "sessionId must be a non-empty string"))
+        }
+        return .success(trimmed)
     }
 
     private func automationAllowed() -> Bool {
         LaraDaemon.isUIAutomationEnabled
     }
 
-    private func handleV1RPC(_ req: Request) -> Response {
-        let idNull = NSNull()
-        guard let raw = try? JSONSerialization.jsonObject(with: req.body),
-              let obj = raw as? [String: Any] else {
-            return rpcError(id: idNull, code: -32700, message: "Parse error: body must be a JSON object")
+    private func geometryForStatus(_ status: [String: Any]) -> (valid: Bool, width: Double, height: Double) {
+        guard let geo = status["geometry"] as? [String: Any],
+              (geo["valid"] as? Bool) == true,
+              let width = (geo["screenWidth"] as? NSNumber)?.doubleValue,
+              let height = (geo["screenHeight"] as? NSNumber)?.doubleValue,
+              width > 0, height > 0 else {
+            return (false, 0, 0)
         }
-        let id = obj["id"] ?? idNull
-        guard let method = obj["method"] as? String, !method.isEmpty else {
-            return rpcError(id: id, code: -32600, message: "Invalid Request: missing method")
-        }
-        let params = obj["params"] as? [String: Any] ?? [:]
+        return (true, width, height)
+    }
 
+    private func pointInBounds(_ x: Double, _ y: Double, _ geo: (valid: Bool, width: Double, height: Double)) -> Bool {
+        geo.valid && x >= 0 && x <= geo.width && y >= 0 && y <= geo.height
+    }
+
+    private func touchProviderError(_ status: [String: Any]) -> String {
+        let checked = status["entitlementChecked"] as? Bool ?? false
+        let authorized = status["authorized"] as? Bool ?? false
+        if !checked {
+            return "UI input unavailable: could not verify com.apple.private.hid.client.event-dispatch entitlement"
+        }
+        if !authorized {
+            return "UI input unavailable: missing com.apple.private.hid.client.event-dispatch entitlement"
+        }
+        return "UI input provider unavailable (HID symbols or client missing)"
+    }
+
+    private func handleV1RPC(_ req: Request) -> Response {
+        if req.body.count > USBDebugServer.maxRPCBodyBytes {
+            let error = rpcErrorObject(id: NSNull(), code: -32600,
+                                       message: "Request too large (max \(USBDebugServer.maxRPCBodyBytes) bytes)")
+            return .json(413, "Payload Too Large", error)
+        }
+        guard let raw = try? JSONSerialization.jsonObject(with: req.body, options: [.fragmentsAllowed]) else {
+            return .json(200, "OK", rpcErrorObject(id: NSNull(), code: -32700, message: "Parse error: invalid JSON"))
+        }
+        if let batch = raw as? [Any] {
+            if batch.isEmpty {
+                return .json(200, "OK", rpcErrorObject(id: NSNull(), code: -32600,
+                                                       message: "Invalid Request: empty batch"))
+            }
+            if batch.count > 32 {
+                return .json(200, "OK", rpcErrorObject(id: NSNull(), code: -32600,
+                                                       message: "Invalid Request: batch limit is 32"))
+            }
+            var responses: [[String: Any]] = []
+            for item in batch {
+                if let obj = item as? [String: Any] {
+                    if let response = rpcHandleRequestObject(obj) {
+                        responses.append(response)
+                    }
+                } else {
+                    responses.append(rpcErrorObject(id: NSNull(), code: -32600,
+                                                    message: "Invalid Request: batch entry must be an object"))
+                }
+            }
+            if responses.isEmpty {
+                return Response(status: 204, reason: "No Content", contentType: "application/json", body: Data())
+            }
+            return .json(200, "OK", responses)
+        }
+        guard let obj = raw as? [String: Any] else {
+            return .json(200, "OK", rpcErrorObject(id: NSNull(), code: -32600,
+                                                   message: "Invalid Request: body must be a JSON object or batch array"))
+        }
+        if let response = rpcHandleRequestObject(obj) {
+            return .json(200, "OK", response)
+        }
+        return Response(status: 204, reason: "No Content", contentType: "application/json", body: Data())
+    }
+
+    private func rpcHandleRequestObject(_ obj: [String: Any]) -> [String: Any]? {
+        let idPresent = obj["id"] != nil
+        var responseId: Any = NSNull()
+        if let rawId = obj["id"] {
+            if rawId is NSNull {
+                responseId = NSNull()
+            } else if let stringId = rawId as? String {
+                responseId = stringId
+            } else if let numberId = rawId as? NSNumber, CFGetTypeID(numberId) != CFBooleanGetTypeID() {
+                responseId = numberId
+            } else {
+                return rpcErrorObject(id: NSNull(), code: -32600,
+                                      message: "Invalid Request: id must be string, number, or null")
+            }
+        }
+        guard let jsonrpc = obj["jsonrpc"] as? String, jsonrpc == "2.0" else {
+            return rpcErrorObject(id: responseId, code: -32600,
+                                  message: "Invalid Request: jsonrpc must be \"2.0\"")
+        }
+        guard let method = obj["method"] as? String, !method.isEmpty else {
+            return rpcErrorObject(id: responseId, code: -32600,
+                                  message: "Invalid Request: missing method")
+        }
+        var params: [String: Any] = [:]
+        if let rawParams = obj["params"] {
+            guard let objectParams = rawParams as? [String: Any] else {
+                if !idPresent { return nil }
+                return rpcErrorObject(id: responseId, code: -32602,
+                                      message: "Invalid params: params must be an object")
+            }
+            params = objectParams
+        }
+        let response = rpcExecute(method: method, params: params, id: responseId)
+        return idPresent ? response : nil
+    }
+
+    private func rpcExecute(method: String, params: [String: Any], id: Any) -> [String: Any] {
         switch method {
         case "system.status":
-            return rpcResponse(id: id, result: v1StatusObject())
+            return rpcSuccessObject(id: id, result: v1StatusObject())
         case "system.capabilities":
-            return rpcResponse(id: id, result: v1CapabilitiesObject())
+            return rpcSuccessObject(id: id, result: v1CapabilitiesObject())
         case "system.logs":
-            let n = Int(rpcDouble(params, "lines") ?? 100)
-            let logs = globallogger.logs
+            let requested: Double
+            switch rpcNumberParam(params, "lines") {
+            case .failure(let message):
+                return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value):
+                if let value {
+                    guard value >= 0, value <= Double(USBDebugServer.maxLogLines),
+                          value.rounded(.towardZero) == value else {
+                        return rpcErrorObject(id: id, code: -32602,
+                                              message: "lines must be an integer 0...\(USBDebugServer.maxLogLines)")
+                    }
+                    requested = value
+                } else {
+                    requested = 100
+                }
+            }
+            let n = Int(requested)
+            let logs = logSnapshot()
             let tail = Array(logs.suffix(max(0, min(n, logs.count))))
-            return rpcResponse(id: id, result: ["lines": tail])
+            return rpcSuccessObject(id: id, result: ["lines": tail, "count": tail.count])
         case "daemon.status":
-            return rpcResponse(id: id, result: LaraDaemon.shared.status())
-        case "daemon.enable":
-            LaraDaemon.shared.setEnabled(true)
-            return rpcResponse(id: id, result: LaraDaemon.shared.status())
-        case "daemon.disable":
-            LaraDaemon.shared.setEnabled(false)
-            return rpcResponse(id: id, result: LaraDaemon.shared.status())
+            return rpcSuccessObject(id: id, result: LaraDaemon.shared.status())
+        case "daemon.enable", "daemon.disable":
+            guard USBDebugServer.mutationsAllowed() else {
+                return rpcErrorObject(id: id, code: -32001,
+                    message: "Dangerous writes are disabled; enable Allow Dangerous Writes in Settings → USB / Remote Debug first")
+            }
+            LaraDaemon.shared.setEnabled(method == "daemon.enable")
+            return rpcSuccessObject(id: id, result: LaraDaemon.shared.status())
         case "device.state":
-            return rpcResponse(id: id, result: deviceStateObject())
+            return rpcSuccessObject(id: id, result: deviceStateObject())
         case "ui.capabilities":
-            return rpcResponse(id: id, result: [
-                "available": lara_automation_is_available(),
-                "enabled": automationAllowed(),
-                "coordinateSpace": "screenPoints",
-            ])
+            var out = automationStatusObject()
+            out["enabled"] = automationAllowed()
+            out["sessionRequired"] = true
+            out["coordinateSpace"] = "screenPointsConvertedToFixedPortrait"
+            out["session"] = UIAutomationSessionManager.shared.statusObject()
+            return rpcSuccessObject(id: id, result: out)
+        case "ui.session.begin":
+            guard automationAllowed() else {
+                return rpcErrorObject(id: id, code: -32001,
+                    message: "UI automation is disabled; enable Daemon UI Automation in lara settings")
+            }
+            let ttl: Double
+            switch rpcNumberParam(params, "ttlSeconds") {
+            case .failure(let message):
+                return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value):
+                if let value {
+                    guard value >= UIAutomationSessionManager.minTTL,
+                          value <= UIAutomationSessionManager.maxTTL else {
+                        return rpcErrorObject(id: id, code: -32602,
+                            message: "ttlSeconds must be between \(Int(UIAutomationSessionManager.minTTL)) and \(Int(UIAutomationSessionManager.maxTTL))")
+                    }
+                    ttl = value
+                } else {
+                    ttl = UIAutomationSessionManager.defaultTTL
+                }
+            }
+            switch UIAutomationSessionManager.shared.begin(ttlSeconds: ttl) {
+            case .success(let result):
+                return rpcSuccessObject(id: id, result: [
+                    "sessionId": result.sessionId,
+                    "expiresAt": ISO8601DateFormatter().string(from: result.expiresAt),
+                    "lastActivityAt": ISO8601DateFormatter().string(from: result.lastActivityAt),
+                    "ttlSeconds": result.ttlSeconds,
+                    "screenPower": [
+                        "applied": result.screenPowerApplied,
+                        "error": result.screenPowerError.map { $0 as Any } ?? NSNull(),
+                    ] as [String: Any],
+                ])
+            case .failure(.invalidTTL):
+                return rpcErrorObject(id: id, code: -32602, message: "Invalid ttlSeconds")
+            case .failure(.randomFailure):
+                return rpcErrorObject(id: id, code: -32603, message: "Could not generate session id")
+            case .failure(.invalidSession):
+                return rpcErrorObject(id: id, code: -32003, message: "Invalid UI session")
+            }
+        case "ui.session.end":
+            let sessionId: String?
+            switch rpcOptionalStringParam(params, "sessionId") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): sessionId = value
+            }
+            var chosen = sessionId
+            if chosen == nil {
+                switch rpcOptionalStringParam(params, "session") {
+                case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+                case .success(let value): chosen = value
+                }
+            }
+            switch UIAutomationSessionManager.shared.end(sessionId: chosen) {
+            case .success(let ended):
+                return rpcSuccessObject(id: id, result: [
+                    "ended": ended,
+                    "session": UIAutomationSessionManager.shared.statusObject(),
+                ])
+            case .failure(.invalidSession):
+                return rpcErrorObject(id: id, code: -32003, message: "UI session is invalid or does not match the active session")
+            case .failure(.invalidTTL):
+                return rpcErrorObject(id: id, code: -32603, message: "Unexpected session error")
+            case .failure(.randomFailure):
+                return rpcErrorObject(id: id, code: -32603, message: "Unexpected session error")
+            }
+        case "ui.session.status":
+            return rpcSuccessObject(id: id, result: UIAutomationSessionManager.shared.statusObject())
         case "ui.tap", "ui.longPress", "ui.swipe", "ui.typeText", "ui.pressHome",
              "ui.setClipboard", "ui.getClipboard", "app.launch", "app.openURL":
             guard automationAllowed() else {
-                return rpcError(id: id, code: -32001, message: "UI automation is disabled; enable Daemon UI Automation in lara settings")
+                return rpcErrorObject(id: id, code: -32001,
+                    message: "UI automation is disabled; enable Daemon UI Automation in lara settings")
             }
-            switch method {
-            case "ui.tap":
-                guard let x = rpcDouble(params, "x"), let y = rpcDouble(params, "y") else {
-                    return rpcError(id: id, code: -32602, message: "ui.tap requires numeric x and y")
+            let sessionId: String
+            switch rpcSessionParam(params, required: true) {
+            case .failure(let code, let message):
+                return rpcErrorObject(id: id, code: code, message: message)
+            case .success(let value):
+                guard let value else {
+                    return rpcErrorObject(id: id, code: -32003,
+                                          message: "UI session required; call ui.session.begin")
                 }
-                let ok = lara_automation_tap(x, y)
-                return ok ? rpcResponse(id: id, result: ["performed": true])
-                          : rpcError(id: id, code: -32002, message: "UI input provider unavailable")
-            case "ui.longPress":
-                guard let x = rpcDouble(params, "x"), let y = rpcDouble(params, "y") else {
-                    return rpcError(id: id, code: -32602, message: "ui.longPress requires numeric x and y")
-                }
-                let duration = rpcDouble(params, "duration") ?? 0.8
-                let ok = lara_automation_long_press(x, y, duration)
-                return ok ? rpcResponse(id: id, result: ["performed": true])
-                          : rpcError(id: id, code: -32002, message: "UI input provider unavailable")
-            case "ui.swipe":
-                guard let x1 = rpcDouble(params, "x1"), let y1 = rpcDouble(params, "y1"),
-                      let x2 = rpcDouble(params, "x2"), let y2 = rpcDouble(params, "y2") else {
-                    return rpcError(id: id, code: -32602, message: "ui.swipe requires numeric x1,y1,x2,y2")
-                }
-                let duration = rpcDouble(params, "duration") ?? 0.35
-                let ok = lara_automation_swipe(x1, y1, x2, y2, duration)
-                return ok ? rpcResponse(id: id, result: ["performed": true])
-                          : rpcError(id: id, code: -32002, message: "UI input provider unavailable")
-            case "ui.typeText":
-                guard let text = rpcString(params, "text") else {
-                    return rpcError(id: id, code: -32602, message: "ui.typeText requires string text")
-                }
-                let ok = text.withCString { lara_automation_type_text($0) }
-                return ok ? rpcResponse(id: id, result: ["performed": true])
-                          : rpcError(id: id, code: -32002, message: "UI input provider unavailable")
-            case "ui.pressHome":
-                let ok = lara_automation_press_home()
-                return ok ? rpcResponse(id: id, result: ["performed": true])
-                          : rpcError(id: id, code: -32002, message: "UI input provider unavailable")
-            case "ui.setClipboard":
-                guard let text = rpcString(params, "text") else {
-                    return rpcError(id: id, code: -32602, message: "ui.setClipboard requires string text")
-                }
-                let ok = text.withCString { lara_automation_set_clipboard($0) }
-                return rpcResponse(id: id, result: ["ok": ok])
-            case "ui.getClipboard":
-                return rpcResponse(id: id, result: ["text": lara_automation_get_clipboard() ?? ""])
-            case "app.launch":
-                guard let bundle = rpcString(params, "bundleId"), !bundle.isEmpty else {
-                    return rpcError(id: id, code: -32602, message: "app.launch requires non-empty bundleId")
-                }
-                let ok = bundle.withCString { lara_automation_open_app($0) }
-                return ok ? rpcResponse(id: id, result: ["launched": true])
-                          : rpcError(id: id, code: -32002, message: "Could not launch app")
-            case "app.openURL":
-                guard let url = rpcString(params, "url"), !url.isEmpty else {
-                    return rpcError(id: id, code: -32602, message: "app.openURL requires non-empty url")
-                }
-                let ok = url.withCString { lara_automation_open_url($0) }
-                return ok ? rpcResponse(id: id, result: ["opened": true])
-                          : rpcError(id: id, code: -32002, message: "Could not open URL")
-            default:
-                break
+                sessionId = value
             }
-            return rpcError(id: id, code: -32601, message: "Unknown UI/app method")
+            return rpcExecuteUIMethod(method: method, params: params, id: id, sessionId: sessionId)
         default:
-            return rpcError(id: id, code: -32601, message: "Method not found: \(method)")
+            return rpcErrorObject(id: id, code: -32601, message: "Method not found: \(method)")
         }
+    }
+
+    private func rpcExecuteUIMethod(method: String, params: [String: Any], id: Any, sessionId: String) -> [String: Any] {
+        guard UIAutomationSessionManager.shared.isSessionValid(sessionId: sessionId) else {
+            return rpcErrorObject(id: id, code: -32003,
+                                  message: "UI session is missing, expired, or invalid; call ui.session.begin")
+        }
+        let status = automationStatusObject()
+        let geo = geometryForStatus(status)
+        let maxTextBytes = 65_536
+        let maxClipboardBytes = 262_144
+
+        // Validate all parameters before refreshing the session lease so invalid
+        // requests do not keep an idle session alive.
+        switch method {
+        case "ui.tap":
+            let x: Double, y: Double
+            switch rpcRequiredNumber(params, "x") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): x = value
+            }
+            switch rpcRequiredNumber(params, "y") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): y = value
+            }
+            guard let providerError = touchProviderError(status, id: id, requireKeyboard: false) {
+                return providerError
+            }
+            guard geo.valid else {
+                return rpcErrorObject(id: id, code: -32002, message: "Screen geometry unavailable")
+            }
+            guard pointInBounds(x, y, geo) else {
+                return rpcErrorObject(id: id, code: -32602, message: "Coordinates out of screen bounds")
+            }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            let ok = lara_automation_tap(x, y)
+            return ok ? rpcSuccessObject(id: id, result: ["performed": true])
+                      : rpcErrorObject(id: id, code: -32002, message: "UI input provider unavailable")
+        case "ui.longPress":
+            let x: Double, y: Double, duration: Double
+            switch rpcRequiredNumber(params, "x") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): x = value
+            }
+            switch rpcRequiredNumber(params, "y") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): y = value
+            }
+            switch rpcNumberParam(params, "duration") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value):
+                duration = value ?? 0.8
+                guard duration >= 0.15, duration <= 5.0 else {
+                    return rpcErrorObject(id: id, code: -32602, message: "duration must be between 0.15 and 5.0 seconds")
+                }
+            }
+            guard let providerError = touchProviderError(status, id: id, requireKeyboard: false) {
+                return providerError
+            }
+            guard geo.valid else {
+                return rpcErrorObject(id: id, code: -32002, message: "Screen geometry unavailable")
+            }
+            guard pointInBounds(x, y, geo) else {
+                return rpcErrorObject(id: id, code: -32602, message: "Coordinates out of screen bounds")
+            }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            let ok = lara_automation_long_press(x, y, duration)
+            return ok ? rpcSuccessObject(id: id, result: ["performed": true])
+                      : rpcErrorObject(id: id, code: -32002, message: "UI input provider unavailable")
+        case "ui.swipe":
+            let x1: Double, y1: Double, x2: Double, y2: Double, duration: Double
+            switch rpcRequiredNumber(params, "x1") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): x1 = value
+            }
+            switch rpcRequiredNumber(params, "y1") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): y1 = value
+            }
+            switch rpcRequiredNumber(params, "x2") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): x2 = value
+            }
+            switch rpcRequiredNumber(params, "y2") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): y2 = value
+            }
+            switch rpcNumberParam(params, "duration") {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value):
+                duration = value ?? 0.35
+                guard duration >= 0.05, duration <= 8.0 else {
+                    return rpcErrorObject(id: id, code: -32602, message: "duration must be between 0.05 and 8.0 seconds")
+                }
+            }
+            guard let providerError = touchProviderError(status, id: id, requireKeyboard: false) {
+                return providerError
+            }
+            guard geo.valid else {
+                return rpcErrorObject(id: id, code: -32002, message: "Screen geometry unavailable")
+            }
+            guard pointInBounds(x1, y1, geo) && pointInBounds(x2, y2, geo) else {
+                return rpcErrorObject(id: id, code: -32602, message: "Coordinates out of screen bounds")
+            }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            let ok = lara_automation_swipe(x1, y1, x2, y2, duration)
+            return ok ? rpcSuccessObject(id: id, result: ["performed": true])
+                      : rpcErrorObject(id: id, code: -32002, message: "UI input provider unavailable")
+        case "ui.typeText":
+            let text: String
+            switch rpcStringParam(params, "text", maxBytes: maxTextBytes) {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): text = value
+            }
+            guard let providerError = touchProviderError(status, id: id, requireKeyboard: true) {
+                return providerError
+            }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            let ok = text.withCString { lara_automation_type_text($0) }
+            return ok ? rpcSuccessObject(id: id, result: ["performed": true])
+                      : rpcErrorObject(id: id, code: -32002,
+                                       message: "UI keyboard provider unavailable or text is not valid UTF-8")
+        case "ui.pressHome":
+            guard let providerError = touchProviderError(status, id: id, requireKeyboard: true) {
+                return providerError
+            }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            let ok = lara_automation_press_home()
+            return ok ? rpcSuccessObject(id: id, result: ["performed": true])
+                      : rpcErrorObject(id: id, code: -32002, message: "UI input provider unavailable")
+        case "ui.setClipboard":
+            let text: String
+            switch rpcStringParam(params, "text", maxBytes: maxClipboardBytes) {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value): text = value
+            }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            let ok = text.withCString { lara_automation_set_clipboard($0) }
+            return ok ? rpcSuccessObject(id: id, result: ["ok": true])
+                      : rpcErrorObject(id: id, code: -32002, message: "Could not set clipboard")
+        case "ui.getClipboard":
+            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            return rpcSuccessObject(id: id, result: ["text": lara_automation_get_clipboard() ?? ""])
+        case "app.launch":
+            let bundle: String
+            switch rpcStringParam(params, "bundleId", maxBytes: 256) {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value):
+                bundle = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !bundle.isEmpty, bundle.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else {
+                    return rpcErrorObject(id: id, code: -32602, message: "bundleId must be a non-empty bundle identifier")
+                }
+            }
+            guard (status["appControlAvailable"] as? Bool) == true else {
+                return rpcErrorObject(id: id, code: -32002, message: "App launch provider unavailable (LSApplicationWorkspace missing)")
+            }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            let ok = bundle.withCString { lara_automation_open_app($0) }
+            return ok ? rpcSuccessObject(id: id, result: ["launched": true])
+                      : rpcErrorObject(id: id, code: -32002, message: "Could not launch app")
+        case "app.openURL":
+            let url: String
+            switch rpcStringParam(params, "url", maxBytes: 4096) {
+            case .failure(let message): return rpcErrorObject(id: id, code: -32602, message: message)
+            case .success(let value):
+                url = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !url.isEmpty else {
+                    return rpcErrorObject(id: id, code: -32602, message: "url must be non-empty")
+                }
+                guard !url.contains(where: { $0.isWhitespace || $0.isNewline }),
+                      let comps = URLComponents(string: url),
+                      let scheme = comps.scheme,
+                      !scheme.isEmpty,
+                      scheme.lowercased() != "file" else {
+                    return rpcErrorObject(id: id, code: -32602, message: "url must be a valid non-file URL with a scheme")
+                }
+            }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            let ok = url.withCString { lara_automation_open_url($0) }
+            return ok ? rpcSuccessObject(id: id, result: ["opened": true])
+                      : rpcErrorObject(id: id, code: -32002, message: "Could not open URL")
+        default:
+            return rpcErrorObject(id: id, code: -32601, message: "Unknown UI/app method")
+        }
+    }
+
+    private func touchSessionError(sessionId: String, id: Any) -> [String: Any]? {
+        guard UIAutomationSessionManager.shared.validateAndTouch(sessionId: sessionId) else {
+            return rpcErrorObject(id: id, code: -32003,
+                                  message: "UI session is missing, expired, or invalid; call ui.session.begin")
+        }
+        return nil
+    }
+
+    private func touchProviderError(_ status: [String: Any], id: Any,
+                                    requireKeyboard: Bool) -> [String: Any]? {
+        let key = requireKeyboard ? "keyboardAvailable" : "available"
+        guard (status[key] as? Bool) == true else {
+            return rpcErrorObject(id: id, code: -32002, message: touchProviderError(status))
+        }
+        return nil
     }
 
     private func installJS<T>(_ name: String, _ block: T, in ctx: JSContext) {
