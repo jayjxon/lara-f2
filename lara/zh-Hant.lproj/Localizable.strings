@@ -938,3 +938,4 @@
 // UI automation overlay
 "Show UI Automation Overlay" = "顯示 UI 自動化疊加層";
 "Shows a persistent UI AUTOMATION ACTIVE top bar in SpringBoard while a UI session is active, plus transient markers for taps, swipes, buttons, typing, clipboard, screenshots and app actions. Screenshots exclude the overlay by default unless includeOverlay:true is passed." = "在 UI 工作階段啟用時，在 SpringBoard 中顯示常駐的「UI AUTOMATION ACTIVE」頂部列，並為點擊、滑動、按鈕、輸入、剪貼簿、截圖與應用程式操作顯示短暫標記。除非傳入 includeOverlay:true，否則截圖預設不包含疊加層。";
+"SpringBoard RemoteCall fallback auto-init and the idle-timer fallback require Allow Dangerous Writes; an already-initialized SpringBoard session can still be used without it." = "SpringBoard RemoteCall 回退自動初始化與閒置計時器回退需要「允許危險寫入」；已經初始化的 SpringBoard 工作階段無需該選項也可使用。";

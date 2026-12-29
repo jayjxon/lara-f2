@@ -117,6 +117,10 @@ struct USBDebugSettingsView: View {
                     .font(.caption2)
                     .foregroundColor(daemon.uiAutomationEnabled ? .orange : .secondary)
 
+                Text(L("SpringBoard RemoteCall fallback auto-init and the idle-timer fallback require Allow Dangerous Writes; an already-initialized SpringBoard session can still be used without it."))
+                    .font(.caption2)
+                    .foregroundColor(daemon.uiAutomationEnabled ? .orange : .secondary)
+
                 HStack {
                     Text(L("UI Session"))
                     Spacer()

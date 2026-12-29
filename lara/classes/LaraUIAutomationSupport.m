@@ -398,14 +398,7 @@ NSString *lara_ui_app_terminate_json(NSString *bundleId)
         return lara_support_json(out);
     }
     uint64_t app = 0;
-    if (r_responds(ctrl, "applicationWithBundleIdentifier:")) {
-        uint64_t ns = r_nsstr_retained(bundleId.UTF8String);
-        if (r_is_objc_ptr(ns)) {
-            app = r_msg2_main(ctrl, "applicationWithBundleIdentifier:", ns, 0, 0, 0);
-            r_release(ns);
-        }
-    }
-    if (!r_is_objc_ptr(app) && r_responds(ctrl, "runningApplications")) {
+    if (r_responds(ctrl, "runningApplications")) {
         uint64_t running = r_msg2_main(ctrl, "runningApplications", 0, 0, 0, 0);
         if (r_is_objc_ptr(running) && r_responds(running, "allObjects")) {
             running = r_msg2_main(running, "allObjects", 0, 0, 0, 0);

@@ -119,6 +119,15 @@ final class LaraUIAutomationOverlay {
         if enabled && masterEnabled {
             _ = USBDebugServer.shared.ensureOverlaySpringBoardSession()
         }
+        guard ch_remote_begin_operation() else {
+            lock.lock()
+            sessionActive = true
+            sessionEnabled = false
+            lastError = "RemoteCall session is draining/unavailable"
+            lock.unlock()
+            return statusObject()
+        }
+        defer { ch_remote_end_operation() }
         lock.lock()
         defer { lock.unlock() }
         sessionActive = true
@@ -187,6 +196,8 @@ final class LaraUIAutomationOverlay {
         // Ensure the SpringBoard session outside the overlay lock so a slow
         // init cannot block teardown/status paths that need the overlay lock.
         guard preensureIfNeeded(requireActive: true) else { return false }
+        guard ch_remote_begin_operation() else { return false }
+        defer { ch_remote_end_operation() }
         lock.lock()
         defer { lock.unlock() }
         guard sessionActive, sessionEnabled, masterEnabled, captureHideDepth == 0 else { return false }

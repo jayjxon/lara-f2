@@ -202,7 +202,7 @@ pass `-daemon` explicitly when you want daemon behavior during a test.
   294,912 B) are copied into the app bundle and patched in memory per load using the signed
   profile `ane_template` and `ane_hwx_cpu_subtype`.
 * `en.lproj`, `zh-Hans.lproj`, `zh-Hant.lproj` contain `Localizable.strings` (English,
-  Simplified Chinese, Traditional Chinese; about 931 entries each). English remains the
+  Simplified Chinese, Traditional Chinese; about 932 entries each). English remains the
   default. Settings → Language can override the app language (stored in `AppleLanguages`;
   restart lara to apply; removing the override restores system default). The newest
   experimental Screen Time/daemon debug screens are not fully localized and fall back to

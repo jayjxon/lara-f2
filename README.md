@@ -126,7 +126,7 @@ Deep dives:
 
 * English remains the default and source language; all UI strings fall back to English.
 * **Simplified Chinese (`zh-Hans`)** and **Traditional Chinese (`zh-Hant`)** localizations
-  shipped as standard `Localizable.strings` resources (about 931 entries each; covers the existing
+  shipped as standard `Localizable.strings` resources (about 932 entries each; covers the existing
   main screen, Settings/About/Credits, alerts, status/progress messages, and tweak
   sections/labels/warnings; newly added experimental Screen Time and daemon/usb-debug
   screens are still being localized and fall back to English).
