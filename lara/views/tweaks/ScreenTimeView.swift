@@ -1684,7 +1684,7 @@ struct ScreenTimeRestrictionEditorView: View {
             }
             var err: NSError?
             let raw = screentime_restrictions_list(proc, &err)
-            let rows = (raw as? [[String: Any]]) ?? []
+            let rows: [[String: Any]] = raw ?? []
             DispatchQueue.main.async {
                 guard token == self.operationToken else { return }
                 self.isWorking = false

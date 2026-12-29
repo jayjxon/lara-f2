@@ -2657,6 +2657,7 @@ extension USBDebugServer {
         case .portraitUpsideDown: return "portraitUpsideDown"
         case .landscapeLeft: return "landscapeLeft"
         case .landscapeRight: return "landscapeRight"
+        case .unknown: return "unknown"
         @unknown default: return "unknown"
         }
     }

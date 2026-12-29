@@ -399,8 +399,8 @@ static CGImageRef _Nullable lara_shot_copy_cgimage_8bit(CGImageRef _Nullable sou
     if (!lara_shot_size_within_budget(width, height)) { return NULL; }
     CGColorSpaceRef space = lara_shot_srgb_colorspace();
     if (!space) { return NULL; }
-    CGContextRef ctx = CGBitmapContextCreate(NULL, width, height, 8, 0, space,
-                                             kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+    CGBitmapInfo bitmapInfo = (CGBitmapInfo)((uint32_t)kCGImageAlphaNoneSkipFirst | (uint32_t)kCGBitmapByteOrder32Little);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, width, height, 8, 0, space, bitmapInfo);
     CGColorSpaceRelease(space);
     if (!ctx) { return NULL; }
     CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
@@ -487,8 +487,8 @@ static CGImageRef _Nullable lara_shot_try_copy_rendered_surface(void *surface,
         CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, base, total, NULL);
         CGImageRef raw = NULL;
         if (space && provider) {
-            raw = CGImageCreate(width, height, 8, 32, bpr, space,
-                                kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little,
+            CGBitmapInfo bitmapInfo = (CGBitmapInfo)((uint32_t)kCGImageAlphaNoneSkipFirst | (uint32_t)kCGBitmapByteOrder32Little);
+            raw = CGImageCreate(width, height, 8, 32, bpr, space, bitmapInfo,
                                 provider, NULL, false, kCGRenderingIntentDefault);
         }
         if (raw) {
