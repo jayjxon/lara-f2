@@ -12,7 +12,6 @@ import Darwin
 
 enum USBDebugDefaults {
     static let port: UInt16 = 4712
-    static let confirmTTL: TimeInterval = 120
 
     // UserDefaults keys.
     static let enabledKey = "lara.usbdebug.enabled"
@@ -24,7 +23,6 @@ enum USBDebugDefaults {
     // Wire protocol.
     static let apiVersion = "1.0"
     static let tokenHeader = "x-lara-token"
-    static let confirmHeader = "x-lara-confirm-token"
     static let dangerHeader = "X-Lara-Danger"
     static let contentTypeJSON = "application/json"
     static let contentTypeText = "text/plain; charset=utf-8"
@@ -43,7 +41,6 @@ enum USBDebugDefaults {
 
     // Random token sizes (bytes).
     static let authTokenBytes = 24
-    static let confirmTokenBytes = 16
     static let backupSuffixBytes = 4
 }
 
@@ -54,7 +51,6 @@ enum USBDebugLimits {
     static let maxRPCBodyBytes = 1024 * 1024
     static let receiveChunkBytes = 65_536
     static let maxConnections = 64
-    static let maxPendingConfirms = 128
     static let connectionTimeout: TimeInterval = 30
     static let maxTotalBufferedBytes = 128 * 1024 * 1024
     static let maxLogLines = 10_000

@@ -14,7 +14,7 @@
 //   8/16/32 width variants), lara.kreadBytes/kwriteBytes, lara.procList, etc.
 //
 // WARNING: this is a research library with raw memory and kernel primitives.
-// The /script endpoint's confirmation gate remains the safety boundary.
+// The /script endpoint's Allow Dangerous Writes gate remains the safety boundary.
 
 (function () {
     'use strict';

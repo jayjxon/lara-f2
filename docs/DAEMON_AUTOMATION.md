@@ -103,8 +103,7 @@ so `starting`/`debugServerStarting` can be true briefly.
 
 All endpoints use the existing `X-Lara-Token` header. Auth tokens are 24 random
 bytes hex (`SecRandomCopyBytes`); random-generation failures fail closed (empty
-token never authenticates) and confirmation-token generation failures return an
-error. Token comparison is constant-time. HTTP headers are authenticated before
+token never authenticates). Token comparison is constant-time. HTTP headers are authenticated before
 a request body is accepted; malformed/duplicate headers, unsupported
 `Transfer-Encoding`, and invalid/negative `Content-Length` return `400`.
 Connection/header/body limits apply as documented in
@@ -123,7 +122,7 @@ Limits (`USBDebugLimits`): `/v1/rpc` bodies are capped at **1 MiB**; an oversize
 `-32600` error object with `id: null`. Other HTTP bodies are capped at 64 MiB
 (HTTP 413 plain text), headers at 64 KiB, connections at 64 (extra connections
 get 503), connection timeout 30 s (408), total buffered bytes 128 MiB,
-confirmation previews 128, `GET /logs`/`system.logs lines` at `0...10000`
+`GET /logs`/`system.logs lines` at `0...10000`
 (default 200 HTTP / 100 RPC), `ui.typeText` text at 65,536 UTF-8 bytes,
 `ui.setClipboard`/`ui.getClipboard` text at 262,144 UTF-8 bytes, `app.openURL`
 URL at 4,096 bytes, and `app.launch` bundle IDs at 256 bytes (ASCII letters/
@@ -598,14 +597,12 @@ policy, and includes `enabled`, `sessionRequired`, `coordinateSpace`,
   ownership-based (`user` and `daemon` tokens); stale old-listener callbacks
   are ignored by identity checks. `waiting` state reports `running:false` with
   `lastError`; failed listeners retry up to 3 times at 1 s intervals while an
-  owner exists; stopping clears pending confirms and closes active connections.
+  owner exists; stopping closes active connections.
   Start/stop status is snapshot-based (`running`, `starting`, `lastError`,
   `daemonOwned`), so status can transiently show `starting` rather than a
   blocking start result.
-- **Digest/path protections:** preview confirmation digests are canonicalized
-  length-prefixed method/path/sorted-query/body (plus script bytes for
-  `POST /script?path=`) and single-use within 120 s; paths reject NUL/control
-  chars and `..`, and `/script?path=` bytes are read once and reused. Failure
+- **Path/script protections:** paths reject NUL/control chars and `..`, and
+  `/script?path=` bytes are read once and reused (no TOCTOU re-read). Failure
   modes are surfaced as HTTP errors/`ok:false`; nothing here is a guarantee
   against a target process dying mid-RC-call, which may leave a broken session
   that is destroyed/replaced on the next init.
@@ -613,10 +610,10 @@ policy, and includes `enabled`, `sessionRequired`, `coordinateSpace`,
 ## Security
 
 The RPC endpoint uses the same token as the USB debug bridge. HTTP mutating
-endpoints still require Allow Dangerous Writes plus the preview/digest/token
-two-step flow; that flow does not apply to `/v1/rpc`, which instead enforces the
-RPC-specific gates above. Sensitive confirmation previews log redacted query
-values (names only) plus the digest. UI/app automation is intended for trusted
+endpoints require authentication plus Allow Dangerous Writes and execute
+immediately once that toggle is enabled (there is no preview or second-step
+token); `/v1/rpc` instead enforces the RPC-specific gates above. Mutating and
+sensitive-read responses include `X-Lara-Danger` headers. UI/app automation is intended for trusted
 USB/local or private trusted-overlay access only; do not expose the listener
 publicly. `ui.screenshot` and `ui.getClipboard` return privacy-sensitive
 screen/clipboard contents and therefore require both Allow UI Automation RPC and
@@ -624,4 +621,4 @@ a valid active UI session, alongside the API token. The active `sessionId` is
 visible in status to any token holder and the token remains full control. The
 HID entitlement is compiled into the binary regardless of the UI automation
 toggle; the toggle gates RPC exposure, not native code in lara (scripts already
-have in-process native access behind their own Dangerous Writes + confirm gate).
+have in-process native access behind their own Dangerous Writes gate).

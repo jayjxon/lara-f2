@@ -13,7 +13,7 @@ Version string: `lara.x.__toolkit === '2026-12-28.2'`.
 The toolkit only calls primitives exported by `USBDebugServer.swift`'s script
 runtime (`lara.*` and `lara.rc.*` in the prelude). It does not invent new native
 FFI. It is a research library with raw memory, kernel, and RemoteCall access:
-the `/script` confirmation gate remains the security boundary.
+the `/script` Allow Dangerous Writes gate remains the security boundary.
 
 ---
 

@@ -161,7 +161,7 @@ struct USBDebugSettingsView: View {
             }
 
             Section(header: HeaderLabel(text: L("DANGER — Read Before Use"), icon: "exclamationmark.triangle.fill")) {
-                Text(L("This bridge can overwrite system files through kernel VFS primitives and can inject UI input, modify the clipboard, launch apps, and change SpringBoard screen-sleep preferences. A wrong path, key, or truncated payload can boot-loop the device or destroy data. Writes are OFF by default; even when enabled, every mutating HTTP endpoint is preview-only and requires a second exact-payload confirmation within 120 seconds. RPC daemon.enable/daemon.disable require Allow Dangerous Writes; UI/app RPC methods require Allow UI Automation RPC plus an active expiring UI session. Use only on a device you own, verify previews, and keep backups."))
+                Text(L("This bridge can overwrite system files through kernel VFS primitives and can inject UI input, modify the clipboard, launch apps, and change SpringBoard screen-sleep preferences. A wrong path, key, or truncated payload can boot-loop the device or destroy data. Writes are OFF by default; when enabled, authenticated mutating HTTP endpoints execute immediately (there is no preview or second confirmation step). RPC daemon.enable/daemon.disable require Allow Dangerous Writes; UI/app RPC methods require Allow UI Automation RPC plus an active expiring UI session. Use only on a device you own, read targets before writing, and keep backups."))
                     .font(.footnote)
                     .foregroundColor(.red)
             }

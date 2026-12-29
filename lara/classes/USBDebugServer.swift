@@ -30,8 +30,6 @@ final class USBDebugServer: ObservableObject {
     private var totalBufferedBytes = 0
     private var listenerRetryAttempts = 0
     private var listenerRetryScheduled = false
-    private let confirmLock = NSLock()
-    private var pendingConfirms: [String: PendingConfirm] = [:]
     // vnodebychdir() calls chdir() (process-global); serialize kernel stat lookups.
     private let kernelStatLock = NSLock()
     // RemoteCall daemon session (SpringBoard session lives in laramgr.sbProc).
@@ -52,14 +50,6 @@ final class USBDebugServer: ObservableObject {
     // Listener ownership: the UI/debug-server setting owns "user"; daemon mode
     // owns "daemon". The listener stays up while any owner is present.
     private var activeOwners: Set<String> = []
-
-    struct PendingConfirm {
-        let token: String
-        let digest: String
-        let danger: String
-        let warning: String
-        let expires: Date
-    }
 
     static func mutationsAllowed() -> Bool {
         UserDefaults.standard.bool(forKey: USBDebugDefaults.mutateKey)
@@ -239,14 +229,7 @@ final class USBDebugServer: ObservableObject {
             return UserDefaults.standard.string(forKey: USBDebugDefaults.tokenKey) ?? ""
         }
         UserDefaults.standard.set(token, forKey: USBDebugDefaults.tokenKey)
-        USBDebugServer.shared.clearPendingConfirms()
         return token
-    }
-
-    func clearPendingConfirms() {
-        confirmLock.lock()
-        pendingConfirms.removeAll()
-        confirmLock.unlock()
     }
 
     static func configuredPort() -> UInt16 {
@@ -335,7 +318,6 @@ final class USBDebugServer: ObservableObject {
                     self.setStartingState(false)
                     self.setRunningState(false)
                     self.setLastError(err.localizedDescription)
-                    self.clearPendingConfirms()
                     self.closeAllConnectionsLocked()
                     print("[usbdebug] listener failed: \(err)")
                     self.scheduleListenerRetryIfNeededLocked()
@@ -387,7 +369,6 @@ final class USBDebugServer: ObservableObject {
         setStartingState(false)
         setRunningState(false)
         setLastError(nil)
-        clearPendingConfirms()
         closeAllConnectionsLocked()
         destroyDaemonSession()
     }
@@ -800,15 +781,14 @@ final class USBDebugServer: ObservableObject {
     private func dangerManifest() -> [String: Any] {
         [
             "level": "CRITICAL",
-            "banner": "DANGER: this bridge can read and overwrite system files through kernel VFS primitives. A wrong path or value can boot-loop the device or erase data. Use only on a device you own, inspect previews, and verify after every write.",
+            "banner": "DANGER: this bridge can read and overwrite system files through kernel VFS primitives. A wrong path or value can boot-loop the device or erase data. Use only on a device you own, read the target first, and verify after every write.",
             "mutationsAllowed": USBDebugServer.mutationsAllowed(),
-            "requiredFlow": [
-                "1. Call any mutating endpoint WITHOUT ?confirm=1 to receive a 409 preview with danger warning, SHA-256 digest, and short-lived confirmToken.",
-                "2. Re-read/diff the target and verify the warning and digest.",
-                "3. Repeat the EXACT same request with ?confirm=1 and header X-Lara-Confirm-Token: <token> within \(Int(USBDebugDefaults.confirmTTL)) seconds.",
+            "mutationPolicy": [
+                "Mutating HTTP endpoints execute immediately when the request is authenticated with X-Lara-Token and 'Allow Dangerous Writes' is enabled on the device.",
+                "When 'Allow Dangerous Writes' is disabled, mutating endpoints return 403 Forbidden and make no changes.",
+                "There is no second step. Read and verify the target first; mutating responses include an X-Lara-Danger header and /backups lists automatic backups.",
             ],
             "rpcPolicy": [
-                "POST /v1/rpc is not covered by the HTTP preview-token flow.",
                 "daemon.enable and daemon.disable require 'Allow Dangerous Writes'.",
                 "ui.* and app.* methods require 'Allow UI Automation RPC' plus an active ui.session (ui.session.begin); each accepted call needs sessionId and refreshes the lease.",
             ],
@@ -826,15 +806,15 @@ final class USBDebugServer: ObservableObject {
                 ["method": "GET", "path": "/rc/file", "danger": "CRITICAL-READ",
                  "warning": "Intrusive RemoteCall read executed inside the target process (remotemanagementd/SpringBoard sessions only); a synthetic thread is parked in the target."],
                 ["method": "PUT", "path": "/rc/file", "danger": "CRITICAL",
-                 "warning": "RemoteCall write executed inside the target process; two-step with backup + hash verify. Reading is intrusive (synthetic thread parked in target)."],
+                 "warning": "RemoteCall write executed inside the target process; backup + hash verify. Reading is intrusive (synthetic thread parked in target)."],
                 ["method": "POST", "path": "/rc/delete", "danger": "CRITICAL",
-                 "warning": "RemoteCall unlink executed inside the target process; two-step."],
+                 "warning": "RemoteCall unlink executed inside the target process."],
                 ["method": "POST", "path": "/rc/mkdir", "danger": "CRITICAL",
-                 "warning": "RemoteCall mkdir executed inside the target process; two-step."],
+                 "warning": "RemoteCall mkdir executed inside the target process."],
                 ["method": "POST", "path": "/cmd rcinit_*/rcdestroy/signal_*", "danger": "CRITICAL",
-                 "warning": "RemoteCall session init/teardown hijacks a target thread briefly; signal sends POSIX signal to remotemanagementd. All two-step."],
+                 "warning": "RemoteCall session init/teardown hijacks a target thread briefly; signal sends POSIX signal to remotemanagementd."],
                 ["method": "POST", "path": "/script", "danger": "CRITICAL",
-                 "warning": "Arbitrary JavaScript execution in lara with VFS/plist/RemoteCall/kernel/native-call access. Two-step gated; script runs with full lara privileges."],
+                 "warning": "Arbitrary JavaScript execution in lara with VFS/plist/RemoteCall/kernel/native-call access; script runs with full lara privileges."],
             ],
         ]
     }
@@ -848,8 +828,8 @@ final class USBDebugServer: ObservableObject {
         let path = url.path
         let query = queryItems(url)
 
-        // Read a script path once and reuse the exact bytes for digest
-        // verification and execution (prevents /script?path= TOCTOU).
+        // Read a script path once and reuse the exact bytes for execution
+        // (prevents /script?path= TOCTOU).
         var scriptSourceData: Data? = nil
         if req.method == "POST", path == "/script",
            let scriptPath = query["path"], !scriptPath.isEmpty {
@@ -864,252 +844,252 @@ final class USBDebugServer: ObservableObject {
             }
         }
 
-        // Every mutating operation is gated: (1) explicit opt-in in Settings,
-        // (2) preview-only by default, (3) exact-payload confirmation token within TTL.
+        // Every mutating operation requires 'Allow Dangerous Writes' in Settings.
+        // Authenticated requests execute directly once that toggle is enabled.
+        var mutationDanger: (level: String, warning: String)? = nil
         if let danger = dangerInfo(req, path, query, scriptData: scriptSourceData) {
             guard USBDebugServer.mutationsAllowed() else {
-                self.clearPendingConfirms()
                 return .forbidden(
                     "DANGER: dangerous writes are DISABLED. Enable 'Allow Dangerous Writes' in lara-f2 Settings → USB / Remote Debug first.\n"
                     + "No changes were made.\n\(danger.warning)\n")
             }
-            if query["confirm"] != "1" {
-                return prepareConfirmation(req, level: danger.level, warning: danger.warning,
-                                           scriptData: scriptSourceData)
-            }
-            let (ok, errResponse) = consumeConfirmation(
-                req, confirmToken: req.header(USBDebugDefaults.confirmHeader) ?? "",
-                scriptData: scriptSourceData)
-            if !ok { return errResponse! }
-            print("[usbdebug] CONFIRMED \(danger.level): \(req.method) \(path)")
+            mutationDanger = danger
+            print("[usbdebug] ALLOWED \(danger.level): \(req.method) \(path)")
         }
 
         let sensitiveWarning = sensitiveReadWarning(query["path"])
         let readHeaders = sensitiveWarning.map { [USBDebugDefaults.dangerHeader: $0] } ?? [:]
 
-        switch (req.method, path) {
-        case ("GET", "/v1/status"):
-            return .ok(v1StatusObject())
+        let response: Response = {
+            switch (req.method, path) {
+            case ("GET", "/v1/status"):
+                return .ok(v1StatusObject())
 
-        case ("GET", "/v1/capabilities"):
-            return .ok(v1CapabilitiesObject())
+            case ("GET", "/v1/capabilities"):
+                return .ok(v1CapabilitiesObject())
 
-        case ("POST", "/v1/rpc"):
-            return handleV1RPC(req)
+            case ("POST", "/v1/rpc"):
+                return handleV1RPC(req)
 
-        case ("GET", "/status"):
-            let snap = mgrSnapshot()
-            let serverState = stateSnapshot()
-            return .ok([
-                "debugServer": [
-                    "running": serverState.running,
-                    "starting": serverState.starting,
-                    "daemonOwned": serverState.daemonOwned,
-                    "lastError": serverState.lastError.map { $0 as Any } ?? NSNull(),
-                ] as [String: Any],
-                "dsready": snap.dsready,
-                "vfsready": snap.vfsready,
-                "sbxready": snap.sbxready,
-                "rcready": snap.rcready,
-                "hasOffsets": snap.hasOffsets,
-                "port": USBDebugServer.configuredPort(),
-                "lan": USBDebugServer.allowLAN(),
-                "vfs_isready": vfs_isready(),
-                "dangerMode": true,
-                "mutationsAllowed": USBDebugServer.mutationsAllowed(),
-                "twoStepConfirmation": true,
-                "rcDaemonAlive": rcSession(process: USBDebugTarget.daemon) != nil,
-                "daemon": LaraDaemon.shared.status(),
-                "uiAutomation": lara_automation_is_available(),
-                "uiAutomationStatus": automationStatusObject(),
-                "uiSession": UIAutomationSessionManager.shared.statusObject(),
-            ])
+            case ("GET", "/status"):
+                let snap = mgrSnapshot()
+                let serverState = stateSnapshot()
+                return .ok([
+                    "debugServer": [
+                        "running": serverState.running,
+                        "starting": serverState.starting,
+                        "daemonOwned": serverState.daemonOwned,
+                        "lastError": serverState.lastError.map { $0 as Any } ?? NSNull(),
+                    ] as [String: Any],
+                    "dsready": snap.dsready,
+                    "vfsready": snap.vfsready,
+                    "sbxready": snap.sbxready,
+                    "rcready": snap.rcready,
+                    "hasOffsets": snap.hasOffsets,
+                    "port": USBDebugServer.configuredPort(),
+                    "lan": USBDebugServer.allowLAN(),
+                    "vfs_isready": vfs_isready(),
+                    "dangerMode": true,
+                    "mutationsAllowed": USBDebugServer.mutationsAllowed(),
+                    "rcDaemonAlive": rcSession(process: USBDebugTarget.daemon) != nil,
+                    "daemon": LaraDaemon.shared.status(),
+                    "uiAutomation": lara_automation_is_available(),
+                    "uiAutomationStatus": automationStatusObject(),
+                    "uiSession": UIAutomationSessionManager.shared.statusObject(),
+                ])
 
-        case ("GET", "/danger"):
-            return .ok(dangerManifest())
+            case ("GET", "/danger"):
+                return .ok(dangerManifest())
 
-        case ("GET", "/logs"):
-            let n: Int
-            if let rawLines = query["lines"] {
-                guard let parsed = Int(rawLines), parsed >= 0, parsed <= USBDebugLimits.maxLogLines else {
-                    return .badRequest("lines must be an integer 0...\(USBDebugLimits.maxLogLines)")
-                }
-                n = parsed
-            } else {
-                n = USBDebugLimits.defaultLogLines
-            }
-            let all = logSnapshot()
-            let tail = Array(all.suffix(max(0, min(n, all.count))))
-            return .okText(tail.joined(separator: "\n") + "\n")
-
-        case ("GET", "/listdir"):
-            return withPath(query) { target in
-                let limit = clampedInt(query["limit"], default: USBDebugLimits.defaultDirectoryLimit,
-                                       lower: 1, upper: USBDebugLimits.maxDirectoryLimit)
-                return handleListDir(target, limit: limit, headers: readHeaders)
-            }
-
-        case ("GET", "/stat"):
-            return withPath(query) { target in
-                return handleStat(target, headers: readHeaders)
-            }
-
-        case ("GET", "/diag"):
-            return diagResponse()
-
-        case ("GET", "/tree"):
-            return withPath(query) { target in
-                let depth = clampedInt(query["depth"], default: USBDebugLimits.defaultTreeDepth,
-                                       lower: 0, upper: USBDebugLimits.maxTreeDepth)
-                let maxEntries = clampedInt(query["max"], default: USBDebugLimits.defaultTreeMaxEntries,
-                                            lower: 1, upper: USBDebugLimits.maxTreeEntries)
-                return handleTree(target, depth: depth, max: maxEntries, headers: readHeaders)
-            }
-
-        case ("GET", "/backups"):
-            return backupsResponse()
-
-        case ("GET", "/rc/file"):
-            return withRCTarget(query) { target, procName in
-                let maxBytes = clampedInt(query["max"], default: USBDebugLimits.defaultRCReadBytes,
-                                          lower: 1, upper: USBDebugLimits.maxRCReadBytes)
-                var headers = readHeaders
-                headers[USBDebugDefaults.dangerHeader] = "CRITICAL: intrusive RemoteCall read executed inside \(procName); a synthetic thread is parked in the target for the session"
-                return handleRCRead(procName, target, maxBytes: maxBytes, headers: headers)
-            }
-
-        case ("PUT", "/rc/file"):
-            return withRCTarget(query) { target, procName in
-                guard req.body.count <= USBDebugLimits.maxRCTargetBytes else {
-                    return .payloadTooLarge("RC write capped at 64 MiB")
-                }
-                return handleRCWrite(procName, target, req.body)
-            }
-
-        case ("POST", "/rc/delete"):
-            return withRCTarget(query) { target, procName in
-                return handleRCFsOp(procName, target, op: "unlink")
-            }
-
-        case ("POST", "/rc/mkdir"):
-            return withRCTarget(query) { target, procName in
-                return handleRCFsOp(procName, target, op: "mkdir")
-            }
-
-        case ("GET", "/file"):
-            return withPath(query) { target in
-                if query["offset"] != nil || query["length"] != nil {
-                    let off = Int64(query["offset"] ?? "0") ?? 0
-                    let len = Int64(query["length"] ?? "0") ?? 0
-                    guard off >= 0, len > 0, len <= Int64(USBDebugLimits.maxRCTargetBytes) else {
-                        return .badRequest("Invalid offset/length (length cap 64 MiB)")
+            case ("GET", "/logs"):
+                let n: Int
+                if let rawLines = query["lines"] {
+                    guard let parsed = Int(rawLines), parsed >= 0, parsed <= USBDebugLimits.maxLogLines else {
+                        return .badRequest("lines must be an integer 0...\(USBDebugLimits.maxLogLines)")
                     }
-                    switch readFileRange(target, offset: off, length: len) {
+                    n = parsed
+                } else {
+                    n = USBDebugLimits.defaultLogLines
+                }
+                let all = logSnapshot()
+                let tail = Array(all.suffix(max(0, min(n, all.count))))
+                return .okText(tail.joined(separator: "\n") + "\n")
+
+            case ("GET", "/listdir"):
+                return withPath(query) { target in
+                    let limit = clampedInt(query["limit"], default: USBDebugLimits.defaultDirectoryLimit,
+                                           lower: 1, upper: USBDebugLimits.maxDirectoryLimit)
+                    return handleListDir(target, limit: limit, headers: readHeaders)
+                }
+
+            case ("GET", "/stat"):
+                return withPath(query) { target in
+                    return handleStat(target, headers: readHeaders)
+                }
+
+            case ("GET", "/diag"):
+                return diagResponse()
+
+            case ("GET", "/tree"):
+                return withPath(query) { target in
+                    let depth = clampedInt(query["depth"], default: USBDebugLimits.defaultTreeDepth,
+                                           lower: 0, upper: USBDebugLimits.maxTreeDepth)
+                    let maxEntries = clampedInt(query["max"], default: USBDebugLimits.defaultTreeMaxEntries,
+                                                lower: 1, upper: USBDebugLimits.maxTreeEntries)
+                    return handleTree(target, depth: depth, max: maxEntries, headers: readHeaders)
+                }
+
+            case ("GET", "/backups"):
+                return backupsResponse()
+
+            case ("GET", "/rc/file"):
+                return withRCTarget(query) { target, procName in
+                    let maxBytes = clampedInt(query["max"], default: USBDebugLimits.defaultRCReadBytes,
+                                              lower: 1, upper: USBDebugLimits.maxRCReadBytes)
+                    var headers = readHeaders
+                    headers[USBDebugDefaults.dangerHeader] = "CRITICAL: intrusive RemoteCall read executed inside \(procName); a synthetic thread is parked in the target for the session"
+                    return handleRCRead(procName, target, maxBytes: maxBytes, headers: headers)
+                }
+
+            case ("PUT", "/rc/file"):
+                return withRCTarget(query) { target, procName in
+                    guard req.body.count <= USBDebugLimits.maxRCTargetBytes else {
+                        return .payloadTooLarge("RC write capped at 64 MiB")
+                    }
+                    return handleRCWrite(procName, target, req.body)
+                }
+
+            case ("POST", "/rc/delete"):
+                return withRCTarget(query) { target, procName in
+                    return handleRCFsOp(procName, target, op: "unlink")
+                }
+
+            case ("POST", "/rc/mkdir"):
+                return withRCTarget(query) { target, procName in
+                    return handleRCFsOp(procName, target, op: "mkdir")
+                }
+
+            case ("GET", "/file"):
+                return withPath(query) { target in
+                    if query["offset"] != nil || query["length"] != nil {
+                        let off = Int64(query["offset"] ?? "0") ?? 0
+                        let len = Int64(query["length"] ?? "0") ?? 0
+                        guard off >= 0, len > 0, len <= Int64(USBDebugLimits.maxRCTargetBytes) else {
+                            return .badRequest("Invalid offset/length (length cap 64 MiB)")
+                        }
+                        switch readFileRange(target, offset: off, length: len) {
+                        case .success(let data): return .bytes(data, headers: readHeaders)
+                        case .failure(let err): return .from(err)
+                        }
+                    }
+                    switch readFile(target) {
                     case .success(let data): return .bytes(data, headers: readHeaders)
                     case .failure(let err): return .from(err)
                     }
                 }
-                switch readFile(target) {
-                case .success(let data): return .bytes(data, headers: readHeaders)
-                case .failure(let err): return .from(err)
-                }
-            }
 
-        case ("PUT", "/file"):
-            return withPath(query) { target in
-                switch writeFile(target, req.body) {
-                case .success: return .okText("DANGER COMPLETED: wrote \(req.body.count) bytes to \(target)\n")
-                case .failure(let err): return .from(err)
-                }
-            }
-
-        case ("GET", "/plist"):
-            return withPath(query) { target in
-                switch readPlist(target) {
-                case .success(let obj):
-                    if JSONSerialization.isValidJSONObject(obj) {
-                        return .json(200, "OK", obj, headers: readHeaders)
-                    }
-                    return .okText(String(describing: obj), headers: readHeaders)
-                case .failure(let err): return .from(err)
-                }
-            }
-
-        case ("POST", "/plist"):
-            return withPath(query) { target in
-                let op = query["op"] ?? "set"
-                let keyPath = query["key"] ?? ""
-                guard !keyPath.isEmpty else {
-                    return .badRequest("Missing ?key=")
-                }
-                var value: Any? = nil
-                if op == "set" {
-                    let type = query["type"] ?? "string"
-                    let raw = query["value"] ?? ""
-                    switch type {
-                    case "bool":
-                        let lowered = raw.lowercased()
-                        guard lowered == "true" || lowered == "false" || lowered == "1" || lowered == "0" else {
-                            return .badRequest("bool value must be true/false/1/0")
-                        }
-                        value = (lowered == "true" || lowered == "1")
-                    case "int":
-                        guard let parsed = Int(raw) else {
-                            return .badRequest("int value must be an integer")
-                        }
-                        value = parsed
-                    case "string":
-                        value = raw
-                    default:
-                        return .badRequest("type must be string, int, or bool")
+            case ("PUT", "/file"):
+                return withPath(query) { target in
+                    switch writeFile(target, req.body) {
+                    case .success: return .okText("DANGER COMPLETED: wrote \(req.body.count) bytes to \(target)\n")
+                    case .failure(let err): return .from(err)
                     }
                 }
-                switch mutatePlist(target, keyPath: keyPath, op: op, value: value) {
-                case .success: return .okText("DANGER COMPLETED: \(op) \(keyPath) in \(target)\n")
-                case .failure(let err): return .from(err)
+
+            case ("GET", "/plist"):
+                return withPath(query) { target in
+                    switch readPlist(target) {
+                    case .success(let obj):
+                        if JSONSerialization.isValidJSONObject(obj) {
+                            return .json(200, "OK", obj, headers: readHeaders)
+                        }
+                        return .okText(String(describing: obj), headers: readHeaders)
+                    case .failure(let err): return .from(err)
+                    }
                 }
-            }
 
-        case ("POST", "/script"):
-            let source: String?
-            if let scriptPath = query["path"], !scriptPath.isEmpty {
-                guard let data = scriptSourceData else {
-                    return .badRequest("Script path was not readable")
+            case ("POST", "/plist"):
+                return withPath(query) { target in
+                    let op = query["op"] ?? "set"
+                    let keyPath = query["key"] ?? ""
+                    guard !keyPath.isEmpty else {
+                        return .badRequest("Missing ?key=")
+                    }
+                    var value: Any? = nil
+                    if op == "set" {
+                        let type = query["type"] ?? "string"
+                        let raw = query["value"] ?? ""
+                        switch type {
+                        case "bool":
+                            let lowered = raw.lowercased()
+                            guard lowered == "true" || lowered == "false" || lowered == "1" || lowered == "0" else {
+                                return .badRequest("bool value must be true/false/1/0")
+                            }
+                            value = (lowered == "true" || lowered == "1")
+                        case "int":
+                            guard let parsed = Int(raw) else {
+                                return .badRequest("int value must be an integer")
+                            }
+                            value = parsed
+                        case "string":
+                            value = raw
+                        default:
+                            return .badRequest("type must be string, int, or bool")
+                        }
+                    }
+                    switch mutatePlist(target, keyPath: keyPath, op: op, value: value) {
+                    case .success: return .okText("DANGER COMPLETED: \(op) \(keyPath) in \(target)\n")
+                    case .failure(let err): return .from(err)
+                    }
                 }
-                source = String(data: data, encoding: .utf8)
-            } else {
-                source = String(data: req.body, encoding: .utf8)
-            }
-            guard let code = source, !code.isEmpty else {
-                return .badRequest("Empty script (supply JS body or ?path=)")
-            }
-            let rawTimeout = Double(query["timeout"] ?? "") ?? USBDebugLimits.scriptDefaultTimeout
-            let timeout = rawTimeout.isFinite
-                ? min(max(rawTimeout, USBDebugLimits.scriptMinTimeout), USBDebugLimits.scriptMaxTimeout)
-                : USBDebugLimits.scriptDefaultTimeout
-            let keepRC = (query["keeprc"] == "1" || query["keeprc"] == "true")
-            return runScript(code, timeout: timeout, keepRC: keepRC)
 
-        case ("POST", "/cmd"):
-            guard let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
-                  let action = obj["action"] as? String else {
-                return .badRequest("Expected JSON {\"action\": \"...\"}")
-            }
-            return runCommand(action, obj: obj)
+            case ("POST", "/script"):
+                let source: String?
+                if let scriptPath = query["path"], !scriptPath.isEmpty {
+                    guard let data = scriptSourceData else {
+                        return .badRequest("Script path was not readable")
+                    }
+                    source = String(data: data, encoding: .utf8)
+                } else {
+                    source = String(data: req.body, encoding: .utf8)
+                }
+                guard let code = source, !code.isEmpty else {
+                    return .badRequest("Empty script (supply JS body or ?path=)")
+                }
+                let rawTimeout = Double(query["timeout"] ?? "") ?? USBDebugLimits.scriptDefaultTimeout
+                let timeout = rawTimeout.isFinite
+                    ? min(max(rawTimeout, USBDebugLimits.scriptMinTimeout), USBDebugLimits.scriptMaxTimeout)
+                    : USBDebugLimits.scriptDefaultTimeout
+                let keepRC = (query["keeprc"] == "1" || query["keeprc"] == "true")
+                return runScript(code, timeout: timeout, keepRC: keepRC)
 
-        default:
-            return .notFound("Unknown endpoint \(req.method) \(path)\n")
+            case ("POST", "/cmd"):
+                guard let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
+                      let action = obj["action"] as? String else {
+                    return .badRequest("Expected JSON {\"action\": \"...\"}")
+                }
+                return runCommand(action, obj: obj)
+
+            default:
+                return .notFound("Unknown endpoint \(req.method) \(path)\n")
+            }
+        }()
+        if let danger = mutationDanger {
+            var tagged = response
+            tagged.extraHeaders[USBDebugDefaults.dangerHeader] = "\(danger.level): \(danger.warning)"
+            return tagged
         }
+        return response
     }
 
-    // MARK: - Danger / two-step confirmation
+    // MARK: - Danger / mutation gate
 
     private func dangerInfo(_ req: Request, _ path: String, _ query: [String: String],
                             scriptData: Data? = nil) -> (level: String, warning: String)? {
         switch (req.method, path) {
         case ("PUT", "/file"):
             let target = query["path"] ?? "(unknown)"
-            return ("CRITICAL", "DANGER: in-place kernel VFS overwrite of \(target). New bytes must be <= original size; a wrong path or truncated content can corrupt system configuration or cause a boot loop. The original is backed up to Documents/USBDebugBackups/ first. Verify the target by reading it before confirming.")
+            return ("CRITICAL", "DANGER: in-place kernel VFS overwrite of \(target). New bytes must be <= original size; a wrong path or truncated content can corrupt system configuration or cause a boot loop. The original is backed up to Documents/USBDebugBackups/ first. Verify the target by reading it first.")
         case ("POST", "/plist"):
             let target = query["path"] ?? "(unknown)"
             let key = query["key"] ?? "(unknown)"
@@ -1160,101 +1140,8 @@ final class USBDebugServer: ObservableObject {
         return "DANGER: SENSITIVE READ of \(target). Contains system restrictions/configuration; do not paste into untrusted channels."
     }
 
-    private func requestDigest(_ req: Request, scriptData: Data? = nil) -> String {
-        let url = URL(string: req.target) ?? URL(fileURLWithPath: "/")
-        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let items = (comps?.queryItems ?? [])
-            .filter { $0.name != "confirm" }
-            .sorted { lhs, rhs in
-                if lhs.name != rhs.name { return lhs.name < rhs.name }
-                return (lhs.value ?? "") < (rhs.value ?? "")
-            }
-        var canonical = ""
-        func appendField(_ value: String) {
-            canonical += "\(value.utf8.count):\(value)\n"
-        }
-        appendField(req.method)
-        appendField(url.path)
-        for item in items {
-            appendField(item.name)
-            appendField(item.value ?? "")
-        }
-        appendField("body:\(req.body.count)")
-        var data = Data(canonical.utf8)
-        data.append(req.body)
-        if req.method == "POST", url.path == "/script", let scriptData {
-            data.append(Data("\nSCRIPT:\(scriptData.count)\n".utf8))
-            data.append(scriptData)
-        }
-        return sha256Hex(data)
-    }
-
     private func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private func redactedTarget(_ target: String) -> String {
-        guard let comps = URLComponents(string: target), let queryItems = comps.queryItems, !queryItems.isEmpty else {
-            return target
-        }
-        let redacted = queryItems.map { item in
-            "\(item.name)=<redacted>"
-        }.joined(separator: "&")
-        return (comps.path.isEmpty ? "/" : comps.path) + "?" + redacted
-    }
-
-    private func prepareConfirmation(_ req: Request, level: String, warning: String,
-                                     scriptData: Data? = nil) -> Response {
-        let digest = requestDigest(req, scriptData: scriptData)
-        guard let confirmToken = USBDebugServer.randomHex(USBDebugDefaults.confirmTokenBytes) else {
-            print("[usbdebug] SecRandomCopyBytes failed; refusing to create confirmation token")
-            return .text(500, "Internal Server Error", "Could not generate a confirmation token; nothing was executed.")
-        }
-        confirmLock.lock()
-        let now = Date()
-        pendingConfirms = pendingConfirms.filter { $0.value.expires > now }
-        if pendingConfirms.count >= USBDebugLimits.maxPendingConfirms {
-            let overflow = pendingConfirms.count - USBDebugLimits.maxPendingConfirms + 1
-            let oldest = pendingConfirms.sorted { $0.value.expires < $1.value.expires }.prefix(overflow)
-            for item in oldest { pendingConfirms.removeValue(forKey: item.key) }
-        }
-        pendingConfirms[confirmToken] = PendingConfirm(
-            token: confirmToken, digest: digest, danger: level, warning: warning,
-            expires: now.addingTimeInterval(USBDebugDefaults.confirmTTL))
-        confirmLock.unlock()
-        // Query values can contain plist values or sensitive paths; log only names + digest.
-        print("[usbdebug] PREVIEW ONLY (\(level)) \(req.method) \(redactedTarget(req.target)) digest=\(digest)")
-        return .json(409, "Confirmation Required", [
-            "requiresConfirmation": true,
-            "danger": level,
-            "warning": warning,
-            "digest": digest,
-            "confirmToken": confirmToken,
-            "expiresInSeconds": Int(USBDebugDefaults.confirmTTL),
-            "howToConfirm": "Repeat the EXACT same request with ?confirm=1 and header X-Lara-Confirm-Token: \(confirmToken). NO CHANGES WERE MADE.",
-        ], headers: [USBDebugDefaults.dangerHeader: "\(level): preview only, no changes made"])
-    }
-
-    private func consumeConfirmation(_ req: Request, confirmToken: String,
-                                     scriptData: Data? = nil) -> (Bool, Response?) {
-        let digest = requestDigest(req, scriptData: scriptData)
-        confirmLock.lock()
-        defer { confirmLock.unlock() }
-        guard let pending = pendingConfirms[confirmToken] else {
-            return (false, .conflict(
-                "DANGER: missing or unknown confirmation token. Nothing was executed. Re-run without confirm to get a fresh preview."))
-        }
-        guard pending.expires > Date() else {
-            pendingConfirms.removeValue(forKey: confirmToken)
-            return (false, .conflict("DANGER: confirmation expired. Nothing was executed. Re-run preview."))
-        }
-        guard pending.digest == digest else {
-            pendingConfirms.removeValue(forKey: confirmToken)
-            return (false, .conflict(
-                "DANGER: payload changed after preview (digest mismatch). Nothing was executed. Re-run preview and verify the exact command."))
-        }
-        pendingConfirms.removeValue(forKey: confirmToken)
-        return (true, nil)
     }
 
     private func queryItems(_ url: URL) -> [String: String] {
@@ -2200,7 +2087,7 @@ final class USBDebugServer: ObservableObject {
         rcOpLock.lock()
         defer { rcOpLock.unlock() }
         guard let proc = rcLiveSessionLocked(procName) else {
-            return .conflict("No live RemoteCall session for \(procName); init it first (POST /cmd, two-step).")
+            return .conflict("No live RemoteCall session for \(procName); init it first (POST /cmd).")
         }
         switch rcWriteFileBackedUp(proc, target, data) {
         case .failure(let err):
@@ -2214,7 +2101,7 @@ final class USBDebugServer: ObservableObject {
         rcOpLock.lock()
         defer { rcOpLock.unlock() }
         guard let proc = rcLiveSessionLocked(procName) else {
-            return .conflict("No live RemoteCall session for \(procName); init it first (POST /cmd, two-step).")
+            return .conflict("No live RemoteCall session for \(procName); init it first (POST /cmd).")
         }
         switch rcFsOp(proc, target, op: op) {
         case .success:
@@ -2261,7 +2148,7 @@ final class USBDebugServer: ObservableObject {
     private func rcInitDaemon() -> Response {
         let snapshot = laramgr.shared.stateSnapshot()
         guard let sb = snapshot.sbProc, sb.isTargetAlive, !sb.isBroken else {
-            return .conflict("SpringBoard RemoteCall session required first (POST /cmd rcinit_springboard, two-step)")
+            return .conflict("SpringBoard RemoteCall session required first (POST /cmd rcinit_springboard)")
         }
         let result = rcInitProcessInternal(process: USBDebugTarget.daemon,
                                            service: USBDebugTarget.daemonService,
@@ -2319,7 +2206,7 @@ final class USBDebugServer: ObservableObject {
                 return (proc.pid, got, proc.isTargetAlive)
             }
             guard let (pid, got, alive) = pidResult else {
-                return .conflict("No live remotemanagementd RC session; init it first (two-step)")
+                return .conflict("No live remotemanagementd RC session; init it first")
             }
             return .ok(["ok": true, "pid": Int(pid), "getpid": Int(got), "alive": alive])
         case "rcdestroy":
@@ -2544,7 +2431,6 @@ extension USBDebugServer {
             "maxConnections": USBDebugLimits.maxConnections,
             "maxTotalBufferedBytes": USBDebugLimits.maxTotalBufferedBytes,
             "connectionTimeoutSeconds": USBDebugLimits.connectionTimeout,
-            "maxPendingConfirms": USBDebugLimits.maxPendingConfirms,
             "maxLogLines": USBDebugLimits.maxLogLines,
             "maxFileReadBytes": USBDebugLimits.maxFileReadBytes,
             "maxRCTargetBytes": USBDebugLimits.maxRCTargetBytes,

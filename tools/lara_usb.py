@@ -6,16 +6,16 @@ First forward the device's localhost port over USB:
 
 Then get the token from lara-f2 -> Settings -> USB / Remote Debug:
     export LARA_USB_TOKEN=<token>
-    export LARA_USB_ACK=DANGER        # only when you intend to actually mutate
 
-Safe by default:
+Read-only:
     python3 tools/lara_usb.py status
     python3 tools/lara_usb.py danger
     python3 tools/lara_usb.py plist <path>
 
-Mutations are PREVIEW-ONLY unless BOTH --confirm AND --ack DANGER are given:
-    python3 tools/lara_usb.py plist-set <path> <key> bool true       # preview (no changes)
-    python3 tools/lara_usb.py --confirm --ack DANGER plist-set ...   # executes two-step
+Mutations require 'Allow Dangerous Writes' to be enabled in lara-f2 Settings.
+Once enabled, authenticated mutating commands execute immediately:
+    python3 tools/lara_usb.py plist-set <path> <key> bool true
+    python3 tools/lara_usb.py put <path> <local-file>
 
 For `script`, the HTTP timeout is always at least the server-side JS timeout
 (default 120 s, configurable with --script-timeout 1..600) plus a 15 s grace
@@ -46,7 +46,6 @@ import urllib.request
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 4712
 DEFAULT_TIMEOUT = 60
-DEFAULT_ACK = "DANGER"
 DEFAULT_PROCESS = "remotemanagementd"
 RC_PROCESSES = ("remotemanagementd", "SpringBoard")
 DEFAULT_LISTDIR_LIMIT = 1000
@@ -60,10 +59,6 @@ SCRIPT_HTTP_GRACE_SECONDS = 15
 SCRIPT_CONTENT_TYPE = "text/javascript; charset=utf-8"
 RETRY_BACKOFF_SECONDS = 0.25
 RETRYABLE_HTTP_STATUSES = (502, 503, 504)
-
-
-class PreviewOnly(Exception):
-    """Raised after a preview when --confirm was not supplied."""
 
 
 class Client:
@@ -96,19 +91,14 @@ class Client:
         return url
 
     def request(self, method, path, *, params=None, data=None, content_type=None,
-                confirm_token=None, timeout=None):
-        p = dict(params or {})
-        if confirm_token:
-            p["confirm"] = "1"
-        url = self._url(path, p)
+                timeout=None):
+        url = self._url(path, params)
         headers = {
             "X-Lara-Token": self.token,
             "User-Agent": self.user_agent,
         }
         if content_type:
             headers["Content-Type"] = content_type
-        if confirm_token:
-            headers["X-Lara-Confirm-Token"] = confirm_token
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         request_timeout = self.timeout if timeout is None else timeout
         attempts = 1
@@ -157,93 +147,26 @@ class Client:
         except Exception as exc:
             raise RuntimeError(f"invalid JSON response: {text(body)}") from exc
 
-    # -- two-step confirmation --------------------------------------------
-
-    def _show_preview(self, method, path, params, preview):
-        print("\n" + "=" * 72, file=sys.stderr)
-        print(f"  DANGER / {preview.get('danger', 'UNKNOWN')} — PREVIEW ONLY, NO CHANGES MADE",
-              file=sys.stderr)
-        print("=" * 72, file=sys.stderr)
-        print(f"  Request : {method} {path} {params or ''}", file=sys.stderr)
-        print(f"  Digest  : {preview.get('digest')}", file=sys.stderr)
-        print(f"  Expires : {preview.get('expiresInSeconds')}s", file=sys.stderr)
-        print(f"  Warning : {preview.get('warning')}", file=sys.stderr)
-        print("=" * 72 + "\n", file=sys.stderr)
-
-    @staticmethod
-    def _preview_from_body(body):
-        """Return the preview dict only for the server's confirmation shape."""
-        try:
-            preview = json.loads(body)
-        except Exception:
-            return None
-        if not isinstance(preview, dict):
-            return None
-        token = preview.get("confirmToken")
-        if not isinstance(token, str) or not token:
-            return None
-        if "requiresConfirmation" in preview and preview.get("requiresConfirmation") is not True:
-            return None
-        return preview
-
-    def _execute_confirmed(self, method, path, *, params=None, data=None, content_type=None,
-                           preview=None, ack=None, interactive=None, timeout=None):
-        if ack != DEFAULT_ACK:
-            raise RuntimeError(f"refusing to execute: --confirm requires --ack {DEFAULT_ACK} "
-                               "(or LARA_USB_ACK=DANGER)")
-        prompt = sys.stdin.isatty() if interactive is None else bool(interactive)
-        if prompt:
-            typed = input("Type DANGER to execute this exact operation: ").strip()
-            if typed != DEFAULT_ACK:
-                print("aborted — nothing was written.", file=sys.stderr)
-                raise PreviewOnly()
-        status2, body2, headers2 = self.request(
-            method, path, params=params, data=data, content_type=content_type,
-            confirm_token=preview["confirmToken"], timeout=timeout)
-        warn(headers2)
-        if status2 >= 400:
-            raise RuntimeError(f"CONFIRMATION FAILED HTTP {status2}: {text(body2).strip()}")
-        return body2
+    # -- mutations ---------------------------------------------------------
 
     def mutate(self, method, path, *, params=None, data=None, content_type=None,
-               confirm=False, ack=None, interactive=None, timeout=None):
-        """Preview a mutating request; execute only with confirm=True + ack DANGER."""
+               timeout=None):
+        """Execute a mutating request directly (requires Allow Dangerous Writes)."""
         status, body, headers = self.request(
-            method, path, params=params, data=data, content_type=content_type, timeout=timeout)
-        warn(headers)
-        if status == 403:
-            raise RuntimeError(f"HTTP 403 (blocked): {text(body).strip()}")
-        if status != 409:
-            raise RuntimeError(f"unexpected preview status {status}: {text(body).strip()}")
-        preview = self._preview_from_body(body)
-        if preview is None:
-            raise RuntimeError(f"HTTP 409: {text(body).strip()}")
-        self._show_preview(method, path, params, preview)
-        if not confirm:
-            print("PREVIEW ONLY — nothing was written. Inspect the target, then re-run with "
-                  "--confirm --ack DANGER to execute.", file=sys.stderr)
-            raise PreviewOnly()
-        return self._execute_confirmed(
             method, path, params=params, data=data, content_type=content_type,
-            preview=preview, ack=ack, interactive=interactive, timeout=timeout)
+            timeout=timeout)
+        warn(headers)
+        if status >= 400:
+            raise RuntimeError(f"HTTP {status}: {text(body).strip()}")
+        return body
 
     def raw(self, method, path, *, params=None, data=None, content_type=None,
-            confirm=False, ack=None, interactive=None, timeout=None):
-        """Call any endpoint; mutating endpoints still go through preview/confirm."""
+            timeout=None):
+        """Call any endpoint and return the raw response body."""
         status, body, headers = self.request(
-            method, path, params=params, data=data, content_type=content_type, timeout=timeout)
+            method, path, params=params, data=data, content_type=content_type,
+            timeout=timeout)
         warn(headers)
-        if status == 409:
-            preview = self._preview_from_body(body)
-            if preview is not None:
-                self._show_preview(method, path, params, preview)
-                if not confirm:
-                    print("PREVIEW ONLY — nothing was written. Inspect the target, then re-run with "
-                          "--confirm --ack DANGER to execute.", file=sys.stderr)
-                    raise PreviewOnly()
-                return self._execute_confirmed(
-                    method, path, params=params, data=data, content_type=content_type,
-                    preview=preview, ack=ack, interactive=interactive, timeout=timeout)
         if status >= 400:
             raise RuntimeError(f"HTTP {status}: {text(body).strip()}")
         return body
@@ -287,14 +210,13 @@ class Client:
             params["length"] = str(length)
         return self.call("GET", "/file", params=params)
 
-    def write_file(self, path, data, *, confirm=False, ack=None, interactive=None):
-        return text(self.mutate("PUT", "/file", params={"path": path}, data=data,
-                                confirm=confirm, ack=ack, interactive=interactive))
+    def write_file(self, path, data):
+        return text(self.mutate("PUT", "/file", params={"path": path}, data=data))
 
     def plist_read(self, path):
         return self.call_json("GET", "/plist", params={"path": path})
 
-    def plist_set(self, path, key, value_type, value, *, confirm=False, ack=None, interactive=None):
+    def plist_set(self, path, key, value_type, value):
         if value_type == "bool":
             raw = str(value).strip().lower()
             if raw not in ("true", "false", "1", "0"):
@@ -316,42 +238,37 @@ class Client:
         return text(self.mutate("POST", "/plist", params={
             "path": path, "op": "set", "key": key,
             "type": value_type, "value": value,
-        }, confirm=confirm, ack=ack, interactive=interactive))
+        }))
 
-    def plist_remove(self, path, key, *, confirm=False, ack=None, interactive=None):
+    def plist_remove(self, path, key):
         return text(self.mutate("POST", "/plist", params={
             "path": path, "op": "remove", "key": key,
-        }, confirm=confirm, ack=ack, interactive=interactive))
+        }))
 
     def rc_read_file(self, process, path, max_bytes=DEFAULT_RC_MAX):
         return self.call("GET", "/rc/file", params={
             "path": path, "process": process, "max": str(int(max_bytes))})
 
-    def rc_write_file(self, process, path, data, *, confirm=False, ack=None, interactive=None):
+    def rc_write_file(self, process, path, data):
         return text(self.mutate("PUT", "/rc/file", params={
-            "path": path, "process": process}, data=data,
-            confirm=confirm, ack=ack, interactive=interactive))
+            "path": path, "process": process}, data=data))
 
-    def rc_delete(self, process, path, *, confirm=False, ack=None, interactive=None):
+    def rc_delete(self, process, path):
         return text(self.mutate("POST", "/rc/delete", params={
-            "path": path, "process": process},
-            confirm=confirm, ack=ack, interactive=interactive))
+            "path": path, "process": process}))
 
-    def rc_mkdir(self, process, path, *, confirm=False, ack=None, interactive=None):
+    def rc_mkdir(self, process, path):
         return text(self.mutate("POST", "/rc/mkdir", params={
-            "path": path, "process": process},
-            confirm=confirm, ack=ack, interactive=interactive))
+            "path": path, "process": process}))
 
-    def cmd(self, action, signal=None, *, confirm=False, ack=None, interactive=None):
+    def cmd(self, action, signal=None):
         payload = {"action": action}
         if action == "signal_remotemanagementd":
             payload["signal"] = 19 if signal is None else int(signal)
         body = json.dumps(payload).encode()
-        return text(self.mutate("POST", "/cmd", data=body, content_type="application/json",
-                                confirm=confirm, ack=ack, interactive=interactive))
+        return text(self.mutate("POST", "/cmd", data=body, content_type="application/json"))
 
-    def script(self, code=None, path=None, timeout=None, *, confirm=False, ack=None,
-               interactive=None):
+    def script(self, code=None, path=None, timeout=None):
         params = {}
         if timeout is None:
             server_timeout = SCRIPT_DEFAULT_TIMEOUT
@@ -374,7 +291,6 @@ class Client:
             raise ValueError("script needs source code or an on-device path")
         payload = self.mutate("POST", "/script", params=params or None, data=body,
                               content_type=SCRIPT_CONTENT_TYPE,
-                              confirm=confirm, ack=ack, interactive=interactive,
                               timeout=http_timeout)
         return json.loads(payload.decode("utf-8", "replace"))
 
@@ -534,15 +450,6 @@ def parse_query_pairs(items):
     return query
 
 
-def add_confirm_flags(p, *, subparser=False):
-    confirm_default = argparse.SUPPRESS if subparser else False
-    ack_default = argparse.SUPPRESS if subparser else os.environ.get("LARA_USB_ACK")
-    p.add_argument("--confirm", action="store_true", default=confirm_default,
-                   help="actually execute after preview (requires --ack DANGER)")
-    p.add_argument("--ack", default=ack_default,
-                   help="must be exactly DANGER to authorize --confirm")
-
-
 def build_parser():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -555,12 +462,10 @@ def build_parser():
                          f"{SCRIPT_HTTP_GRACE_SECONDS}s)")
     ap.add_argument("--retries", type=int, default=0,
                     help="retry safe read-only requests on transient transport errors")
-    # Global confirm flags so they can precede or follow the subcommand.
-    add_confirm_flags(ap)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="device/server state")
-    sub.add_parser("danger", help="show all danger warnings and required flow")
+    sub.add_parser("danger", help="show all danger warnings and mutation policy")
     sub.add_parser("capabilities", help="GET /v1/capabilities (RPC method manifest)")
     p = sub.add_parser("logs", help="tail app logs")
     p.add_argument("lines", nargs="?", type=int, default=200)
@@ -594,47 +499,41 @@ def build_parser():
     p.add_argument("--max", type=int, default=DEFAULT_RC_MAX)
     p.add_argument("--out", help="write bytes to this local file")
 
-    p = sub.add_parser("rc-put", help="write a file INSIDE a RemoteCall target (PREVIEW by default; CRITICAL)")
+    p = sub.add_parser("rc-put", help="write a file INSIDE a RemoteCall target (CRITICAL; requires Allow Dangerous Writes)")
     p.add_argument("path")
     p.add_argument("file", nargs="?", help="local file to upload")
     p.add_argument("--data", help="literal string to write")
     p.add_argument("--stdin", action="store_true", help="read bytes from stdin")
     p.add_argument("--process", default=DEFAULT_PROCESS, choices=list(RC_PROCESSES))
-    add_confirm_flags(p, subparser=True)
 
-    p = sub.add_parser("rc-delete", help="unlink a path INSIDE a RemoteCall target (PREVIEW by default; CRITICAL)")
+    p = sub.add_parser("rc-delete", help="unlink a path INSIDE a RemoteCall target (CRITICAL; requires Allow Dangerous Writes)")
     p.add_argument("path")
     p.add_argument("--process", default=DEFAULT_PROCESS, choices=list(RC_PROCESSES))
-    add_confirm_flags(p, subparser=True)
 
-    p = sub.add_parser("rc-mkdir", help="mkdir INSIDE a RemoteCall target (PREVIEW by default; CRITICAL)")
+    p = sub.add_parser("rc-mkdir", help="mkdir INSIDE a RemoteCall target (CRITICAL; requires Allow Dangerous Writes)")
     p.add_argument("path")
     p.add_argument("--process", default=DEFAULT_PROCESS, choices=list(RC_PROCESSES))
-    add_confirm_flags(p, subparser=True)
 
-    p = sub.add_parser("put", help="write a file (PREVIEW by default; dangerous)")
+    p = sub.add_parser("put", help="write a file (dangerous; requires Allow Dangerous Writes)")
     p.add_argument("path")
     p.add_argument("file", nargs="?", help="local file to upload")
     p.add_argument("--data", help="literal string to write")
     p.add_argument("--stdin", action="store_true", help="read bytes from stdin")
-    add_confirm_flags(p, subparser=True)
 
     p = sub.add_parser("plist", help="read a plist as JSON")
     p.add_argument("path")
 
-    p = sub.add_parser("plist-set", help="set a dot-separated key (PREVIEW by default; dangerous)")
+    p = sub.add_parser("plist-set", help="set a dot-separated key (dangerous; requires Allow Dangerous Writes)")
     p.add_argument("path")
     p.add_argument("key")
     p.add_argument("type", choices=["bool", "int", "string"])
     p.add_argument("value")
-    add_confirm_flags(p, subparser=True)
 
-    p = sub.add_parser("plist-remove", help="remove a key (PREVIEW by default; dangerous)")
+    p = sub.add_parser("plist-remove", help="remove a key (dangerous; requires Allow Dangerous Writes)")
     p.add_argument("path")
     p.add_argument("key")
-    add_confirm_flags(p, subparser=True)
 
-    p = sub.add_parser("cmd", help="allowlisted action (PREVIEW by default; dangerous)")
+    p = sub.add_parser("cmd", help="allowlisted action (dangerous; requires Allow Dangerous Writes)")
     p.add_argument("action", choices=["run", "vfsinit", "sbxescape", "screentime_disable",
                                       "screentime_enable", "respring",
                                       "rcinit_springboard", "rcinit_remotemanagementd",
@@ -643,9 +542,8 @@ def build_parser():
     p.add_argument("--signal", type=int, default=19,
                    help="for signal_remotemanagementd: 9 KILL, 15 TERM, 17 STOP, 19 CONT")
     p.add_argument("signal_value", nargs="?", type=int, default=None, help=argparse.SUPPRESS)
-    add_confirm_flags(p, subparser=True)
 
-    p = sub.add_parser("script", help="run JavaScript INSIDE lara (PREVIEW by default; CRITICAL)")
+    p = sub.add_parser("script", help="run JavaScript INSIDE lara (CRITICAL; requires Allow Dangerous Writes)")
     p.add_argument("file", nargs="?", help="local .js file to upload (or - for stdin)")
     p.add_argument("--code", help="JS source string (or - for stdin)")
     p.add_argument("--path", help="run a .js file already on the device")
@@ -654,7 +552,6 @@ def build_parser():
                         f"({SCRIPT_TIMEOUT_MIN}-{SCRIPT_TIMEOUT_MAX}, default "
                         f"{SCRIPT_DEFAULT_TIMEOUT}); HTTP timeout is raised to at "
                         f"least script timeout + {SCRIPT_HTTP_GRACE_SECONDS}s")
-    add_confirm_flags(p, subparser=True)
 
     p = sub.add_parser("rpc", help="JSON-RPC 2.0 call or batch over POST /v1/rpc")
     p.add_argument("method", nargs="?", help="RPC method (e.g. system.status)")
@@ -666,7 +563,7 @@ def build_parser():
     p.add_argument("--request", metavar="FILE",
                    help="send a complete JSON-RPC request object/batch from file or stdin")
 
-    p = sub.add_parser("raw", help="call any HTTP endpoint (two-step for mutating ones)")
+    p = sub.add_parser("raw", help="call any HTTP endpoint")
     p.add_argument("method", help="HTTP method (GET, PUT, POST, ...)")
     p.add_argument("path", help="endpoint path (e.g. /status or /v1/status)")
     p.add_argument("--query", action="append", default=[], metavar="KEY=VALUE",
@@ -677,7 +574,6 @@ def build_parser():
     p.add_argument("--content-type", default=None)
     p.add_argument("--out", help="write response bytes to this local file")
     p.add_argument("--raw", action="store_true", help="write response bytes instead of pretty JSON")
-    add_confirm_flags(p, subparser=True)
 
     sub.add_parser("repl", help="interactive command loop")
     return ap
@@ -689,9 +585,7 @@ def print_listdir(obj):
         print(f"{entry.get('name', '')}{suffix}  [{entry.get('kind', '?')}]")
 
 
-def dispatch(client, args, *, allow_confirm=True):
-    confirm = bool(getattr(args, "confirm", False) and allow_confirm)
-    ack = getattr(args, "ack", None)
+def dispatch(client, args):
     cmd = args.cmd
 
     if cmd == "status":
@@ -724,29 +618,27 @@ def dispatch(client, args, *, allow_confirm=True):
         write_output(data, args.out)
     elif cmd == "rc-put":
         payload = read_payload(args.file, args.data, args.stdin, what="rc-put")
-        out = client.rc_write_file(args.process, args.path, payload,
-                                   confirm=confirm, ack=ack)
+        out = client.rc_write_file(args.process, args.path, payload)
         print(out, end="")
     elif cmd in ("rc-delete", "rc-mkdir"):
         fn = client.rc_delete if cmd == "rc-delete" else client.rc_mkdir
-        out = fn(args.process, args.path, confirm=confirm, ack=ack)
+        out = fn(args.process, args.path)
         print(out, end="")
     elif cmd == "put":
         payload = read_payload(args.file, args.data, args.stdin, what="put")
-        out = client.write_file(args.path, payload, confirm=confirm, ack=ack)
+        out = client.write_file(args.path, payload)
         print(out, end="")
     elif cmd == "plist":
         print_json(client.plist_read(args.path))
     elif cmd == "plist-set":
-        out = client.plist_set(args.path, args.key, args.type, args.value,
-                               confirm=confirm, ack=ack)
+        out = client.plist_set(args.path, args.key, args.type, args.value)
         print(out, end="")
     elif cmd == "plist-remove":
-        out = client.plist_remove(args.path, args.key, confirm=confirm, ack=ack)
+        out = client.plist_remove(args.path, args.key)
         print(out, end="")
     elif cmd == "cmd":
         signal = args.signal_value if getattr(args, "signal_value", None) is not None else args.signal
-        out = client.cmd(args.action, signal=signal, confirm=confirm, ack=ack)
+        out = client.cmd(args.action, signal=signal)
         print_json(out)
     elif cmd == "script":
         if args.code is not None:
@@ -764,8 +656,7 @@ def dispatch(client, args, *, allow_confirm=True):
             path = args.path
         else:
             raise ValueError("script needs a local .js file, --code, or --path")
-        result = client.script(code=code, path=path, timeout=args.script_timeout,
-                               confirm=confirm, ack=ack)
+        result = client.script(code=code, path=path, timeout=args.script_timeout)
         print_json(result)
     elif cmd == "rpc":
         if args.request:
@@ -797,7 +688,7 @@ def dispatch(client, args, *, allow_confirm=True):
         response = client.raw(
             args.method.upper(), args.path,
             params=parse_query_pairs(args.query), data=body,
-            content_type=args.content_type, confirm=confirm, ack=ack)
+            content_type=args.content_type)
         if args.out:
             write_output(response, args.out)
         elif args.raw:
@@ -811,7 +702,7 @@ def dispatch(client, args, *, allow_confirm=True):
 
 
 def run_repl(client, parser):
-    print("lara-f2 usb repl — mutations are ALWAYS preview-only here; use the CLI with --confirm --ack DANGER to execute.")
+    print("lara-f2 usb repl — mutating commands require 'Allow Dangerous Writes' on the device.")
     while True:
         try:
             line = input("lara> ").strip()
@@ -825,8 +716,8 @@ def run_repl(client, parser):
             print("status | danger | capabilities | diag | backups | logs [N] | cat PATH [--out FILE] [--offset N --length N] | plist PATH")
             print("listdir PATH [--json] | stat PATH | tree PATH [--depth N --max N]  (read-only)")
             print("rc-cat PATH [--process remotemanagementd|SpringBoard] [--out FILE]  (intrusive RC read)")
-            print("rpc METHOD [--params JSON] | raw METHOD PATH [--query K=V]  (read-only / previews)")
-            print("put|rc-put|plist-set|plist-remove|cmd|script ...  (preview-only; execute via CLI --confirm --ack DANGER)")
+            print("rpc METHOD [--params JSON] | raw METHOD PATH [--query K=V]")
+            print("put|rc-put|plist-set|plist-remove|cmd|script ...  (mutating; requires Allow Dangerous Writes)")
             continue
         try:
             parsed = parser.parse_args(shlex.split(line))
@@ -834,12 +725,8 @@ def run_repl(client, parser):
             continue
         if parsed.cmd in ("repl", None):
             continue
-        # REPL never executes mutations, even if --confirm was typed.
-        parsed.confirm = False
         try:
-            dispatch(client, parsed, allow_confirm=False)
-        except PreviewOnly:
-            pass
+            dispatch(client, parsed)
         except (RuntimeError, ValueError, OSError) as e:
             print(f"error: {e}", file=sys.stderr)
 
@@ -857,9 +744,7 @@ def main(argv=None):
         return
 
     try:
-        dispatch(client, args, allow_confirm=True)
-    except PreviewOnly:
-        sys.exit(2)
+        dispatch(client, args)
     except (RuntimeError, ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(1)

@@ -10,7 +10,7 @@ mutation gates.
 
 | File | Purpose |
 |---|---|
-| `lara/classes/USBDebugServer.swift` | `NWListener` HTTP server, auth-before-body, connection/timeout caps, routing, danger/confirm gate, digest canonicalization, filesystem/plist/RC helpers, backup/pruning, allowlisted `/cmd` actions, script runtime host, JSON-RPC dispatch |
+| `lara/classes/USBDebugServer.swift` | `NWListener` HTTP server, auth-before-body, connection/timeout caps, routing, dangerous-writes gate, filesystem/plist/RC helpers, backup/pruning, allowlisted `/cmd` actions, script runtime host, JSON-RPC dispatch |
 | `lara/classes/USBDebugConfig.swift` | Shared defaults, limits/timeouts, header names, UserDefaults keys, backup caps, RC timeouts, script/memory caps, RPC validation limits, paths |
 | `lara/classes/USBDebugScriptPrelude.swift` | JavaScript prelude evaluated in every `/script` context; exposes `lara.*`, `lara.rc.*`, kernel/host native helpers with strict UTF-8/base64 handling and byte helpers |
 | `lara/classes/USBDebugToolkit.js` | Bundled research toolkit auto-loaded into `/script` contexts as `lara.x` |
@@ -66,36 +66,26 @@ launch/URL calls do not depend on the HID entitlement. Even in an entitled build
 HID dispatch acceptance cannot be verified (see the HID section in
 [`DAEMON_AUTOMATION.md`](DAEMON_AUTOMATION.md)).
 
-## DANGER model (no one-shot mutations)
+## DANGER model (dangerous writes gate)
 
-Every mutating HTTP endpoint is gated by **three** independent safeguards:
+Every mutating HTTP endpoint (`PUT /file`, `PUT /rc/file`, `POST /plist`, `POST /cmd`,
+`POST /rc/delete`, `POST /rc/mkdir`, `POST /script`) requires authentication and is gated by
+**one** explicit opt-in:
 
-1. **Settings opt-in:** `Allow Dangerous Writes` is OFF by default. Without it, every
+1. **Authentication:** all requests require `X-Lara-Token`.
+2. **Settings opt-in:** `Allow Dangerous Writes` is OFF by default. Without it, every
    mutating endpoint returns `403 Forbidden` with the full danger warning and makes no change.
-2. **Preview-only default:** calling `PUT /file`, `PUT /rc/file`, `POST /plist`, `POST /cmd`,
-   `POST /rc/delete`, `POST /rc/mkdir`, or `POST /script` without `?confirm=1` **never writes
-   anything**. It returns `409 Confirmation Required` with `danger`, `warning`, a SHA-256
-   `digest` of the exact request+body, and a short-lived `confirmToken` (TTL 120 s).
-   `GET /danger` returns the manifest of warning levels, required flow, and RPC policy.
-3. **Exact-payload second step:** repeat the identical request with `?confirm=1` and
-   `X-Lara-Confirm-Token: <token>`. The server rejects unknown/expired tokens, any payload
-   whose digest differs from the preview, or a request that is not byte/field-identical. The
-   host client additionally requires `--confirm --ack DANGER` and prompts for `DANGER` on a
-   TTY; otherwise it exits after the preview with code 2.
+3. **Direct execution:** once authenticated and `Allow Dangerous Writes` is enabled, the
+   mutating request executes immediately. There is no preview, digest, or confirmation-token
+   second step. `GET /danger` returns the manifest of warning levels, mutation policy, RPC
+   policy, and endpoint risk/warning entries.
 
-Digest details: the server canonicalizes method, URL path, and query parameters (sorted by
-name then value, excluding `confirm`) using length-prefixed fields, then hashes the request
-body; for `POST /script?path=<abs>` it reads the script file once and binds those exact bytes
-into the digest so changing the file between preview and confirm fails verification. Pending
-previews are capped at **128**; expired ones are pruned and the oldest are evicted first.
-Regenerating the auth token clears pending confirms. Preview logs redact query values
-(names only) and print the digest.
+Mutating responses include an `X-Lara-Danger` header with the level and warning for the
+operation that executed. Sensitive reads (`disabled.plist`, `EffectiveUserSettings`,
+`ConfigurationProfiles`, `RMAdminStore`, `ManagedSettings`, `ScreenTimeAgent`,
+`CloudConfigurationDetails`) also return an `X-Lara-Danger` warning header.
 
-Sensitive reads (`disabled.plist`, `EffectiveUserSettings`, `ConfigurationProfiles`,
-`RMAdminStore`, `ManagedSettings`, `ScreenTimeAgent`, `CloudConfigurationDetails`) return an
-`X-Lara-Danger` warning header.
-
-`POST /v1/rpc` is not part of the HTTP preview-token flow; it has its own gates
+`POST /v1/rpc` is not part of the HTTP mutation flow; it has its own gates
 (`Allow Dangerous Writes` for `daemon.enable`/`daemon.disable`, `Allow UI Automation RPC` plus
 an active UI session for `ui.*`/`app.*`). See [`DAEMON_AUTOMATION.md`](DAEMON_AUTOMATION.md).
 
@@ -111,8 +101,8 @@ an active UI session for `ui.*`/`app.*`). See [`DAEMON_AUTOMATION.md`](DAEMON_AU
    iproxy 4712 4712
    ```
 
-4. Export the token and use the client. Mutating commands preview first; add
-   `--confirm --ack DANGER` only after inspecting the warning and digest:
+4. Export the token and use the client. Mutating commands execute immediately once
+   `Allow Dangerous Writes` is enabled on the device; read the target first and verify after:
 
    ```bash
    export LARA_USB_TOKEN=<token>
@@ -126,19 +116,13 @@ an active UI session for `ui.*`/`app.*`). See [`DAEMON_AUTOMATION.md`](DAEMON_AU
    python3 tools/lara_usb.py listdir "/private/var/mobile/Library/Application Support/com.apple.remotemanagementd"
    python3 tools/lara_usb.py stat "/private/var/mobile/Library/Application Support/com.apple.remotemanagementd/RMAdminStore-Local.sqlite"
 
-   # Preview (exit code 2, no changes made):
+   # Mutating commands (require Allow Dangerous Writes on the device):
    python3 tools/lara_usb.py plist-set /private/var/mobile/Library/UserConfigurationProfiles/EffectiveUserSettings.plist \
        restrictedBool.allowAppRemoval.value bool true
-   # Execute the exact same operation after verifying preview:
-   python3 tools/lara_usb.py --confirm --ack DANGER plist-set \
-       /private/var/mobile/Library/UserConfigurationProfiles/EffectiveUserSettings.plist \
-       restrictedBool.allowAppRemoval.value bool true
 
-   python3 tools/lara_usb.py put /path/to/target /local/file                  # preview
-   python3 tools/lara_usb.py --confirm --ack DANGER put /path/to/target /local/file
-   python3 tools/lara_usb.py cmd screentime_disable                           # preview
-   python3 tools/lara_usb.py --confirm --ack DANGER cmd screentime_disable
-   python3 tools/lara_usb.py repl                                             # read-only + previews
+   python3 tools/lara_usb.py put /path/to/target /local/file
+   python3 tools/lara_usb.py cmd screentime_disable
+   python3 tools/lara_usb.py repl                                             # interactive CLI
    ```
 
 ### JSON-RPC and generic endpoints
@@ -159,8 +143,8 @@ python3 tools/lara_usb.py raw GET /v1/status
 python3 tools/lara_usb.py raw POST /v1/rpc --data '{"jsonrpc":"2.0","id":1,"method":"system.status"}'
 ```
 
-`rpc` methods keep their RPC-specific gates and do not use the HTTP preview/confirm flow.
-`raw` handles the regular HTTP endpoints, including preview/confirm for mutating ones.
+`rpc` methods keep their RPC-specific gates. `raw` handles the regular HTTP endpoints,
+including direct execution of mutating ones when `Allow Dangerous Writes` is enabled.
 JSON-RPC notifications (valid request without `id`) and all-notification batches return HTTP
 204 with no body; the CLI handles the empty response without error.
 
@@ -177,8 +161,8 @@ print(c.status())
 print(c.rpc("system.status"))
 print(c.rpc_batch(["system.status", "ui.capabilities"]))
 data = c.read_file("/private/var/db/com.apple.xpc.launchd/disabled.plist")
-# Mutating helpers preview and raise PreviewOnly unless confirm=True and ack="DANGER":
-c.plist_set(path, "key.path", "bool", "true", confirm=False)
+# Mutating helpers execute directly (device must have Allow Dangerous Writes enabled):
+c.plist_set(path, "key.path", "bool", "true")
 ```
 
 The client never prints the auth token. `--retries N` (or `Client(..., retries=N)`) only
@@ -193,8 +177,7 @@ that script request to at least `N + 15` seconds (default script HTTP timeout is
 All requests require `X-Lara-Token: <token>`. Default bind is `127.0.0.1:4712` (USB-only
 via `iproxy`); "Allow LAN binding" switches to `0.0.0.0` and should be left off. The server
 generates a 24-byte random hex token (`SecRandomCopyBytes`); random-generation failures fail
-closed (an empty token never authenticates) and confirmation-token generation failures return
-HTTP 500 without executing anything. Token comparison is constant-time. Header
+closed (an empty token never authenticates). Token comparison is constant-time. Header
 authentication is checked before a request body is accepted; unauthenticated requests are
 closed with `401` once headers are parsed. HTTP requests are single-request,
 `Connection: close`; headers are capped at 64 KiB (`431`), malformed headers/duplicate header
@@ -206,8 +189,8 @@ JSON-RPC `-32600` error (`id: null`); other endpoints return HTTP `413` plain te
 
 | Endpoint | Description |
 |---|---|
-| `GET /status` | `debugServer` (`running`, `starting`, `daemonOwned`, `lastError`), `dsready`, `vfsready`, `sbxready`, `rcready`, `hasOffsets`, `port`, `lan`, `vfs_isready`, `dangerMode`, `mutationsAllowed`, `twoStepConfirmation`, `rcDaemonAlive`, `daemon` (full daemon status incl. `state`, `failedClosed`, keepalive/server flags, `uiSession`), `uiAutomation` (HID/touch local-preconditions bool), `uiAutomationStatus`, `uiSession` |
-| `GET /danger` | danger banner/level, required preview flow, RPC policy, and endpoint risk/warning entries |
+| `GET /status` | `debugServer` (`running`, `starting`, `daemonOwned`, `lastError`), `dsready`, `vfsready`, `sbxready`, `rcready`, `hasOffsets`, `port`, `lan`, `vfs_isready`, `dangerMode`, `mutationsAllowed`, `rcDaemonAlive`, `daemon` (full daemon status incl. `state`, `failedClosed`, keepalive/server flags, `uiSession`), `uiAutomation` (HID/touch local-preconditions bool), `uiAutomationStatus`, `uiSession` |
+| `GET /danger` | danger banner/level, mutation policy, RPC policy, and endpoint risk/warning entries |
 | `GET /v1/status` | versioned status (`apiVersion`): time, device, daemon, UI session, exploit states, transport flags (`port`, `lan`, `dangerousWrites`, `uiAutomationEnabled`), capability summary, full `uiAutomation` and `screenshotStatus` objects |
 | `GET /v1/capabilities` | JSON-RPC `transport` info, general `limits` object, method manifest, UI session policy, error codes, and notes (see `DAEMON_AUTOMATION.md`) |
 | `POST /v1/rpc` | JSON-RPC 2.0 request (single object or batch array up to 32; body cap 1 MiB; oversized body returns HTTP 413 JSON-RPC `-32600` with `id:null`) |
@@ -215,23 +198,23 @@ JSON-RPC `-32600` error (`id: null`); other endpoints return HTTP `413` plain te
 | `GET /listdir?path=<abs>&limit=N` | **READ-ONLY**; tries SBX/POSIX listing (`source: "sbx-contentsOfDirectory"`), then kernel namecache (`kernel-vfs_listdir`), then chdir-resolved kernel vnode (`kernel-chdir-vnode`); no `open()` of entries, so EPERM-denied dirs can still list by name/type. `limit` 1...10000 default 1000; response `count` total, `truncated`, `entries` |
 | `GET /stat?path=<abs>` | **READ-ONLY**; `stat()` attributes + kernel size (`vfs_filesize`/`vfs_vnodefilesize`) + APFS uid/gid/mode via namecache vnode (`vnodebychdir`/`vn_childvnode`/`vn_fsnode`/`apfs_get*`) — no `open()` |
 | `GET /file?path=<abs>` | raw file bytes (+ `X-Lara-Danger` on sensitive paths); optional ranged read with `length` 1...64 MiB (`offset` defaults to 0 if omitted) or full read (cap 64 MiB) |
-| `PUT /file?path=<abs>` | **CRITICAL, two-step**; overwrite file. Existing targets are backed up and the write aborts if backup fails. Root/VFS targets require an existing readable file and new data `<=` original size (`.plist` targets are newline-padded); app-writable (`Documents/` or tmp) targets use atomic write and may grow |
+| `PUT /file?path=<abs>` | **CRITICAL; requires Allow Dangerous Writes**; overwrite file. Existing targets are backed up and the write aborts if backup fails. Root/VFS targets require an existing readable file and new data `<=` original size (`.plist` targets are newline-padded); app-writable (`Documents/` or tmp) targets use atomic write and may grow |
 | `GET /plist?path=<abs>` | plist as JSON (falls back to 200 text description for a non-JSON-compatible root) |
-| `POST /plist?path=<abs>&op=set\|remove&key=<dot.path>&type=bool\|int\|string&value=...` | **CRITICAL, two-step**; targeted plist edit (bool accepts `true/false/1/0`; int base-10 integer; string raw). Reads target once, encodes XML then binary fallback if too large, requires result `<=` original size, pads with `\n` to original length, backs up via `writeFile` |
+| `POST /plist?path=<abs>&op=set\|remove&key=<dot.path>&type=bool\|int\|string&value=...` | **CRITICAL; requires Allow Dangerous Writes**; targeted plist edit (bool accepts `true/false/1/0`; int base-10 integer; string raw). Reads target once, encodes XML then binary fallback if too large, requires result `<=` original size, pads with `\n` to original length, backs up via `writeFile` |
 | `GET /diag` | **READ-ONLY**; bundle version/build, OS, machine, uptime, exploit/VFS/SBX/RC states, `rcDaemonProcess`, `rcDaemonAlive`, `mutationsAllowed`, `lan`, `port` |
 | `GET /tree?path=<abs>&depth=N&max=N` | **READ-ONLY**; recursive SBX listing (`depth` 0...4, default 2; `max` default 1000, cap 10000); response `count`/`truncated`; sandbox-denied dirs fail (use `/listdir`) |
 | `GET /backups` | **READ-ONLY**; list `Documents/USBDebugBackups/` (last 200 names; `count` shown, `total` total entries, `backups[{name,size}]`) |
 | `GET /rc/file?process=<remotemanagementd\|SpringBoard>&path=<abs>&max=N` | **INTRUSIVE READ**; file read executed inside the target process via its RemoteCall session (bypasses sandbox container denial for owning-process paths, e.g. RMAdminStore); requires a live session (409 otherwise); `process` defaults to `remotemanagementd`; `max` 1...64 MiB default 16 MiB |
-| `PUT /rc/file?process=<…>&path=<abs>` | **CRITICAL, two-step**; in-target write (body cap 64 MiB). Reads/backs up existing target first (targets >64 MiB are refused rather than truncated-backup; ENOENT skips backup), stages payload before opening/truncating, writes then truncates/fsyncs, reads back and SHA-256 verifies; backup failure aborts, verification failure returns an error |
-| `POST /rc/delete?process=<…>&path=<abs>` | **CRITICAL, two-step**; in-target `unlink` (no backup; irreversible) |
-| `POST /rc/mkdir?process=<…>&path=<abs>` | **CRITICAL, two-step**; in-target `mkdir` 0755 |
-| `POST /cmd` actions `run`, `vfsinit`, `sbxescape`, `screentime_disable`, `screentime_enable`, `respring`, `rcinit_springboard`, `rcinit_remotemanagementd`, `rcgetpid_remotemanagementd`, `rcdestroy`, `signal_remotemanagementd` (`{"signal":9\|15\|17\|19}`) | **CRITICAL, two-step**; RemoteCall session lifecycle (SpringBoard first, then daemon), POSIX signals to remotemanagementd (`9/15/17/19` only; requires a live daemon session for its PID), and allowlisted live actions. Session init is serialized/generation-guarded (see `DAEMON_AUTOMATION.md`); RemoteCall calls use a 10 s per-call timeout |
-| `POST /script` (JS body or `?path=<abs>`, optional `&timeout=<seconds>` default 120 clamp 1...600, optional `&keeprc=1`) | **CRITICAL, two-step**; runs UTF-8 JavaScript inside lara with full native capability bridge (see Scripting below) — updates via `/file` + `/script` need no rebuild |
+| `PUT /rc/file?process=<…>&path=<abs>` | **CRITICAL; requires Allow Dangerous Writes**; in-target write (body cap 64 MiB). Reads/backs up existing target first (targets >64 MiB are refused rather than truncated-backup; ENOENT skips backup), stages payload before opening/truncating, writes then truncates/fsyncs, reads back and SHA-256 verifies; backup failure aborts, verification failure returns an error |
+| `POST /rc/delete?process=<…>&path=<abs>` | **CRITICAL; requires Allow Dangerous Writes**; in-target `unlink` (no backup; irreversible) |
+| `POST /rc/mkdir?process=<…>&path=<abs>` | **CRITICAL; requires Allow Dangerous Writes**; in-target `mkdir` 0755 |
+| `POST /cmd` actions `run`, `vfsinit`, `sbxescape`, `screentime_disable`, `screentime_enable`, `respring`, `rcinit_springboard`, `rcinit_remotemanagementd`, `rcgetpid_remotemanagementd`, `rcdestroy`, `signal_remotemanagementd` (`{"signal":9\|15\|17\|19}`) | **CRITICAL; requires Allow Dangerous Writes**; RemoteCall session lifecycle (SpringBoard first, then daemon), POSIX signals to remotemanagementd (`9/15/17/19` only; requires a live daemon session for its PID), and allowlisted live actions. Session init is serialized/generation-guarded (see `DAEMON_AUTOMATION.md`); RemoteCall calls use a 10 s per-call timeout |
+| `POST /script` (JS body or `?path=<abs>`, optional `&timeout=<seconds>` default 120 clamp 1...600, optional `&keeprc=1`) | **CRITICAL; requires Allow Dangerous Writes**; runs UTF-8 JavaScript inside lara with full native capability bridge (see Scripting below) — updates via `/file` + `/script` need no rebuild |
 
-Mutating HTTP endpoints: first call returns `409` preview with `confirmToken`; repeat with
-`?confirm=1` and `X-Lara-Confirm-Token: <token>` within 120 s to execute. All `path` values
-must be absolute, at most 4096 UTF-8 bytes, contain no `..` path component, and contain no NUL
-or control characters (`< 0x20`, `0x7F`). Script-side local filesystem helpers
+Mutating HTTP endpoints execute immediately once authenticated and `Allow Dangerous Writes`
+is enabled, and return `403 Forbidden` with the danger warning when the toggle is off. All
+`path` values must be absolute, at most 4096 UTF-8 bytes, contain no `..` path component, and
+contain no NUL or control characters (`< 0x20`, `0x7F`). Script-side local filesystem helpers
 (`lara.mkdir`/`remove`/`rename`/`copy`/`fileExists`) are direct Foundation operations on
 lara's own filesystem and do not add this path validation or the backup wrapper.
 
@@ -333,16 +316,14 @@ Safety/format constraints:
   [`docs/HANDOFF_SCREENTIME_API.md`](HANDOFF_SCREENTIME_API.md), and the toolkit header for
   usage.
 - Scripts run with lara's full privileges: no per-write confirmation inside the script; the
-  two-step `Allow Dangerous Writes` + confirm gate at `POST /script` launch is the control
-  point. Scripts are serialized globally (`scriptLock`), and RemoteCall operations are
-  serialized with the HTTP RC helpers.
+  `Allow Dangerous Writes` gate at `POST /script` launch is the control point. Scripts are
+  serialized globally (`scriptLock`), and RemoteCall operations are serialized with the HTTP
+  RC helpers.
 - Scripts run with a JavaScriptCore execution-time watchdog:
   `POST /script?timeout=<seconds>` (default 120, clamped to 1...600; non-finite falls back to
   default). The watchdog terminates runaway pure-JS execution, but cannot preempt a native
-  `lara.sleep()` call or another long blocking native call. `POST /script?path=` binds the
-  referenced file's contents into the confirmation digest, so changing the on-device script
-  between preview and confirm fails the digest check; the same bytes are executed (no TOCTOU
-  re-read).
+  `lara.sleep()` call or another long blocking native call. `POST /script?path=` reads the
+  referenced file once and executes those exact bytes (no TOCTOU re-read).
 - `__logs`/print output is returned as `logs`; success is
   `{"ok":true,"result":<string>,"logs":[...]}` and script/prelude/toolkit exceptions return
   HTTP 500 `{"ok":false,"error":...,"logs":[...]}`. By default (`keeprc` absent/false),
@@ -351,7 +332,7 @@ Safety/format constraints:
   Pass `?keeprc=1` (or `?keeprc=true`) to keep sessions created by the script as well.
   Calling `lara.rc.destroy()` inside the script destroys all daemon sessions plus the
   SpringBoard session, including preexisting ones.
-- CLI: `python3 tools/lara_usb.py --confirm --ack DANGER script local.js` (or `--code '...'` /
+- CLI: `python3 tools/lara_usb.py script local.js` (or `--code '...'` /
   `--path /private/.../Documents/script.js`). Use `--script-timeout N` to set the server-side
   JS timeout (the client HTTP timeout is raised to `N + 15`); the global `--timeout N` still
   controls the HTTP request timeout for all commands and can only raise the script timeout
@@ -385,12 +366,11 @@ Safety/format constraints:
   `/cmd` accepts only the fixed allowlist above. However `POST /script` is arbitrary
   JavaScript executing in-process with native call (`lara.callNative`/`callAddr`), kernel
   R/W, and RemoteCall access, and UI automation injects input/reads screen/clipboard. The
-  two-step `Allow Dangerous Writes` + preview/confirm gate is the control point for HTTP
-  mutations; review scripts and treat the token as a password. Tokens are never included in
-  preview logs; query values are redacted names-only.
+  `Allow Dangerous Writes` gate is the control point for HTTP mutations; review scripts and
+  treat the token as a password. Tokens are never logged.
 * **Limits** are centralized in `USBDebugConfig.swift`: headers 64 KiB, HTTP bodies 64 MiB
   (`/v1/rpc` 1 MiB), max 64 connections, 30 s connection timeout, 128 MiB total buffered
-  bytes, 128 pending confirms, directory listing cap 10,000 entries (default 1,000), tree
+  bytes, directory listing cap 10,000 entries (default 1,000), tree
   depth 0...4 (default 2) and max entries 10,000 (default 1,000), log tail 0...10,000 lines
   (default 200 HTTP / 100 RPC), file read cap 64 MiB, RC default read 16 MiB / max 64 MiB,
   RC per-call timeout 10 s (`rcCallTimeoutMillis`), RC init timeout 60 s, RC target/script
@@ -400,7 +380,7 @@ Safety/format constraints:
   objects).
 * The server is off by default and bound to `127.0.0.1`; `Allow LAN binding` changes it to
   `0.0.0.0` and should be left off. Treat the token as a password and regenerate it if it
-  leaks (regeneration invalidates existing clients and pending confirmations).
+  leaks (regeneration invalidates existing clients).
 * **Verification status:** the bridge/daemon/UI session/screenshot code has been built in
   CI and partially exercised on device, but HID dispatch acceptance, screen-awake preference
   timing/respring behavior, screenshot behavior while locked/backgrounded, and some
