@@ -934,3 +934,7 @@
 "none" = "none";
 "python3 lara_usb.py --token %@ status" = "python3 lara_usb.py --token %@ status";
 "type: %@" = "type: %@";
+
+// UI automation overlay
+"Show UI Automation Overlay" = "Show UI Automation Overlay";
+"Shows a persistent UI AUTOMATION ACTIVE top bar in SpringBoard while a UI session is active, plus transient markers for taps, swipes, buttons, typing, clipboard, screenshots and app actions. Screenshots exclude the overlay by default unless includeOverlay:true is passed." = "Shows a persistent UI AUTOMATION ACTIVE top bar in SpringBoard while a UI session is active, plus transient markers for taps, swipes, buttons, typing, clipboard, screenshots and app actions. Screenshots exclude the overlay by default unless includeOverlay:true is passed.";

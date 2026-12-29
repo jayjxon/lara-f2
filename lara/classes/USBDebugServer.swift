@@ -54,18 +54,24 @@ final class USBDebugServer: ObservableObject {
 
     // SpringBoard RemoteCall UI-automation fallback resources. Protected by
     // rcOpLock (all access happens inside withRCOperationLock).
-    private var sbUIOwner: ObjectIdentifier?
     private var sbUIPid: Int32 = 0
     private var sbUIStubPage: UInt64 = 0
     private var sbUIStubExec: UInt64 = 0
     private var sbUIStubIntBuf: UInt64 = 0
     private var sbUIStubDblBuf: UInt64 = 0
     private var sbUIHIDClient: UInt64 = 0
-    private var sbUISymbolOwner: ObjectIdentifier?
     private var sbUISymbolPid: Int32 = 0
     private var sbUISymbols: [String: UInt64] = [:]
     private var sbUISelectors: [String: UInt64] = [:]
     private var sbUIIdleTimerOwned = false
+    // Coalesced SpringBoard init waiters (main-thread protected).
+    private var sbInitWaiters: [(Bool) -> Void] = []
+    private var sbInitPumping = false
+    private var sbInitAllowBackground = false
+    private var sbInitLastError: String?
+    private let uiGestureCancelLock = NSLock()
+    private var uiGestureCancelGeneration: UInt64 = 0
+    private let uiClipboardOpLock = NSLock()
 
     static func mutationsAllowed() -> Bool {
         UserDefaults.standard.bool(forKey: USBDebugDefaults.mutateKey)
@@ -2134,31 +2140,17 @@ final class USBDebugServer: ObservableObject {
             return .ok(["ok": true, "already": true, "rcready": true],
                        headers: [USBDebugDefaults.dangerHeader: "CRITICAL: RemoteCall session already active"])
         }
-        rcSessionLock.lock()
-        if rcSpringBoardInitInProgress {
-            rcSessionLock.unlock()
-            return .conflict("SpringBoard RemoteCall init is already in progress")
-        }
-        rcSpringBoardInitInProgress = true
-        rcSessionLock.unlock()
-        defer {
-            rcSessionLock.lock()
-            rcSpringBoardInitInProgress = false
-            rcSessionLock.unlock()
-        }
-        let sem = DispatchSemaphore(value: 0)
-        var ok = false
-        laramgr.shared.rcinit(process: USBDebugTarget.springBoard, migbypass: false) { success in
-            ok = success
-            sem.signal()
-        }
-        if sem.wait(timeout: .now() + USBDebugLimits.rcInitTimeout) == .timedOut {
-            return .text(504, "Gateway Timeout",
-                         "RC init (SpringBoard) timed out after \(Int(USBDebugLimits.rcInitTimeout))s; check /status and app logs")
-        }
+        let result = ensureSpringBoardAutomationSession(allowAutoInit: true,
+                                                        allowBackground: true,
+                                                        timeout: USBDebugLimits.rcInitTimeout)
         let fresh = laramgr.shared.stateSnapshot()
-        return .json(ok ? 200 : 500, ok ? "OK" : "Error",
-                     ["ok": ok, "rcready": fresh.rcready, "error": fresh.rcLastError ?? ""])
+        switch result {
+        case .success:
+            return .json(200, "OK", ["ok": true, "rcready": fresh.rcready, "error": ""])
+        case .failure(let err):
+            return .json(500, "Error", ["ok": false, "rcready": fresh.rcready,
+                                         "error": sbSanitizedError(err.message)])
+        }
     }
 
     private func rcInitDaemon() -> Response {
@@ -2280,6 +2272,7 @@ private struct USBRPCMethodSpec {
             "requiresUIAutomation": requiresUIAutomation,
             "requiresSession": requiresSession,
             "requiresDangerousWrites": requiresDangerousWrites,
+            "sessionAlias": requiresSession,
             "params": params,
         ]
     }
@@ -2304,27 +2297,47 @@ private let usbRPCMethodSpecs: [USBRPCMethodSpec] = [
     USBRPCMethodSpec("daemon.enable", mutating: true, danger: true),
     USBRPCMethodSpec("daemon.disable", mutating: true, danger: true),
     USBRPCMethodSpec("ui.capabilities"),
-    USBRPCMethodSpec("ui.session.begin", mutating: true, ui: true, params: ["ttlSeconds"]),
+    USBRPCMethodSpec("ui.session.begin", mutating: true, ui: true,
+                     params: ["ttlSeconds", "overlay"]),
     USBRPCMethodSpec("ui.session.end", mutating: true, params: ["sessionId"]),
     USBRPCMethodSpec("ui.session.status"),
-    USBRPCMethodSpec("ui.tap", mutating: true, ui: true, session: true, params: ["x", "y", "sessionId"]),
+    USBRPCMethodSpec("ui.state", ui: true, session: true, params: ["sessionId"]),
+    USBRPCMethodSpec("ui.wake", mutating: true, ui: true, session: true,
+                     params: ["onlyIfNeeded", "sessionId"]),
+    USBRPCMethodSpec("ui.tap", mutating: true, ui: true, session: true,
+                     params: ["x", "y", "overlay", "sessionId"]),
+    USBRPCMethodSpec("ui.doubleTap", mutating: true, ui: true, session: true,
+                     params: ["x", "y", "intervalMs", "overlay", "sessionId"]),
     USBRPCMethodSpec("ui.longPress", mutating: true, ui: true, session: true,
-                     params: ["x", "y", "duration", "sessionId"]),
+                     params: ["x", "y", "duration", "overlay", "sessionId"]),
     USBRPCMethodSpec("ui.swipe", mutating: true, ui: true, session: true,
-                     params: ["x1", "y1", "x2", "y2", "duration", "sessionId"]),
+                     params: ["x1", "y1", "x2", "y2", "duration", "overlay", "sessionId"]),
     USBRPCMethodSpec("ui.typeText", mutating: true, ui: true, session: true,
-                     params: ["text", "sessionId"]),
-    USBRPCMethodSpec("ui.pressHome", mutating: true, ui: true, session: true, params: ["sessionId"]),
+                     params: ["text", "overlay", "sessionId"]),
+    USBRPCMethodSpec("ui.pressHome", mutating: true, ui: true, session: true,
+                     params: ["overlay", "sessionId"]),
+    USBRPCMethodSpec("ui.pressKey", mutating: true, ui: true, session: true,
+                     params: ["key", "usage", "page", "modifiers", "durationMs", "overlay", "sessionId"]),
     USBRPCMethodSpec("ui.pressButton", mutating: true, ui: true, session: true,
-                     params: ["name", "duration", "sessionId"]),
+                     params: ["name", "duration", "overlay", "sessionId"]),
     USBRPCMethodSpec("ui.setClipboard", mutating: true, ui: true, session: true,
-                     params: ["text", "sessionId"]),
-    USBRPCMethodSpec("ui.getClipboard", ui: true, session: true, params: ["sessionId"]),
-    USBRPCMethodSpec("ui.screenshot", ui: true, session: true, params: ["format", "quality", "maxWidth", "sessionId"]),
+                     params: ["text", "overlay", "sessionId"]),
+    USBRPCMethodSpec("ui.getClipboard", ui: true, session: true,
+                     params: ["overlay", "sessionId"]),
+    USBRPCMethodSpec("ui.screenshot", ui: true, session: true,
+                     params: ["format", "quality", "maxWidth", "includeOverlay", "sessionId"]),
+    USBRPCMethodSpec("ui.waitFor", ui: true, session: true,
+                     params: ["conditions", "requireAll", "timeoutMs", "pollMs", "sessionId"]),
     USBRPCMethodSpec("app.launch", mutating: true, ui: true, session: true,
-                     params: ["bundleId", "sessionId"]),
+                     params: ["bundleId", "overlay", "sessionId"]),
     USBRPCMethodSpec("app.openURL", mutating: true, ui: true, session: true,
-                     params: ["url", "sessionId"]),
+                     params: ["url", "overlay", "sessionId"]),
+    USBRPCMethodSpec("app.list", ui: true, session: true,
+                     params: ["filter", "includeSystem", "limit", "sessionId"]),
+    USBRPCMethodSpec("app.terminate", mutating: true, ui: true, session: true,
+                     params: ["bundleId", "overlay", "sessionId"]),
+    USBRPCMethodSpec("app.waitForForeground", ui: true, session: true,
+                     params: ["bundleId", "timeoutMs", "pollMs", "sessionId"]),
 ]
 
 private func scriptJSON(_ obj: Any) -> String {
@@ -2806,29 +2819,97 @@ extension USBDebugServer {
         case "ui.capabilities":
             var out = automationStatusObject()
             let shotStatus = screenshotStatusObject()
+            let snap = laramgr.shared.stateSnapshot()
+            let sbSession = rcSession(process: USBDebugTarget.springBoard)
+            let fallbackSessionActive = sbSession != nil
+            let fallbackAutoInitReady = snap.dsready && Self.mutationsAllowed() && !snap.rcrunning
+            let fallbackAvailable = fallbackSessionActive || fallbackAutoInitReady
+            let directInput = (out["available"] as? Bool) == true
+            let directKeyboard = (out["keyboardAvailable"] as? Bool) == true
+            let directShot = (shotStatus["available"] as? Bool) == true
             out["enabled"] = automationAllowed()
             out["sessionRequired"] = true
             out["coordinateSpace"] = "screenPointsConvertedToFixedPortrait"
-            out["screenshotAvailable"] = shotStatus["available"] as? Bool ?? false
+            out["screenshotAvailable"] = directShot || fallbackAvailable
             out["screenshot"] = shotStatus
             out["session"] = UIAutomationSessionManager.shared.statusObject()
-            let fallbackReady = rcSession(process: USBDebugTarget.springBoard) != nil ||
-                laramgr.shared.stateSnapshot().dsready
+            out["overlay"] = LaraUIAutomationOverlay.shared.statusObject()
+            out["buttons"] = ["home", "lock", "power", "volumeUp", "volumeDown", "mute", "siri"]
+            out["keys"] = ["return", "escape", "delete", "tab", "space", "left", "right", "up", "down",
+                            "home", "end", "pageUp", "pageDown", "forwardDelete", "insert",
+                            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+                            "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+                            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+            out["gestures"] = ["tap", "doubleTap", "longPress", "swipe"]
+            out["limits"] = [
+                "maxTextBytes": USBDebugLimits.maxTextBytes,
+                "maxClipboardBytes": USBDebugLimits.maxClipboardBytes,
+                "maxURLBytes": USBDebugLimits.maxURLBytes,
+                "maxBundleIdBytes": USBDebugLimits.maxBundleIdBytes,
+                "maxWaitTimeoutMs": 30000,
+                "minWaitTimeoutMs": 100,
+                "maxWaitPollMs": 2000,
+                "minWaitPollMs": 50,
+            ] as [String: Any]
+            let lastErr = laramgr.shared.stateSnapshot().rcLastError
+            let sanitizedErr: Any = lastErr.map { sbSanitizedError($0) as Any } ?? NSNull()
+            out["providers"] = [
+                "input": [
+                    "active": directInput ? "lara_hid" : (fallbackSessionActive ? "springboard_rc" : (fallbackAutoInitReady ? "springboard_rc_pending_init" : "none")),
+                    "directAvailable": directInput,
+                    "springBoardSessionActive": fallbackSessionActive,
+                    "springBoardAutoInitReady": fallbackAutoInitReady,
+                ] as [String: Any],
+                "keyboard": [
+                    "active": directKeyboard ? "lara_hid" : (fallbackSessionActive ? "springboard_rc" : (fallbackAutoInitReady ? "springboard_rc_pending_init" : "none")),
+                    "directAvailable": directKeyboard,
+                ] as [String: Any],
+                "clipboard": [
+                    "active": "springboard_rc",
+                    "directAvailable": (out["clipboardSupported"] as? Bool) == true,
+                ] as [String: Any],
+                "screenshot": [
+                    "active": directShot ? "native" : (fallbackSessionActive ? "springboard_rc" : (fallbackAutoInitReady ? "springboard_rc_pending_init" : "none")),
+                    "directAvailable": directShot,
+                    "springBoardAvailable": fallbackAvailable,
+                ] as [String: Any],
+                "appControl": [
+                    "active": fallbackSessionActive ? "springboard_rc" : "lara_or_springboard",
+                    "directAvailable": (out["appControlAvailable"] as? Bool) == true,
+                ] as [String: Any],
+            ] as [String: Any]
             out["springBoardFallback"] = [
-                "available": fallbackReady,
+                "available": fallbackAvailable,
+                "sessionActive": fallbackSessionActive,
+                "autoInitReady": fallbackAutoInitReady,
                 "provider": "springboard_rc",
                 "autoInitializesRemoteCall": true,
                 "requiresExploitInit": true,
-                "covers": ["ui.tap", "ui.longPress", "ui.swipe", "ui.typeText",
-                           "ui.pressHome", "ui.pressButton", "ui.setClipboard",
-                           "ui.getClipboard", "ui.screenshot", "app.launch", "app.openURL"],
-                "note": "Fallback uses SpringBoard's RemoteCall session when lara's own com.apple.private.hid.client.event-dispatch entitlement is unavailable (for example an iLoader/SideStore signed build).",
+                "requiresDangerousWrites": true,
+                "requiresUiAutomation": true,
+                "covers": ["ui.state", "ui.tap", "ui.doubleTap", "ui.longPress", "ui.swipe",
+                           "ui.typeText", "ui.pressHome", "ui.pressKey", "ui.pressButton",
+                           "ui.setClipboard", "ui.getClipboard", "ui.screenshot", "app.launch",
+                           "app.openURL", "app.list", "app.terminate"],
+                "lastError": sanitizedErr,
+                "note": "Fallback uses SpringBoard's RemoteCall session when lara's own com.apple.private.hid.client.event-dispatch entitlement is unavailable (for example an iLoader/SideStore signed build). Auto-init requires Allow Dangerous Writes and a healthy daemon keepalive when backgrounded.",
             ] as [String: Any]
             return rpcSuccessObject(id: id, result: out)
         case "ui.session.begin":
             guard automationAllowed() else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.permissionDenied,
                     message: "UI automation is disabled; enable Daemon UI Automation in lara settings")
+            }
+            if laramgr.shared.appInBackground && !LaraDaemon.shared.isKeepingProcessAlive {
+                return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                    message: "UI session cannot start while lara is backgrounded without a healthy daemon keepalive")
+            }
+            let overlayParam: Bool?
+            switch rpcOptionalBoolParam(params, "overlay") {
+            case .failure(let message):
+                return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                overlayParam = value
             }
             let ttl: Double
             switch rpcNumberParam(params, "ttlSeconds") {
@@ -2848,6 +2929,12 @@ extension USBDebugServer {
             }
             switch UIAutomationSessionManager.shared.begin(ttlSeconds: ttl) {
             case .success(let result):
+                let overlayAllowed = (overlayParam ?? true) && LaraDaemon.isUIAutomationOverlayEnabled
+                let overlayStatus = LaraUIAutomationOverlay.shared.beginSession(
+                    enabled: overlayAllowed,
+                    geometry: currentAutomationOverlayGeometry(),
+                    ttlSeconds: result.ttlSeconds
+                )
                 return rpcSuccessObject(id: id, result: [
                     "sessionId": result.sessionId,
                     "expiresAt": ISO8601DateFormatter().string(from: result.expiresAt),
@@ -2855,8 +2942,13 @@ extension USBDebugServer {
                     "ttlSeconds": result.ttlSeconds,
                     "screenPower": [
                         "applied": result.screenPowerApplied,
+                        "prefsApplied": result.screenPowerApplied && !result.screenPowerFallback,
+                        "fallback": result.screenPowerFallback ? "active" : (result.screenPowerFallbackPending ? "pending" : "none"),
+                        "fallbackActive": result.screenPowerFallback,
+                        "fallbackPending": result.screenPowerFallbackPending,
                         "error": result.screenPowerError.map { $0 as Any } ?? NSNull(),
                     ] as [String: Any],
+                    "overlay": overlayStatus,
                 ])
             case .failure(.invalidTTL):
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Invalid ttlSeconds")
@@ -2883,9 +2975,11 @@ extension USBDebugServer {
             }
             switch UIAutomationSessionManager.shared.end(sessionId: chosen) {
             case .success(let ended):
+                if ended { LaraUIAutomationOverlay.shared.endSession() }
                 return rpcSuccessObject(id: id, result: [
                     "ended": ended,
                     "session": UIAutomationSessionManager.shared.statusObject(),
+                    "overlay": LaraUIAutomationOverlay.shared.statusObject(),
                 ])
             case .failure(.invalidSession):
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidSession, message: "UI session is invalid or does not match the active session")
@@ -2893,9 +2987,13 @@ extension USBDebugServer {
                 return rpcErrorObject(id: id, code: RPCErrorCode.internalError, message: "Unexpected session error")
             }
         case "ui.session.status":
-            return rpcSuccessObject(id: id, result: UIAutomationSessionManager.shared.statusObject())
-        case "ui.tap", "ui.longPress", "ui.swipe", "ui.typeText", "ui.pressHome", "ui.pressButton",
-             "ui.setClipboard", "ui.getClipboard", "ui.screenshot", "app.launch", "app.openURL":
+            var sessionStatus = UIAutomationSessionManager.shared.statusObject()
+            sessionStatus["overlay"] = LaraUIAutomationOverlay.shared.statusObject()
+            return rpcSuccessObject(id: id, result: sessionStatus)
+        case "ui.state", "ui.wake", "ui.tap", "ui.doubleTap", "ui.longPress", "ui.swipe",
+             "ui.typeText", "ui.pressHome", "ui.pressKey", "ui.pressButton",
+             "ui.setClipboard", "ui.getClipboard", "ui.screenshot", "ui.waitFor",
+             "app.launch", "app.openURL", "app.list", "app.terminate", "app.waitForForeground":
             guard automationAllowed() else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.permissionDenied,
                     message: "UI automation is disabled; enable Daemon UI Automation in lara settings")
@@ -2947,9 +3045,114 @@ extension USBDebugServer {
         let maxTextBytes = USBDebugLimits.maxTextBytes
         let maxClipboardBytes = USBDebugLimits.maxClipboardBytes
 
+        func overlayAllowedParam() -> RPCParamResult<Bool> {
+            switch rpcOptionalBoolParam(params, "overlay") {
+            case .failure(let message): return .failure(message)
+            case .success(let value): return .success(value ?? true)
+            }
+        }
+
+        func errorDetail(_ primary: String, _ fallback: String) -> String {
+            return "\(primary); SpringBoard fallback: \(fallback)"
+        }
+
         // Validate all parameters before refreshing the session lease so invalid
         // requests do not keep an idle session alive.
         switch method {
+        case "ui.state":
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                switch self.springBoardUIStateResult() {
+                case .success(let state):
+                    return rpcSuccessObject(id: id, result: state)
+                case .failure(let err):
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                          message: "UI state unavailable: \(err.message)")
+                }
+            }
+        case "ui.wake":
+            let onlyIfNeeded: Bool
+            switch rpcOptionalBoolParam(params, "onlyIfNeeded") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): onlyIfNeeded = value ?? true
+            }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                func stateNow() -> Result<[String: Any], SBUIFailure> {
+                    return self.springBoardUIStateResult()
+                }
+                let initial: [String: Any]
+                switch stateNow() {
+                case .failure(let err):
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                          message: "UI wake requires screen state: \(err.message)")
+                case .success(let state):
+                    initial = state
+                }
+                let availability = initial["availability"] as? [String: Any]
+                guard (availability?["screenOn"] as? Bool) == true else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                          message: "Screen on/off state is unavailable on this build")
+                }
+                let screen = initial["screen"] as? [String: Any] ?? [:]
+                let wasOn = (screen["on"] as? Bool) ?? false
+                let locked = (screen["locked"] as? Bool) ?? false
+                if wasOn {
+                    return rpcSuccessObject(id: id, result: [
+                        "woke": false,
+                        "changed": false,
+                        "alreadyOn": true,
+                        "onlyIfNeeded": onlyIfNeeded,
+                        "screenOn": true,
+                        "locked": locked,
+                        "requiresUnlock": locked,
+                        "provider": "springboard_rc",
+                        "verified": true,
+                    ])
+                }
+                let status = self.automationStatusObject()
+                let dispatchResult = self.pressNamedButtonProvider(name: "lock", holdSeconds: 0.05, status: status)
+                let provider: String
+                switch dispatchResult {
+                case .success(let p): provider = p
+                case .failure(let err):
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                          message: "Could not wake screen: \(err.message)")
+                }
+                if overlayAllowed {
+                    self.showAutomationOverlayAction(kind: "button", label: "WAKE", provider: provider,
+                                                     geometry: AutomationOverlayGeometry(status: status))
+                }
+                // Poll briefly for the display to come back on.
+                var finalState = initial
+                let deadline = Date().addingTimeInterval(2.5)
+                repeat {
+                    self.pollSleep(milliseconds: 150)
+                    if case .success(let st) = stateNow() {
+                        finalState = st
+                        if ((st["screen"] as? [String: Any])?["on"] as? Bool) == true { break }
+                    }
+                } while Date() < deadline
+                let finalScreen = finalState["screen"] as? [String: Any] ?? [:]
+                let nowOn = (finalScreen["on"] as? Bool) ?? false
+                let nowLocked = (finalScreen["locked"] as? Bool) ?? locked
+                return rpcSuccessObject(id: id, result: [
+                    "woke": nowOn && !wasOn,
+                    "changed": nowOn != wasOn,
+                    "alreadyOn": false,
+                    "onlyIfNeeded": onlyIfNeeded,
+                    "screenOn": nowOn,
+                    "locked": nowLocked,
+                    "requiresUnlock": nowLocked,
+                    "provider": provider,
+                    "verified": false,
+                ])
+            }
         case "ui.tap":
             let x: Double, y: Double
             switch rpcRequiredNumber(params, "x") {
@@ -2960,6 +3163,11 @@ extension USBDebugServer {
             case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
             case .success(let value): y = value
             }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
             let status = automationStatusObject()
             let geo = geometryForStatus(status)
@@ -2969,18 +3177,101 @@ extension USBDebugServer {
             guard pointInBounds(x, y, geo) else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Coordinates out of screen bounds")
             }
+            let overlayGeo = AutomationOverlayGeometry(status: status)
             return withUISessionOperation(sessionId: sessionId, id: id) {
+                let label = "TAP (\(Int(x.rounded())), \(Int(y.rounded())))"
                 if (status["available"] as? Bool) == true, lara_automation_tap(x, y) {
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "tap", label: label, provider: "lara_hid",
+                                                         geometry: overlayGeo, x1: x, y1: y)
+                    }
                     return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "lara_hid"])
                 }
-                switch springBoardTap(x: x, y: y, holdSeconds: 0.06, status: status) {
+                switch self.springBoardTap(x: x, y: y, holdSeconds: 0.06, status: status) {
                 case .success:
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "tap", label: label, provider: "springboard_rc",
+                                                         geometry: overlayGeo, x1: x, y1: y)
+                    }
                     return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "springboard_rc"])
                 case .failure(let err):
                     let detail = (status["available"] as? Bool) == true
-                        ? automationFailureMessage("UI input provider unavailable")
+                        ? errorDetail(automationFailureMessage("UI input provider unavailable"), err.message)
                         : "UI input provider unavailable: \(err.message)"
                     return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: detail)
+                }
+            }
+        case "ui.doubleTap":
+            let x: Double, y: Double
+            switch rpcRequiredNumber(params, "x") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): x = value
+            }
+            switch rpcRequiredNumber(params, "y") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): y = value
+            }
+            let intervalMs: Int
+            switch rpcOptionalIntegerParam(params, "intervalMs") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                guard (value ?? 120) >= 50 && (value ?? 120) <= 500 else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "intervalMs must be between 50 and 500")
+                }
+                intervalMs = value ?? 120
+            }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let status = automationStatusObject()
+            let geo = geometryForStatus(status)
+            guard geo.valid else {
+                return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Screen geometry unavailable")
+            }
+            guard pointInBounds(x, y, geo) else {
+                return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Coordinates out of screen bounds")
+            }
+            let overlayGeo = AutomationOverlayGeometry(status: status)
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let label = "DOUBLE TAP (\(Int(x.rounded())), \(Int(y.rounded())))"
+                if (status["available"] as? Bool) == true {
+                    let first = lara_automation_tap(x, y)
+                    if first {
+                        self.pollSleep(milliseconds: intervalMs)
+                        if lara_automation_tap(x, y) {
+                            if overlayAllowed {
+                                self.showAutomationOverlayAction(kind: "doubleTap", label: label, provider: "lara_hid",
+                                                                 geometry: overlayGeo, x1: x, y1: y)
+                            }
+                            return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "lara_hid"])
+                        }
+                        return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                              message: errorDetail(automationFailureMessage("Second tap failed"), "not attempted after direct dispatch"))
+                    }
+                }
+                switch self.springBoardTap(x: x, y: y, holdSeconds: 0.05, status: status) {
+                case .failure(let err):
+                    let detail = (status["available"] as? Bool) == true
+                        ? errorDetail(automationFailureMessage("UI input provider unavailable"), err.message)
+                        : "UI input provider unavailable: \(err.message)"
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: detail)
+                case .success:
+                    self.pollSleep(milliseconds: intervalMs)
+                    switch self.springBoardTap(x: x, y: y, holdSeconds: 0.05, status: status) {
+                    case .success:
+                        if overlayAllowed {
+                            self.showAutomationOverlayAction(kind: "doubleTap", label: label, provider: "springboard_rc",
+                                                             geometry: overlayGeo, x1: x, y1: y)
+                        }
+                        return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "springboard_rc"])
+                    case .failure(let err):
+                        return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                              message: "Second tap failed: \(err.message)")
+                    }
                 }
             }
         case "ui.longPress":
@@ -3001,6 +3292,11 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "duration must be between \(USBDebugLimits.minLongPressDuration) and \(USBDebugLimits.maxLongPressDuration) seconds")
                 }
             }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
             let status = automationStatusObject()
             let geo = geometryForStatus(status)
@@ -3010,16 +3306,26 @@ extension USBDebugServer {
             guard pointInBounds(x, y, geo) else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Coordinates out of screen bounds")
             }
+            let overlayGeo = AutomationOverlayGeometry(status: status)
             return withUISessionOperation(sessionId: sessionId, id: id) {
+                let label = String(format: "LONG PRESS %.2fs (%d, %d)", duration, Int(x.rounded()), Int(y.rounded()))
                 if (status["available"] as? Bool) == true, lara_automation_long_press(x, y, duration) {
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "longPress", label: label, provider: "lara_hid",
+                                                         geometry: overlayGeo, x1: x, y1: y, duration: duration)
+                    }
                     return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "lara_hid"])
                 }
-                switch springBoardTap(x: x, y: y, holdSeconds: duration, status: status) {
+                switch self.springBoardTap(x: x, y: y, holdSeconds: duration, status: status) {
                 case .success:
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "longPress", label: label, provider: "springboard_rc",
+                                                         geometry: overlayGeo, x1: x, y1: y, duration: duration)
+                    }
                     return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "springboard_rc"])
                 case .failure(let err):
                     let detail = (status["available"] as? Bool) == true
-                        ? automationFailureMessage("UI input provider unavailable")
+                        ? errorDetail(automationFailureMessage("UI input provider unavailable"), err.message)
                         : "UI input provider unavailable: \(err.message)"
                     return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: detail)
                 }
@@ -3050,6 +3356,11 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "duration must be between \(USBDebugLimits.minSwipeDuration) and \(USBDebugLimits.maxSwipeDuration) seconds")
                 }
             }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
             let status = automationStatusObject()
             let geo = geometryForStatus(status)
@@ -3059,16 +3370,26 @@ extension USBDebugServer {
             guard pointInBounds(x1, y1, geo) && pointInBounds(x2, y2, geo) else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Coordinates out of screen bounds")
             }
+            let overlayGeo = AutomationOverlayGeometry(status: status)
             return withUISessionOperation(sessionId: sessionId, id: id) {
+                let label = "SWIPE (\(Int(x1.rounded())),\(Int(y1.rounded()))) -> (\(Int(x2.rounded())),\(Int(y2.rounded())))"
                 if (status["available"] as? Bool) == true, lara_automation_swipe(x1, y1, x2, y2, duration) {
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "swipe", label: label, provider: "lara_hid",
+                                                         geometry: overlayGeo, x1: x1, y1: y1, x2: x2, y2: y2, duration: duration)
+                    }
                     return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "lara_hid"])
                 }
-                switch springBoardSwipe(x1: x1, y1: y1, x2: x2, y2: y2, duration: duration, status: status) {
+                switch self.springBoardSwipe(x1: x1, y1: y1, x2: x2, y2: y2, duration: duration, status: status) {
                 case .success:
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "swipe", label: label, provider: "springboard_rc",
+                                                         geometry: overlayGeo, x1: x1, y1: y1, x2: x2, y2: y2, duration: duration)
+                    }
                     return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "springboard_rc"])
                 case .failure(let err):
                     let detail = (status["available"] as? Bool) == true
-                        ? automationFailureMessage("UI input provider unavailable")
+                        ? errorDetail(automationFailureMessage("UI input provider unavailable"), err.message)
                         : "UI input provider unavailable: \(err.message)"
                     return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: detail)
                 }
@@ -3082,37 +3403,200 @@ extension USBDebugServer {
             guard !text.isEmpty else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "text must be non-empty")
             }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
             let status = automationStatusObject()
+            let overlayGeo = AutomationOverlayGeometry(status: status)
             return withUISessionOperation(sessionId: sessionId, id: id) {
+                self.uiClipboardOpLock.lock()
+                defer { self.uiClipboardOpLock.unlock() }
+                let label = "TYPE TEXT \(text.count) chars"
                 if (status["keyboardAvailable"] as? Bool) == true,
                    text.withCString({ lara_automation_type_text($0) }) {
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "text", label: label, provider: "lara_hid", geometry: overlayGeo)
+                    }
                     return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "lara_hid"])
                 }
-                switch springBoardTypeText(text) {
+                switch self.springBoardTypeText(text) {
                 case .success:
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "text", label: label, provider: "springboard_rc", geometry: overlayGeo)
+                    }
                     return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "springboard_rc"])
                 case .failure(let err):
                     let detail = (status["keyboardAvailable"] as? Bool) == true
-                        ? automationFailureMessage("UI keyboard provider unavailable or pasteboard/HID dispatch failed")
+                        ? errorDetail(automationFailureMessage("UI keyboard provider unavailable or pasteboard/HID dispatch failed"), err.message)
                         : "UI keyboard provider unavailable: \(err.message)"
                     return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: detail)
                 }
             }
         case "ui.pressHome":
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
             let status = automationStatusObject()
+            let overlayGeo = AutomationOverlayGeometry(status: status)
             return withUISessionOperation(sessionId: sessionId, id: id) {
-                if (status["keyboardAvailable"] as? Bool) == true, lara_automation_press_home() {
-                    return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "lara_hid"])
-                }
-                switch springBoardPressConsumer(usage: 0x40, holdSeconds: 0.05) {
-                case .success:
-                    return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "springboard_rc"])
+                switch self.pressNamedButtonProvider(name: "home", holdSeconds: 0.05, status: status) {
+                case .success(let provider):
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "button", label: "HOME", provider: provider, geometry: overlayGeo)
+                    }
+                    return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": provider])
                 case .failure(let err):
                     let detail = (status["keyboardAvailable"] as? Bool) == true
-                        ? automationFailureMessage("UI input provider unavailable")
+                        ? errorDetail(automationFailureMessage("UI input provider unavailable"), err.message)
                         : "UI input provider unavailable: \(err.message)"
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: detail)
+                }
+            }
+        case "ui.pressKey":
+            let keyRaw: String?
+            switch rpcOptionalStringParam(params, "key", maxBytes: 32) {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): keyRaw = value
+            }
+            let usageRaw: Int?
+            switch rpcOptionalIntegerParam(params, "usage") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): usageRaw = value
+            }
+            let page: Int
+            switch rpcOptionalIntegerParam(params, "page") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                page = value ?? 7
+                guard page >= 1 && page <= 255 else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "page must be between 1 and 255")
+                }
+            }
+            let durationMs: Int
+            switch rpcOptionalIntegerParam(params, "durationMs") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                durationMs = value ?? 50
+                guard durationMs >= 10 && durationMs <= 2000 else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "durationMs must be between 10 and 2000")
+                }
+            }
+            var keyName: String? = nil
+            var resolvedUsage: UInt32?
+            if let keyRaw {
+                let trimmed = keyRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "key must be non-empty")
+                }
+                let lower = trimmed.lowercased()
+                let keyMap: [String: UInt32] = [
+                    "return": 0x28, "enter": 0x28, "escape": 0x29, "esc": 0x29,
+                    "delete": 0x2A, "backspace": 0x2A, "tab": 0x2B, "space": 0x2C,
+                    "capslock": 0x39, "insert": 0x49, "home": 0x4A, "pageup": 0x4B,
+                    "forwarddelete": 0x4C, "deleteforward": 0x4C, "end": 0x4D,
+                    "pagedown": 0x4E, "right": 0x4F, "arrowright": 0x4F,
+                    "left": 0x50, "arrowleft": 0x50, "down": 0x51, "arrowdown": 0x51,
+                    "up": 0x52, "arrowup": 0x52,
+                ]
+                var mapped: UInt32? = keyMap[lower]
+                if mapped == nil, lower.count == 1, let scalar = lower.unicodeScalars.first {
+                    let ch = Character(scalar)
+                    if ch >= "a" && ch <= "z" {
+                        let ascii = lower.utf8.first ?? 0
+                        if ascii >= 97 && ascii <= 122 { mapped = UInt32(0x04 + (ascii - 97)) }
+                    } else if ch >= "1" && ch <= "9" {
+                        let ascii = lower.utf8.first ?? 0
+                        if ascii >= 49 && ascii <= 57 { mapped = UInt32(0x1E + (ascii - 49)) }
+                    } else if ch == "0" {
+                        mapped = 0x27
+                    }
+                }
+                guard let mapped else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "Unknown key name; use a supported name or raw usage")
+                }
+                keyName = trimmed
+                resolvedUsage = mapped
+            }
+            if let usageRaw {
+                guard resolvedUsage == nil else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "Provide either key or usage, not both")
+                }
+                guard usageRaw >= 1 && usageRaw <= 65535 else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "usage must be between 1 and 65535")
+                }
+                resolvedUsage = UInt32(usageRaw)
+            }
+            guard let usage = resolvedUsage else {
+                return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                      message: "key or usage is required")
+            }
+            var modifierNames: [String] = []
+            var modifierUsages: [UInt32] = []
+            if let rawMods = params["modifiers"], !(rawMods is NSNull) {
+                guard let arr = rawMods as? [String], arr.count <= 4 else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "modifiers must be an array of at most 4 strings")
+                }
+                let modMap: [String: UInt32] = [
+                    "cmd": 0xE3, "command": 0xE3, "gui": 0xE3,
+                    "shift": 0xE1,
+                    "alt": 0xE2, "option": 0xE2, "opt": 0xE2,
+                    "ctrl": 0xE0, "control": 0xE0,
+                ]
+                for item in arr {
+                    let norm = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard let u = modMap[norm] else {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                              message: "Unknown modifier '\(item)' (use cmd/shift/alt/ctrl)")
+                    }
+                    if !modifierUsages.contains(u) {
+                        modifierUsages.append(u)
+                        modifierNames.append(norm)
+                    }
+                }
+            }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let status = automationStatusObject()
+            let overlayGeo = AutomationOverlayGeometry(status: status)
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let hold = Double(durationMs) / 1000.0
+                switch self.pressKeyProvider(page: UInt32(page), usage: usage,
+                                             modifiers: modifierUsages, holdSeconds: hold, status: status) {
+                case .success(let provider):
+                    let keyLabel = keyName.map { $0.uppercased() } ?? String(format: "0x%X", usage)
+                    let label = modifierNames.isEmpty ? "KEY \(keyLabel)" : "KEY \(modifierNames.joined(separator: "+"))+\(keyLabel)"
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "key", label: label, provider: provider, geometry: overlayGeo)
+                    }
+                    return rpcSuccessObject(id: id, result: [
+                        "dispatched": true,
+                        "verified": false,
+                        "provider": provider,
+                        "key": keyName.map { $0 as Any } ?? NSNull(),
+                        "usage": Int(usage),
+                        "page": page,
+                        "modifiers": modifierNames,
+                        "durationMs": durationMs,
+                    ])
+                case .failure(let err):
+                    let detail = (status["keyboardAvailable"] as? Bool) == true
+                        ? errorDetail(automationFailureMessage("UI keyboard provider unavailable"), err.message)
+                        : "UI keyboard provider unavailable: \(err.message)"
                     return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: detail)
                 }
             }
@@ -3126,7 +3610,7 @@ extension USBDebugServer {
                 "home": 0x40, "lock": 0x30, "power": 0x30, "volumeUp": 0xE9,
                 "volumeDown": 0xEA, "mute": 0xE2, "siri": 0xCF,
             ]
-            guard let usage = buttonUsages[name] else {
+            guard buttonUsages[name] != nil else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
                     message: "name must be one of: home, lock, power, volumeUp, volumeDown, mute, siri")
             }
@@ -3140,19 +3624,27 @@ extension USBDebugServer {
                                           message: "duration must be between 0.01 and 5.0 seconds")
                 }
             }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
             let status = automationStatusObject()
+            let overlayGeo = AutomationOverlayGeometry(status: status)
             return withUISessionOperation(sessionId: sessionId, id: id) {
-                if (status["keyboardAvailable"] as? Bool) == true,
-                   name.withCString({ lara_automation_press_button($0, duration) }) {
-                    return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "lara_hid", "button": name])
-                }
-                switch springBoardPressConsumer(usage: usage, holdSeconds: duration) {
-                case .success:
-                    return rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false, "provider": "springboard_rc", "button": name])
+                switch self.pressNamedButtonProvider(name: name, holdSeconds: duration, status: status) {
+                case .success(let provider):
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "button", label: name.uppercased(),
+                                                         provider: provider, geometry: overlayGeo)
+                    }
+                    return rpcSuccessObject(id: id, result: [
+                        "dispatched": true, "verified": false, "provider": provider, "button": name,
+                    ])
                 case .failure(let err):
                     let detail = (status["keyboardAvailable"] as? Bool) == true
-                        ? automationFailureMessage("UI input provider unavailable")
+                        ? errorDetail(automationFailureMessage("UI input provider unavailable"), err.message)
                         : "UI input provider unavailable: \(err.message)"
                     return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: detail)
                 }
@@ -3163,54 +3655,127 @@ extension USBDebugServer {
             case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
             case .success(let value): text = value
             }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let overlayGeo = currentAutomationOverlayGeometry()
             return withUISessionOperation(sessionId: sessionId, id: id) {
+                self.uiClipboardOpLock.lock()
+                defer { self.uiClipboardOpLock.unlock() }
+                let label = "SET CLIPBOARD (\(text.utf8.count) bytes)"
                 if text.withCString({ lara_automation_set_clipboard($0) }) {
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "clipboard", label: label, provider: "lara_automation", geometry: overlayGeo)
+                    }
                     return rpcSuccessObject(id: id, result: ["ok": true, "provider": "lara_automation"])
                 }
-                switch springBoardSetClipboard(text) {
+                switch self.springBoardSetClipboard(text) {
                 case .success:
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "clipboard", label: label, provider: "springboard_rc", geometry: overlayGeo)
+                    }
                     return rpcSuccessObject(id: id, result: ["ok": true, "provider": "springboard_rc"])
                 case .failure(let err):
-                    let detail = automationFailureMessage("Could not set clipboard")
-                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
-                                          message: "\(detail); SpringBoard fallback: \(err.message)")
+                    let detail = errorDetail(automationFailureMessage("Could not set clipboard"), err.message)
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: detail)
                 }
             }
         case "ui.getClipboard":
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let overlayGeo = currentAutomationOverlayGeometry()
             return withUISessionOperation(sessionId: sessionId, id: id) {
+                self.uiClipboardOpLock.lock()
+                defer { self.uiClipboardOpLock.unlock() }
+                func showClipboardOverlay(_ label: String, provider: String) {
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "clipboard", label: label, provider: provider, geometry: overlayGeo)
+                    }
+                }
                 var clipText: NSString?
                 let readResult = lara_automation_read_clipboard(&clipText)
-                switch readResult.rawValue {
-                case 1: // text
-                    guard let text = clipText as String? else {
-                        return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false, "reason": "unavailable", "provider": "lara_automation"])
-                    }
-                    guard text.utf8.count <= maxClipboardBytes else {
-                        return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
-                                              message: "Clipboard text exceeds \(maxClipboardBytes) byte read cap")
-                    }
-                    return rpcSuccessObject(id: id, result: ["text": text, "available": true, "provider": "lara_automation"])
-                case 2: // non-text
-                    return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false, "reason": "non-text", "provider": "lara_automation"])
-                case 3: // too large
-                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
-                                          message: "Clipboard text exceeds \(maxClipboardBytes) byte read cap")
-                default:
-                    switch springBoardGetClipboard(maxBytes: maxClipboardBytes) {
+                let isTextResult = readResult.rawValue == 1
+                let directText: String? = isTextResult ? (clipText as String? ?? "") : nil
+                let directError = lara_automation_last_error()
+                let appInBackground = UIApplication.shared.applicationState != .active
+                let shouldTryFallback = !isTextResult || ((directText?.isEmpty ?? true) && appInBackground)
+                if shouldTryFallback {
+                    switch self.springBoardGetClipboard(maxBytes: maxClipboardBytes) {
                     case .success(.text(let text)):
+                        guard text.utf8.count <= maxClipboardBytes else {
+                            return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                                  message: "Clipboard text exceeds \(maxClipboardBytes) byte read cap")
+                        }
+                        showClipboardOverlay(text.isEmpty ? "GET CLIPBOARD (empty)" : "GET CLIPBOARD (\(text.count) chars)",
+                                             provider: "springboard_rc")
                         return rpcSuccessObject(id: id, result: ["text": text, "available": true, "provider": "springboard_rc"])
                     case .success(.nonText):
-                        return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false, "reason": "non-text", "provider": "springboard_rc"])
+                        showClipboardOverlay("GET CLIPBOARD (non-text)", provider: "springboard_rc")
+                        return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false,
+                                                                  "reason": "non-text", "provider": "springboard_rc"])
                     case .success(.tooLarge):
                         return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
                                               message: "Clipboard text exceeds \(maxClipboardBytes) byte read cap")
-                    case .success(.unavailable):
-                        return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false, "reason": "unavailable", "provider": "springboard_rc"])
-                    case .failure:
-                        return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false, "reason": "unavailable"])
+                    case .success(.unavailable(let reason)):
+                        if let directText {
+                            showClipboardOverlay("GET CLIPBOARD", provider: "lara_automation")
+                            return rpcSuccessObject(id: id, result: [
+                                "text": directText, "available": true, "provider": "lara_automation",
+                                "warning": "SpringBoard clipboard fallback unavailable in background: \(reason)",
+                            ])
+                        }
+                        return rpcSuccessObject(id: id, result: [
+                            "text": NSNull(), "available": false,
+                            "reason": "unavailable", "provider": "springboard_rc",
+                            "detail": "SpringBoard clipboard fallback: \(reason)",
+                        ])
+                    case .failure(let err):
+                        if let directText {
+                            showClipboardOverlay("GET CLIPBOARD", provider: "lara_automation")
+                            return rpcSuccessObject(id: id, result: [
+                                "text": directText, "available": true, "provider": "lara_automation",
+                                "warning": "SpringBoard clipboard fallback failed: \(err.message)",
+                            ])
+                        }
+                        let detail = errorDetail("Clipboard read failed\(directError.map { ": \($0)" } ?? "")", err.message)
+                        return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: detail)
                     }
+                }
+                switch readResult.rawValue {
+                case 1:
+                    guard let directText else {
+                        return rpcSuccessObject(id: id, result: [
+                            "text": NSNull(), "available": false, "reason": "unavailable",
+                            "provider": "lara_automation",
+                        ])
+                    }
+                    guard directText.utf8.count <= maxClipboardBytes else {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                              message: "Clipboard text exceeds \(maxClipboardBytes) byte read cap")
+                    }
+                    showClipboardOverlay(directText.isEmpty ? "GET CLIPBOARD (empty)" : "GET CLIPBOARD (\(directText.count) chars)",
+                                         provider: "lara_automation")
+                    return rpcSuccessObject(id: id, result: ["text": directText, "available": true, "provider": "lara_automation"])
+                case 2:
+                    showClipboardOverlay("GET CLIPBOARD (non-text)", provider: "lara_automation")
+                    return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false,
+                                                              "reason": "non-text", "provider": "lara_automation"])
+                case 3:
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                          message: "Clipboard text exceeds \(maxClipboardBytes) byte read cap")
+                default:
+                    return rpcSuccessObject(id: id, result: [
+                        "text": NSNull(), "available": false, "reason": "unavailable",
+                        "provider": "lara_automation",
+                        "detail": directError.map { $0 as Any } ?? NSNull(),
+                    ])
                 }
             }
         case "ui.screenshot":
@@ -3243,7 +3808,6 @@ extension USBDebugServer {
                         }
                         shotQuality = value
                     } else {
-                        // Quality is ignored for PNG; keep the native call valid.
                         shotQuality = 0.8
                     }
                 }
@@ -3261,26 +3825,46 @@ extension USBDebugServer {
                     shotMaxWidth = value
                 }
             }
+            let includeOverlay: Bool
+            switch rpcOptionalBoolParam(params, "includeOverlay") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): includeOverlay = value ?? false
+            }
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
             let statusForShot = automationStatusObject()
             let shotOrientation = ((statusForShot["geometry"] as? [String: Any])?["orientation"] as? String) ?? "unknown"
+            let overlayGeo = AutomationOverlayGeometry(status: statusForShot)
             return withUISessionOperation(sessionId: sessionId, id: id) {
+                var overlayHidden = false
+                if includeOverlay {
+                    self.showAutomationOverlayAction(kind: "screenshot",
+                                                     label: "SCREENSHOT \(shotFormat.uppercased())",
+                                                     provider: "springboard_rc",
+                                                     geometry: overlayGeo)
+                } else {
+                    overlayHidden = LaraUIAutomationOverlay.shared.beginScreenshotHide(includeOverlay: false)
+                }
+                var finalResult: [String: Any]?
+                var finalError: [String: Any]?
                 switch self.springBoardScreenshot(format: shotFormat, quality: shotQuality,
                                                   maxWidth: shotMaxWidth, orientation: shotOrientation) {
                 case .success(var result):
-                    guard let payload = result.removeValue(forKey: "data") as? Data else {
-                        return rpcErrorObject(id: id, code: RPCErrorCode.internalError, message: "SpringBoard screenshot returned no data")
+                    if let payload = result.removeValue(forKey: "data") as? Data {
+                        result["bytes"] = payload.count
+                        result["sha256"] = self.sha256Hex(payload)
+                        result["base64"] = payload.base64EncodedString()
+                        finalResult = result
+                    } else {
+                        finalError = rpcErrorObject(id: id, code: RPCErrorCode.internalError,
+                                                    message: "SpringBoard screenshot returned no data")
                     }
-                    result["bytes"] = payload.count
-                    result["sha256"] = self.sha256Hex(payload)
-                    result["base64"] = payload.base64EncodedString()
-                    return rpcSuccessObject(id: id, result: result)
                 case .failure(let sbError):
                     let shotStatus = self.screenshotStatusObject()
                     guard (shotStatus["available"] as? Bool) == true else {
-                        return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                        finalError = rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
                             message: "Screenshot capture unavailable: \(sbError.message)",
                             data: ["screenshot": shotStatus, "attempts": ["springboard_rc: \(sbError.message)"]])
+                        break
                     }
                     var shotError: NSError?
                     guard let shot = lara_screenshot_capture(shotFormat, shotQuality, shotMaxWidth, &shotError) else {
@@ -3295,17 +3879,140 @@ extension USBDebugServer {
                             "screenshot": self.screenshotStatusObject(),
                             "attempts": attempts,
                         ]
-                        return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: message, data: data)
+                        finalError = rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                                    message: message, data: data)
+                        break
                     }
                     var result = shot
-                    guard let payload = result.removeValue(forKey: "data") as? Data else {
-                        return rpcErrorObject(id: id, code: RPCErrorCode.internalError, message: "Screenshot capture returned no data")
+                    if let payload = result.removeValue(forKey: "data") as? Data {
+                        result["bytes"] = payload.count
+                        result["sha256"] = self.sha256Hex(payload)
+                        result["base64"] = payload.base64EncodedString()
+                        result["provider"] = "native"
+                        finalResult = result
+                    } else {
+                        finalError = rpcErrorObject(id: id, code: RPCErrorCode.internalError,
+                                                    message: "Screenshot capture returned no data")
                     }
-                    result["bytes"] = payload.count
-                    result["sha256"] = self.sha256Hex(payload)
-                    result["base64"] = payload.base64EncodedString()
-                    return rpcSuccessObject(id: id, result: result)
                 }
+                if overlayHidden {
+                    LaraUIAutomationOverlay.shared.endScreenshotHide(true)
+                    overlayHidden = false
+                }
+                if finalResult != nil && !includeOverlay {
+                    self.showAutomationOverlayAction(kind: "screenshot",
+                                                     label: "SCREENSHOT \(shotFormat.uppercased())",
+                                                     provider: "capture",
+                                                     geometry: overlayGeo)
+                }
+                if let finalResult { return rpcSuccessObject(id: id, result: finalResult) }
+                return finalError ?? rpcErrorObject(id: id, code: RPCErrorCode.internalError, message: "Screenshot failed")
+            }
+        case "ui.waitFor":
+            guard let condRaw = params["conditions"], let conditions = condRaw as? [String: Any] else {
+                return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                      message: "conditions object is required")
+            }
+            var wantForeground: String?
+            var wantScreenOn: Bool?
+            var wantLocked: Bool?
+            for (key, raw) in conditions {
+                switch key {
+                case "foregroundBundleId":
+                    guard let s = raw as? String, !s.isEmpty, s.utf8.count <= USBDebugLimits.maxBundleIdBytes,
+                          s.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                              message: "conditions.foregroundBundleId must be a non-empty bundle identifier")
+                    }
+                    wantForeground = s
+                case "screenOn":
+                    guard let b = raw as? Bool else {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                              message: "conditions.screenOn must be a boolean")
+                    }
+                    wantScreenOn = b
+                case "locked":
+                    guard let b = raw as? Bool else {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                              message: "conditions.locked must be a boolean")
+                    }
+                    wantLocked = b
+                default:
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "Unsupported condition '\(key)' (allowed: foregroundBundleId, screenOn, locked)")
+                }
+            }
+            guard wantForeground != nil || wantScreenOn != nil || wantLocked != nil else {
+                return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                      message: "conditions must include at least one of foregroundBundleId, screenOn, locked")
+            }
+            let requireAll: Bool
+            switch rpcOptionalBoolParam(params, "requireAll") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): requireAll = value ?? true
+            }
+            let timeoutMs: Int
+            switch rpcOptionalIntegerParam(params, "timeoutMs") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                timeoutMs = value ?? 10_000
+                guard timeoutMs >= 100 && timeoutMs <= 30_000 else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "timeoutMs must be between 100 and 30000")
+                }
+            }
+            let pollMs: Int
+            switch rpcOptionalIntegerParam(params, "pollMs") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                pollMs = value ?? 200
+                guard pollMs >= 50 && pollMs <= 2000 else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "pollMs must be between 50 and 2000")
+                }
+            }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let start = Date()
+                var matched = false
+                var timedOut = false
+                var lastState: [String: Any]?
+                var lastError: String?
+                while true {
+                    if !self.waitForUISessionLease(sessionId: sessionId) {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidSession,
+                                              message: "UI session expired while waiting")
+                    }
+                    switch self.springBoardUIStateResult() {
+                    case .failure(let err):
+                        lastError = err.message
+                    case .success(let state):
+                        lastState = state
+                        let fg = (state["foreground"] as? [String: Any])?["bundleId"] as? String
+                        let screen = state["screen"] as? [String: Any]
+                        var checks: [Bool] = []
+                        if let wantForeground { checks.append(fg == wantForeground) }
+                        if let wantScreenOn { checks.append((screen?["on"] as? Bool) == wantScreenOn) }
+                        if let wantLocked { checks.append((screen?["locked"] as? Bool) == wantLocked) }
+                        let ok = requireAll ? checks.allSatisfy { $0 } : checks.contains(true)
+                        if ok { matched = true; break }
+                    }
+                    let elapsed = Date().timeIntervalSince(start) * 1000.0
+                    if elapsed >= Double(timeoutMs) { timedOut = true; break }
+                    self.pollSleep(milliseconds: pollMs)
+                }
+                let elapsedMs = Int((Date().timeIntervalSince(start) * 1000.0).rounded())
+                var out: [String: Any] = [
+                    "matched": matched,
+                    "timedOut": timedOut,
+                    "elapsedMs": elapsedMs,
+                    "requireAll": requireAll,
+                    "provider": "springboard_rc",
+                    "conditions": conditions,
+                    "state": lastState.map { $0 as Any } ?? NSNull(),
+                ]
+                if let lastError { out["lastError"] = lastError }
+                return rpcSuccessObject(id: id, result: out)
             }
         case "app.launch":
             let bundle: String
@@ -3317,21 +4024,32 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "bundleId must be a non-empty bundle identifier")
                 }
             }
-            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
-            let status = automationStatusObject()
-            guard (status["appControlAvailable"] as? Bool) == true else {
-                return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "App launch provider unavailable (LSApplicationWorkspace missing)")
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
             }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let overlayGeo = currentAutomationOverlayGeometry()
             return withUISessionOperation(sessionId: sessionId, id: id) {
                 if bundle.withCString({ lara_automation_open_app($0) }) {
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "app", label: "APP LAUNCH \(bundle)",
+                                                         provider: "lara_automation", geometry: overlayGeo)
+                    }
                     return rpcSuccessObject(id: id, result: ["launched": true, "provider": "lara_automation"])
                 }
-                switch springBoardOpenApp(bundle) {
+                let directError = automationFailureMessage("Could not launch app")
+                switch self.springBoardOpenApp(bundle) {
                 case .success:
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "app", label: "APP LAUNCH \(bundle)",
+                                                         provider: "springboard_rc", geometry: overlayGeo)
+                    }
                     return rpcSuccessObject(id: id, result: ["launched": true, "provider": "springboard_rc"])
                 case .failure(let err):
                     return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
-                                          message: "Could not launch app: \(err.message)")
+                                          message: errorDetail(directError, err.message))
                 }
             }
         case "app.openURL":
@@ -3351,18 +4069,183 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "url must be a valid non-file URL with a scheme")
                 }
             }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let overlayGeo = currentAutomationOverlayGeometry()
+            let overlayLabel = safeURLOverlayLabel(url)
             return withUISessionOperation(sessionId: sessionId, id: id) {
                 if url.withCString({ lara_automation_open_url($0) }) {
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "url", label: overlayLabel,
+                                                         provider: "lara_automation", geometry: overlayGeo)
+                    }
                     return rpcSuccessObject(id: id, result: ["opened": true, "provider": "lara_automation"])
                 }
-                switch springBoardOpenURL(url) {
+                let directError = automationFailureMessage("Could not open URL")
+                switch self.springBoardOpenURL(url) {
                 case .success:
+                    if overlayAllowed {
+                        self.showAutomationOverlayAction(kind: "url", label: overlayLabel,
+                                                         provider: "springboard_rc", geometry: overlayGeo)
+                    }
                     return rpcSuccessObject(id: id, result: ["opened": true, "provider": "springboard_rc"])
                 case .failure(let err):
                     return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
-                                          message: "Could not open URL: \(err.message)")
+                                          message: errorDetail(directError, err.message))
                 }
+            }
+        case "app.list":
+            var filter: String? = nil
+            switch rpcOptionalStringParam(params, "filter", maxBytes: 128) {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                filter = trimmed.isEmpty ? nil : trimmed
+            }
+            let includeSystem: Bool
+            switch rpcOptionalBoolParam(params, "includeSystem") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): includeSystem = value ?? false
+            }
+            let limit: Int
+            switch rpcOptionalIntegerParam(params, "limit") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                limit = value ?? 500
+                guard limit >= 1 && limit <= 1000 else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "limit must be between 1 and 1000")
+                }
+            }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                switch self.springBoardAppListResult(filter: filter, includeSystem: includeSystem, limit: limit) {
+                case .success(var obj):
+                    obj["filter"] = filter ?? NSNull()
+                    obj["includeSystem"] = includeSystem
+                    obj["limit"] = limit
+                    obj["provider"] = "springboard_rc"
+                    return rpcSuccessObject(id: id, result: obj)
+                case .failure(let err):
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                          message: "App list unavailable: \(err.message)")
+                }
+            }
+        case "app.terminate":
+            let bundle: String
+            switch rpcStringParam(params, "bundleId", maxBytes: USBDebugLimits.maxBundleIdBytes) {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                bundle = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !bundle.isEmpty, bundle.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "bundleId must be a non-empty bundle identifier")
+                }
+            }
+            let protected = Set([
+                "com.apple.springboard", "com.apple.PineBoard", "com.apple.AccessibilityUIServer",
+                "com.apple.InCallService", "com.apple.CarPlayTemplateUIHost",
+                "com.apple.mobilesms.compose", "com.apple.Passcode",
+                Bundle.main.bundleIdentifier ?? "",
+            ].map { $0.lowercased() })
+            if protected.contains(bundle.lowercased()) {
+                return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                      message: "bundleId is protected from app.terminate")
+            }
+            let overlayAllowed: Bool
+            switch overlayAllowedParam() {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value): overlayAllowed = value
+            }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            let overlayGeo = currentAutomationOverlayGeometry()
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                switch self.springBoardAppTerminateResult(bundleId: bundle) {
+                case .success(var obj):
+                    obj["provider"] = "springboard_rc"
+                    if overlayAllowed, (obj["terminated"] as? Bool) == true {
+                        self.showAutomationOverlayAction(kind: "app", label: "TERMINATE \(bundle)",
+                                                         provider: "springboard_rc", geometry: overlayGeo)
+                    }
+                    return rpcSuccessObject(id: id, result: obj)
+                case .failure(let err):
+                    return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                          message: "App terminate failed: \(err.message)")
+                }
+            }
+        case "app.waitForForeground":
+            let bundle: String
+            switch rpcStringParam(params, "bundleId", maxBytes: USBDebugLimits.maxBundleIdBytes) {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                bundle = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !bundle.isEmpty, bundle.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "bundleId must be a non-empty bundle identifier")
+                }
+            }
+            let timeoutMs: Int
+            switch rpcOptionalIntegerParam(params, "timeoutMs") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                timeoutMs = value ?? 10_000
+                guard timeoutMs >= 100 && timeoutMs <= 30_000 else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "timeoutMs must be between 100 and 30000")
+                }
+            }
+            let pollMs: Int
+            switch rpcOptionalIntegerParam(params, "pollMs") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                pollMs = value ?? 200
+                guard pollMs >= 50 && pollMs <= 2000 else {
+                    return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                          message: "pollMs must be between 50 and 2000")
+                }
+            }
+            if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
+            return withUISessionOperation(sessionId: sessionId, id: id) {
+                let start = Date()
+                var matched = false
+                var timedOut = false
+                var foregroundId: String?
+                var lastError: String?
+                var lastState: [String: Any]?
+                while true {
+                    if !self.waitForUISessionLease(sessionId: sessionId) {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidSession,
+                                              message: "UI session expired while waiting")
+                    }
+                    switch self.springBoardUIStateResult() {
+                    case .failure(let err):
+                        lastError = err.message
+                    case .success(let state):
+                        lastState = state
+                        let fg = (state["foreground"] as? [String: Any])?["bundleId"] as? String
+                        foregroundId = fg
+                        if fg == bundle { matched = true; break }
+                    }
+                    let elapsed = Date().timeIntervalSince(start) * 1000.0
+                    if elapsed >= Double(timeoutMs) { timedOut = true; break }
+                    self.pollSleep(milliseconds: pollMs)
+                }
+                let elapsedMs = Int((Date().timeIntervalSince(start) * 1000.0).rounded())
+                var out: [String: Any] = [
+                    "matched": matched,
+                    "timedOut": timedOut,
+                    "bundleId": bundle,
+                    "foregroundBundleId": foregroundId.map { $0 as Any } ?? NSNull(),
+                    "elapsedMs": elapsedMs,
+                    "provider": "springboard_rc",
+                ]
+                if let lastState { out["state"] = lastState }
+                if let lastError { out["lastError"] = lastError }
+                return rpcSuccessObject(id: id, result: out)
             }
         default:
             return rpcErrorObject(id: id, code: RPCErrorCode.methodNotFound, message: "Unknown UI/app method")
@@ -4354,11 +5237,11 @@ extension USBDebugServer {
 // iLoader/SideStore re-sign lara with a normal Apple developer profile, which
 // strips com.apple.private.hid.client.event-dispatch. SpringBoard itself has
 // that entitlement (plus screen-capture access), so when lara's own HID
-// provider is unavailable the UI RPC falls back to a tiny call stub executed
+// provider is unavailable the UI RPC falls back to a small call stub executed
 // inside SpringBoard's existing RemoteCall session.
 
 extension USBDebugServer {
-    private struct SBUIFailure: Error, LocalizedError {
+    struct SBUIFailure: Error, LocalizedError {
         let message: String
         var errorDescription: String? { message }
     }
@@ -4380,45 +5263,196 @@ extension USBDebugServer {
     ]
     private static let sbRtldDefault: UInt64 = UInt64(bitPattern: Int64(-2))
     private static let sbDigitizerSenderID: UInt64 = 0x8000000817319372
+    private static let sbRawScreenshotMaxBytes = 64 * 1024 * 1024
 
-    private func sbEnsureSessionForUI(timeout: TimeInterval = 12) -> Result<RemoteCall, SBUIFailure> {
+    // MARK: Gesture cancellation / interruptible sleeps
+
+    /// Called by lifecycle teardown before waiting for in-flight RC work so a
+    /// long press/swipe releases its touch/keys promptly instead of holding
+    /// rcOpLock across a multi-second sleep.
+    func cancelActiveUIGestures() {
+        uiGestureCancelLock.lock()
+        uiGestureCancelGeneration &+= 1
+        uiGestureCancelLock.unlock()
+    }
+
+    private func uiGestureToken() -> UInt64 {
+        uiGestureCancelLock.lock()
+        let gen = uiGestureCancelGeneration
+        uiGestureCancelLock.unlock()
+        return gen
+    }
+
+    private func uiGestureCancelled(_ token: UInt64) -> Bool {
+        uiGestureCancelLock.lock()
+        let cancelled = uiGestureCancelGeneration != token
+        uiGestureCancelLock.unlock()
+        return cancelled
+    }
+
+    @discardableResult
+    private func interruptibleSleep(_ seconds: Double, token: UInt64? = nil) -> Bool {
+        if let token, uiGestureCancelled(token) { return false }
+        guard seconds > 0, seconds.isFinite else { return true }
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(min(seconds, 30.0) * 1_000_000_000.0)
+        while true {
+            if let token, uiGestureCancelled(token) { return false }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now >= deadline { return true }
+            let remain = min(deadline - now, 50_000_000)
+            var req = timespec(tv_sec: Int(remain / 1_000_000_000), tv_nsec: Int(remain % 1_000_000_000))
+            var rem = timespec()
+            let r = nanosleep(&req, &rem)
+            if r == -1 && errno == EINTR { continue }
+            if r != 0 { return false }
+        }
+    }
+
+    // MARK: Session init (coalesced, gated, lifecycle-aware)
+
+    private func sbSanitizedError(_ raw: String?, fallback: String = "SpringBoard RemoteCall unavailable") -> String {
+        guard let raw, !raw.isEmpty else { return fallback }
+        let noAddr = raw.replacingOccurrences(of: "0x[0-9a-fA-F]+", with: "0x…", options: .regularExpression)
+        let oneLine = noAddr.replacingOccurrences(of: "\n", with: " ")
+        return String(oneLine.prefix(240))
+    }
+
+    private func requestSpringBoardInitOnMain(allowBackground: Bool,
+                                              completion: @escaping (Bool) -> Void) {
+        if rcSession(process: USBDebugTarget.springBoard) != nil {
+            completion(true)
+            return
+        }
+        sbInitWaiters.append(completion)
+        if allowBackground { sbInitAllowBackground = true }
+        if !sbInitPumping {
+            sbInitPumping = true
+            pumpSpringBoardInitOnMain()
+        }
+    }
+
+    private func pumpSpringBoardInitOnMain() {
+        if rcSession(process: USBDebugTarget.springBoard) != nil {
+            finishSBInit(true, message: nil)
+            return
+        }
+        let snap = laramgr.shared.stateSnapshot()
+        guard snap.dsready else {
+            finishSBInit(false, message: "run Exploit + Initialize System first")
+            return
+        }
+        if snap.rcrunning {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.pumpSpringBoardInitOnMain()
+            }
+            return
+        }
+        let allowBg = sbInitAllowBackground
+        laramgr.shared.rcinit(process: USBDebugTarget.springBoard,
+                              migbypass: false,
+                              allowBackground: allowBg) { [weak self] success in
+            guard let self else { return }
+            let finish = {
+                if success, self.rcSession(process: USBDebugTarget.springBoard) != nil {
+                    self.finishSBInit(true, message: nil)
+                    return
+                }
+                let snap2 = laramgr.shared.stateSnapshot()
+                if snap2.rcrunning {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                        self?.pumpSpringBoardInitOnMain()
+                    }
+                    return
+                }
+                let msg = success
+                    ? "SpringBoard RemoteCall init succeeded but no live session is available"
+                    : self.sbSanitizedError(snap2.rcLastError, fallback: "SpringBoard RemoteCall init failed")
+                self.finishSBInit(false, message: msg)
+            }
+            if Thread.isMainThread { finish() } else { DispatchQueue.main.async(execute: finish) }
+        }
+    }
+
+    private func finishSBInit(_ success: Bool, message: String?) {
+        sbInitLastError = success ? nil : (message ?? "SpringBoard RemoteCall init failed")
+        sbInitPumping = false
+        sbInitAllowBackground = false
+        let waiters = sbInitWaiters
+        sbInitWaiters.removeAll()
+        for waiter in waiters { waiter(success) }
+    }
+
+    /// Synchronous ensure usable from HTTP worker threads. Never call on the
+    /// main thread (completion is delivered on main); fails fast there.
+    func ensureSpringBoardAutomationSession(allowAutoInit: Bool = true,
+                                            allowBackground: Bool = true,
+                                            timeout: TimeInterval = USBDebugLimits.rcInitTimeout)
+        -> Result<RemoteCall, SBUIFailure> {
         if let proc = rcSession(process: USBDebugTarget.springBoard) {
             return .success(proc)
         }
-        let mgr = laramgr.shared
-        guard mgr.stateSnapshot().dsready else {
+        guard allowAutoInit else {
+            return .failure(SBUIFailure(message: "SpringBoard RemoteCall session required"))
+        }
+        guard Self.mutationsAllowed() else {
+            return .failure(SBUIFailure(message: "SpringBoard RemoteCall auto-init requires Allow Dangerous Writes; enable it or initialize SpringBoard RemoteCall explicitly"))
+        }
+        guard !Thread.isMainThread else {
+            return .failure(SBUIFailure(message: "SpringBoard RemoteCall init must not block the main thread"))
+        }
+        guard laramgr.shared.stateSnapshot().dsready else {
             return .failure(SBUIFailure(message: "SpringBoard RemoteCall fallback unavailable: run Exploit + Initialize System first"))
         }
         let sem = DispatchSemaphore(value: 0)
+        let boxLock = NSLock()
         var ok = false
-        mgr.rcinit(process: USBDebugTarget.springBoard, migbypass: false, allowBackground: true) { success in
-            ok = success
-            sem.signal()
+        var err: String?
+        DispatchQueue.main.async {
+            self.requestSpringBoardInitOnMain(allowBackground: allowBackground) { success in
+                boxLock.lock()
+                ok = success
+                err = self.sbInitLastError
+                boxLock.unlock()
+                sem.signal()
+            }
         }
         if sem.wait(timeout: .now() + timeout) == .timedOut {
-            return .failure(SBUIFailure(message: "SpringBoard RemoteCall init timed out"))
+            return .failure(SBUIFailure(message: "SpringBoard RemoteCall init still in progress after \(Int(timeout))s; check /status and retry"))
         }
-        if ok, let proc = rcSession(process: USBDebugTarget.springBoard) {
+        boxLock.lock()
+        let success = ok
+        let rawErr = err
+        boxLock.unlock()
+        if success, let proc = rcSession(process: USBDebugTarget.springBoard) {
             return .success(proc)
         }
-        let err = mgr.stateSnapshot().rcLastError ?? "SpringBoard RemoteCall init failed"
-        return .failure(SBUIFailure(message: err))
+        return .failure(SBUIFailure(message: sbSanitizedError(rawErr, fallback: "SpringBoard RemoteCall init failed")))
+    }
+
+    private func sbEnsureSessionForUI() -> Result<RemoteCall, SBUIFailure> {
+        ensureSpringBoardAutomationSession(allowAutoInit: true, allowBackground: true)
     }
 
     private func sbWithUIProc<T>(_ body: (RemoteCall) -> Result<T, SBUIFailure>) -> Result<T, SBUIFailure> {
         switch sbEnsureSessionForUI() {
         case .failure(let err):
             return .failure(err)
-        case .success(let proc):
-            return withRCOperationLock { body(proc) }
+        case .success(let expected):
+            return withRCOperationLock {
+                guard let live = rcSession(process: USBDebugTarget.springBoard),
+                      live === expected, live.isTargetAlive, !live.isBroken else {
+                    return .failure(SBUIFailure(message: "SpringBoard RemoteCall session is no longer live"))
+                }
+                return body(live)
+            }
         }
     }
 
+    // MARK: Target symbol / message helpers
+
     private func sbSymbolCachePrepare(_ proc: RemoteCall) {
-        let owner = ObjectIdentifier(proc)
         let pid = proc.pid
-        if sbUISymbolOwner != owner || sbUISymbolPid != pid {
-            sbUISymbolOwner = owner
+        if sbUISymbolPid != pid {
             sbUISymbolPid = pid
             sbUISymbols.removeAll()
             sbUISelectors.removeAll()
@@ -4431,7 +5465,7 @@ extension USBDebugServer {
         let addr = rcWithTargetString(proc, name) { mem -> UInt64 in
             rcCallRaw(proc, "dlsym", [Self.sbRtldDefault, mem])
         } ?? 0
-        sbUISymbols[name] = addr
+        if addr != 0 { sbUISymbols[name] = addr }
         return addr
     }
 
@@ -4441,7 +5475,7 @@ extension USBDebugServer {
         let addr = rcWithTargetString(proc, name) { mem -> UInt64 in
             rcCallRaw(proc, "sel_registerName", [mem])
         } ?? 0
-        sbUISelectors[name] = addr
+        if addr != 0 { sbUISelectors[name] = addr }
         return addr
     }
 
@@ -4451,6 +5485,13 @@ extension USBDebugServer {
         } ?? 0
     }
 
+    private func sbResponds(_ proc: RemoteCall, _ obj: UInt64, _ selector: String) -> Bool {
+        guard obj != 0, let sel = sbSelector(proc, selector),
+              let respSel = sbSelector(proc, "respondsToSelector:"),
+              let fn = sbSymbol(proc, "objc_msgSend") else { return false }
+        return rcCallPointer(proc, fn, [obj, respSel, sel]) != 0
+    }
+
     private func sbMsgSend(_ proc: RemoteCall, _ obj: UInt64, _ selector: String,
                            _ args: [UInt64] = []) -> UInt64 {
         guard obj != 0 else { return 0 }
@@ -4458,6 +5499,8 @@ extension USBDebugServer {
         guard sel != 0 else { return 0 }
         let fn = sbSymbol(proc, "objc_msgSend")
         guard fn != 0 else { return 0 }
+        let respSel = sbSelector(proc, "respondsToSelector:")
+        guard respSel != 0, rcCallPointer(proc, fn, [obj, respSel, sel]) != 0 else { return 0 }
         return rcCallPointer(proc, fn, [obj, sel] + args)
     }
 
@@ -4472,65 +5515,53 @@ extension USBDebugServer {
         return sbMsgSend(proc, alloc, "initWithUTF8String:", [cstr])
     }
 
-    private func sbReadCString(_ proc: RemoteCall, _ ptr: UInt64, maxBytes: Int = 4096) -> String? {
-        guard ptr != 0 else { return nil }
-        let length = rcCallRaw(proc, "strlen", [ptr])
-        guard length > 0, length < UInt64(maxBytes) else {
-            return length == 0 ? "" : nil
-        }
-        var data = Data(count: Int(length))
-        let ok = data.withUnsafeMutableBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            return proc.remoteRead(ptr, to: base, size: length)
-        }
-        guard ok else { return nil }
-        return String(data: data, encoding: .utf8)
+    private func sbRelease(_ proc: RemoteCall, _ obj: UInt64) {
+        guard obj != 0 else { return }
+        _ = rcCallRaw(proc, "CFRelease", [obj])
     }
 
-    private func sbEnsureUIResources(_ proc: RemoteCall) -> SBUIFailure? {
-        let owner = ObjectIdentifier(proc)
+    private func sbJSONObject(_ raw: String) -> [String: Any]? {
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    // MARK: Target-side resources (keyed by SpringBoard pid)
+
+    private func sbShadowPid(_ proc: RemoteCall) {
         let pid = proc.pid
-        if sbUIOwner == owner && sbUIPid == pid && sbUIStubExec != 0 &&
-            sbUIStubIntBuf != 0 && sbUIStubDblBuf != 0 && sbUIHIDClient != 0 {
-            return nil
-        }
-        sbSymbolCachePrepare(proc)
-        sbUIOwner = nil
-        sbUIPid = 0
+        if sbUIPid == pid { return }
+        // A different SpringBoard pid means the old process (and any synthetic
+        // resources in it) is gone; do not touch stale pointers.
+        sbUIPid = pid
         sbUIStubPage = 0
         sbUIStubExec = 0
         sbUIStubIntBuf = 0
         sbUIStubDblBuf = 0
         sbUIHIDClient = 0
+    }
 
-        let page = rcCallRaw(proc, "mmap", [0, 4096, 7, 0x1002, UInt64.max, 0])
-        guard page != 0, page != UInt64.max else {
-            return SBUIFailure(message: "SpringBoard fallback mmap failed")
-        }
-        var keepPage = false
-        defer { if !keepPage { _ = rcCallRaw(proc, "munmap", [page, 4096]) } }
-        _ = rcCallRaw(proc, "memset", [page, 0, 4096])
-        let stub = Data(Self.springBoardStubBytes)
-        let wrote = stub.withUnsafeBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            return proc.remote_write(page, from: base, size: UInt64(stub.count))
-        }
-        guard wrote else {
-            return SBUIFailure(message: "SpringBoard fallback stub write failed")
-        }
-        let flush = sbSymbol(proc, "sys_icache_invalidate")
-        if flush != 0 { _ = rcCallPointer(proc, flush, [page, 4096]) }
+    private func sbReleaseStubLocked(_ proc: RemoteCall) {
+        if sbUIStubPage != 0 { _ = rcCallRaw(proc, "munmap", [sbUIStubPage, 4096]) }
+        if sbUIStubIntBuf != 0 { _ = rcCallRaw(proc, "free", [sbUIStubIntBuf]) }
+        if sbUIStubDblBuf != 0 { _ = rcCallRaw(proc, "free", [sbUIStubDblBuf]) }
+        sbUIStubPage = 0
+        sbUIStubExec = 0
+        sbUIStubIntBuf = 0
+        sbUIStubDblBuf = 0
+    }
 
-        let intBuf = rcCallRaw(proc, "malloc", [80])
-        let dblBuf = rcCallRaw(proc, "malloc", [48])
-        guard intBuf != 0, dblBuf != 0 else {
-            if intBuf != 0 { _ = rcCallRaw(proc, "free", [intBuf]) }
-            if dblBuf != 0 { _ = rcCallRaw(proc, "free", [dblBuf]) }
-            return SBUIFailure(message: "SpringBoard fallback buffer allocation failed")
+    private func sbReleaseUIDeviceResourcesLocked(_ proc: RemoteCall) {
+        sbReleaseStubLocked(proc)
+        if sbUIHIDClient != 0 {
+            _ = rcCallRaw(proc, "CFRelease", [sbUIHIDClient])
+            sbUIHIDClient = 0
         }
-        _ = rcCallRaw(proc, "memset", [intBuf, 0, 80])
-        _ = rcCallRaw(proc, "memset", [dblBuf, 0, 48])
+    }
 
+    private func sbEnsureHIDClientLocked(_ proc: RemoteCall) -> Result<Void, SBUIFailure> {
+        sbShadowPid(proc)
+        if sbUIHIDClient != 0 { return .success(()) }
         let createSimple = sbSymbol(proc, "IOHIDEventSystemClientCreateSimpleClient")
         var client: UInt64 = createSimple != 0 ? rcCallPointer(proc, createSimple, [0]) : 0
         if client == 0 {
@@ -4538,19 +5569,59 @@ extension USBDebugServer {
             if create != 0 { client = rcCallPointer(proc, create, [0]) }
         }
         guard client != 0 else {
-            _ = rcCallRaw(proc, "free", [intBuf])
-            _ = rcCallRaw(proc, "free", [dblBuf])
-            return SBUIFailure(message: "SpringBoard could not create an IOHID event system client")
+            return .failure(SBUIFailure(message: "SpringBoard could not create an IOHID event system client"))
         }
-        keepPage = true
-        sbUIOwner = owner
-        sbUIPid = pid
+        sbUIHIDClient = client
+        return .success(())
+    }
+
+    private func sbEnsureCallStubLocked(_ proc: RemoteCall) -> Result<Void, SBUIFailure> {
+        sbShadowPid(proc)
+        if sbUIStubExec != 0 && sbUIStubIntBuf != 0 && sbUIStubDblBuf != 0 {
+            return .success(())
+        }
+        // Partial/failed previous setup (same live pid): release before retry.
+        sbReleaseStubLocked(proc)
+
+        let page = rcCallRaw(proc, "mmap", [0, 4096, 7, 0x1002, UInt64.max, 0])
+        guard page != 0, page != UInt64.max else {
+            return .failure(SBUIFailure(message: "SpringBoard fallback mmap failed"))
+        }
+        var keepPage = false
+        var intBuf: UInt64 = 0
+        var dblBuf: UInt64 = 0
+        defer {
+            if !keepPage {
+                _ = rcCallRaw(proc, "munmap", [page, 4096])
+                if intBuf != 0 { _ = rcCallRaw(proc, "free", [intBuf]) }
+                if dblBuf != 0 { _ = rcCallRaw(proc, "free", [dblBuf]) }
+            }
+        }
+        _ = rcCallRaw(proc, "memset", [page, 0, 4096])
+        let stub = Data(Self.springBoardStubBytes)
+        let wrote = stub.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            return proc.remote_write(page, from: base, size: UInt64(stub.count))
+        }
+        guard wrote else {
+            return .failure(SBUIFailure(message: "SpringBoard fallback stub write failed"))
+        }
+        let flush = sbSymbol(proc, "sys_icache_invalidate")
+        if flush != 0 { _ = rcCallPointer(proc, flush, [page, 4096]) }
+
+        intBuf = rcCallRaw(proc, "malloc", [80])
+        dblBuf = rcCallRaw(proc, "malloc", [48])
+        guard intBuf != 0, dblBuf != 0 else {
+            return .failure(SBUIFailure(message: "SpringBoard fallback buffer allocation failed"))
+        }
+        _ = rcCallRaw(proc, "memset", [intBuf, 0, 80])
+        _ = rcCallRaw(proc, "memset", [dblBuf, 0, 48])
         sbUIStubPage = page
         sbUIStubExec = page
         sbUIStubIntBuf = intBuf
         sbUIStubDblBuf = dblBuf
-        sbUIHIDClient = client
-        return nil
+        keepPage = true
+        return .success(())
     }
 
     private func sbCallDouble(_ proc: RemoteCall, _ fn: UInt64,
@@ -4559,14 +5630,12 @@ extension USBDebugServer {
         var intData = Data()
         for i in 0..<10 {
             var v: UInt64 = i < ints.count ? ints[i] : 0
-            let bytes = withUnsafeBytes(of: &v) { Array($0) }
-            intData.append(contentsOf: bytes)
+            intData.append(contentsOf: withUnsafeBytes(of: &v) { Array($0) })
         }
         var dblData = Data()
         for i in 0..<5 {
             var bits: UInt64 = (i < doubles.count ? doubles[i] : 0.0).bitPattern
-            let bytes = withUnsafeBytes(of: &bits) { Array($0) }
-            dblData.append(contentsOf: bytes)
+            dblData.append(contentsOf: withUnsafeBytes(of: &bits) { Array($0) })
         }
         let wroteInts = intData.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
@@ -4580,8 +5649,11 @@ extension USBDebugServer {
         return rcCallPointer(proc, sbUIStubExec, [fn, sbUIStubIntBuf, sbUIStubDblBuf])
     }
 
+    // MARK: Touch / keyboard / button events
+
     private func sbTouchPhase(_ proc: RemoteCall, phase: String, nx: Double, ny: Double) -> SBUIFailure? {
-        if let err = sbEnsureUIResources(proc) { return err }
+        if case .failure(let err) = sbEnsureHIDClientLocked(proc) { return err }
+        if case .failure(let err) = sbEnsureCallStubLocked(proc) { return err }
         let digitizer = sbSymbol(proc, "IOHIDEventCreateDigitizerEvent")
         let finger = sbSymbol(proc, "IOHIDEventCreateDigitizerFingerEvent")
         let setInt = sbSymbol(proc, "IOHIDEventSetIntegerValue")
@@ -4614,6 +5686,11 @@ extension USBDebugServer {
             if release != 0 { _ = rcCallPointer(proc, release, [parent]) }
             return SBUIFailure(message: "SpringBoard finger HID event creation failed")
         }
+        let setFloat = sbSymbol(proc, "IOHIDEventSetFloatValue")
+        if setFloat != 0 {
+            _ = sbCallDouble(proc, setFloat, ints: [child, 0x000b0014, 0], doubles: [0.04])
+            _ = sbCallDouble(proc, setFloat, ints: [child, 0x000b0015, 0], doubles: [0.04])
+        }
         _ = rcCallPointer(proc, append, [parent, child])
         _ = rcCallPointer(proc, setInt, [parent, 0x000b0007, parentMask])
         _ = rcCallPointer(proc, setInt, [parent, 0x000b0008, range])
@@ -4625,6 +5702,18 @@ extension USBDebugServer {
             _ = rcCallPointer(proc, release, [parent])
         }
         return nil
+    }
+
+    private func sbSendKeyEvent(_ proc: RemoteCall, createKey: UInt64, dispatch: UInt64,
+                                release: UInt64, page: UInt64, usage: UInt64,
+                                down: Bool) -> Bool {
+        let ts = rcCallRaw(proc, "mach_absolute_time", [])
+        let ev = rcCallPointer(proc, createKey,
+                               [0, ts, page, usage, down ? 1 : 0, 0])
+        guard ev != 0 else { return false }
+        _ = rcCallPointer(proc, dispatch, [sbUIHIDClient, ev])
+        if release != 0 { _ = rcCallPointer(proc, release, [ev]) }
+        return true
     }
 
     private func normalizedUIPoint(x: Double, y: Double, status: [String: Any]) -> (Double, Double)? {
@@ -4651,14 +5740,34 @@ extension USBDebugServer {
         }
     }
 
-    private func springBoardTap(x: Double, y: Double, holdSeconds: Double, status: [String: Any]) -> Result<Void, SBUIFailure> {
+    private func springBoardTap(x: Double, y: Double, holdSeconds: Double,
+                                status: [String: Any]) -> Result<Void, SBUIFailure> {
         guard let (nx, ny) = normalizedUIPoint(x: x, y: y, status: status) else {
             return .failure(SBUIFailure(message: "Screen geometry unavailable or coordinates out of bounds"))
         }
+        let token = uiGestureToken()
         return sbWithUIProc { proc in
-            if let err = sbTouchPhase(proc, phase: "down", nx: nx, ny: ny) { return .failure(err) }
-            usleep(UInt32(max(0.0, min(holdSeconds, 5.0)) * 1_000_000.0))
-            if let err = sbTouchPhase(proc, phase: "up", nx: nx, ny: ny) { return .failure(err) }
+            if let err = sbTouchPhase(proc, phase: "down", nx: nx, ny: ny) {
+                return .failure(err)
+            }
+            var upSent = false
+            defer {
+                if !upSent {
+                    if sbTouchPhase(proc, phase: "up", nx: nx, ny: ny) != nil {
+                        _ = sbTouchPhase(proc, phase: "up", nx: nx, ny: ny)
+                    }
+                }
+            }
+            let hold = max(0.0, min(holdSeconds, 5.0))
+            if !interruptibleSleep(hold, token: token) {
+                _ = sbTouchPhase(proc, phase: "up", nx: nx, ny: ny)
+                upSent = true
+                return .failure(SBUIFailure(message: "gesture cancelled for lifecycle teardown"))
+            }
+            var upErr = sbTouchPhase(proc, phase: "up", nx: nx, ny: ny)
+            if upErr != nil { upErr = sbTouchPhase(proc, phase: "up", nx: nx, ny: ny) }
+            upSent = true
+            if let err = upErr { return .failure(err) }
             return .success(())
         }
     }
@@ -4671,271 +5780,343 @@ extension USBDebugServer {
         }
         let steps = 12
         let stepPause = max(0.0, min(duration, 10.0)) / Double(steps)
+        let token = uiGestureToken()
         return sbWithUIProc { proc in
-            if let err = sbTouchPhase(proc, phase: "down", nx: nx1, ny: ny1) { return .failure(err) }
+            if let err = sbTouchPhase(proc, phase: "down", nx: nx1, ny: ny1) {
+                return .failure(err)
+            }
+            var lastNx = nx1, lastNy = ny1
+            var upSent = false
+            func sendUp() {
+                if upSent { return }
+                upSent = true
+                if sbTouchPhase(proc, phase: "up", nx: lastNx, ny: lastNy) != nil {
+                    _ = sbTouchPhase(proc, phase: "up", nx: lastNx, ny: lastNy)
+                }
+            }
+            defer { sendUp() }
             for i in 1...steps {
                 let t = Double(i) / Double(steps)
                 let nx = nx1 + (nx2 - nx1) * t
                 let ny = ny1 + (ny2 - ny1) * t
-                if let err = sbTouchPhase(proc, phase: "move", nx: nx, ny: ny) { return .failure(err) }
-                usleep(UInt32(max(0.001, stepPause) * 1_000_000.0))
+                if let err = sbTouchPhase(proc, phase: "move", nx: nx, ny: ny) {
+                    lastNx = nx; lastNy = ny
+                    sendUp()
+                    return .failure(err)
+                }
+                lastNx = nx; lastNy = ny
+                if !interruptibleSleep(max(0.001, stepPause), token: token) {
+                    sendUp()
+                    return .failure(SBUIFailure(message: "gesture cancelled for lifecycle teardown"))
+                }
             }
-            if let err = sbTouchPhase(proc, phase: "up", nx: nx2, ny: ny2) { return .failure(err) }
+            if let err = sbTouchPhase(proc, phase: "up", nx: nx2, ny: ny2) {
+                if sbTouchPhase(proc, phase: "up", nx: nx2, ny: ny2) != nil {
+                    return .failure(err)
+                }
+            }
+            upSent = true
             return .success(())
         }
     }
 
     private func springBoardPressConsumer(usage: UInt32, holdSeconds: Double) -> Result<Void, SBUIFailure> {
-        sbWithUIProc { proc in
-            if let err = sbEnsureUIResources(proc) { return .failure(err) }
+        let token = uiGestureToken()
+        return sbWithUIProc { proc in
+            if case .failure(let err) = sbEnsureHIDClientLocked(proc) { return .failure(err) }
             let createKey = sbSymbol(proc, "IOHIDEventCreateKeyboardEvent")
             let dispatch = sbSymbol(proc, "IOHIDEventSystemClientDispatchEvent")
             let release = sbSymbol(proc, "CFRelease")
             guard createKey != 0, dispatch != 0 else {
                 return .failure(SBUIFailure(message: "SpringBoard keyboard HID symbols unavailable"))
             }
-            func keyEvent(_ down: Bool) -> UInt64 {
-                let ts = rcCallRaw(proc, "mach_absolute_time", [])
-                return rcCallPointer(proc, createKey, [0, ts, 0x0C, UInt64(usage), down ? 1 : 0, 0])
+            var downSent = false
+            var upSent = false
+            func send(_ down: Bool) -> Bool {
+                sbSendKeyEvent(proc, createKey: createKey, dispatch: dispatch, release: release,
+                               page: 0x0C, usage: UInt64(usage), down: down)
             }
-            let down = keyEvent(true)
-            guard down != 0 else { return .failure(SBUIFailure(message: "SpringBoard button down event failed")) }
-            _ = rcCallPointer(proc, dispatch, [sbUIHIDClient, down])
-            usleep(UInt32(max(0.01, min(holdSeconds, 5.0)) * 1_000_000.0))
-            let up = keyEvent(false)
-            if up != 0 { _ = rcCallPointer(proc, dispatch, [sbUIHIDClient, up]) }
-            if release != 0 {
-                _ = rcCallPointer(proc, release, [down])
-                if up != 0 { _ = rcCallPointer(proc, release, [up]) }
+            func sendUp() {
+                if !downSent || upSent { return }
+                if send(false) { upSent = true; return }
+                upSent = send(false)
             }
-            return up != 0 ? .success(()) : .failure(SBUIFailure(message: "SpringBoard button up event failed"))
-        }
-    }
-
-    private func sbPasteboard(_ proc: RemoteCall) -> UInt64 {
-        let cls = sbClass(proc, "UIPasteboard")
-        guard cls != 0 else { return 0 }
-        return sbMsgSend(proc, cls, "generalPasteboard")
-    }
-
-    private func springBoardSetClipboard(_ text: String) -> Result<Void, SBUIFailure> {
-        sbWithUIProc { proc in
-            let pb = sbPasteboard(proc)
-            guard pb != 0 else { return .failure(SBUIFailure(message: "SpringBoard UIPasteboard unavailable")) }
-            let ns = sbNSString(proc, text)
-            guard ns != 0 else { return .failure(SBUIFailure(message: "Could not create pasteboard string")) }
-            let result = sbMsgSend(proc, pb, "setString:", [ns])
-            guard result != 0 else { return .failure(SBUIFailure(message: "SpringBoard pasteboard write failed")) }
-            let readBack = sbMsgSend(proc, pb, "string", [])
-            if readBack != 0 {
-                let equal = sbMsgSend(proc, readBack, "isEqualToString:", [ns])
-                guard equal != 0 else { return .failure(SBUIFailure(message: "SpringBoard pasteboard verification failed")) }
+            defer { sendUp() }
+            guard send(true) else {
+                return .failure(SBUIFailure(message: "SpringBoard button down event failed"))
             }
+            downSent = true
+            let hold = max(0.01, min(holdSeconds, 5.0))
+            if !interruptibleSleep(hold, token: token) {
+                sendUp()
+                return .failure(SBUIFailure(message: "button press cancelled for lifecycle teardown"))
+            }
+            if !send(false) { _ = send(false) }
+            upSent = true
             return .success(())
         }
     }
+
+    private func springBoardPressKey(page: UInt32, usage: UInt32, modifiers: [UInt32],
+                                     holdSeconds: Double) -> Result<Void, SBUIFailure> {
+        let token = uiGestureToken()
+        return sbWithUIProc { proc in
+            if case .failure(let err) = sbEnsureHIDClientLocked(proc) { return .failure(err) }
+            let createKey = sbSymbol(proc, "IOHIDEventCreateKeyboardEvent")
+            let dispatch = sbSymbol(proc, "IOHIDEventSystemClientDispatchEvent")
+            let release = sbSymbol(proc, "CFRelease")
+            guard createKey != 0, dispatch != 0 else {
+                return .failure(SBUIFailure(message: "SpringBoard keyboard HID symbols unavailable"))
+            }
+            func send(_ page: UInt64, _ usage: UInt64, _ down: Bool) -> Bool {
+                sbSendKeyEvent(proc, createKey: createKey, dispatch: dispatch, release: release,
+                               page: page, usage: usage, down: down)
+            }
+            var downMods: [UInt32] = []
+            var keyDown = false
+            var keyUpDone = false
+            defer {
+                if keyDown && !keyUpDone {
+                    if !send(UInt64(page), UInt64(usage), false) {
+                        _ = send(UInt64(page), UInt64(usage), false)
+                    }
+                }
+                for mod in downMods.reversed() {
+                    if !send(0x07, UInt64(mod), false) { _ = send(0x07, UInt64(mod), false) }
+                }
+            }
+            for mod in modifiers {
+                guard send(0x07, UInt64(mod), true) else {
+                    return .failure(SBUIFailure(message: "SpringBoard modifier key down failed"))
+                }
+                downMods.append(mod)
+            }
+            guard send(UInt64(page), UInt64(usage), true) else {
+                return .failure(SBUIFailure(message: "SpringBoard key down event failed"))
+            }
+            keyDown = true
+            let hold = max(0.01, min(holdSeconds, 5.0))
+            if !interruptibleSleep(hold, token: token) {
+                return .failure(SBUIFailure(message: "key press cancelled for lifecycle teardown"))
+            }
+            var upOK = send(UInt64(page), UInt64(usage), false)
+            if !upOK { upOK = send(UInt64(page), UInt64(usage), false) }
+            keyUpDone = true
+            for mod in downMods.reversed() {
+                if !send(0x07, UInt64(mod), false) { _ = send(0x07, UInt64(mod), false) }
+            }
+            downMods.removeAll()
+            return upOK ? .success(()) : .failure(SBUIFailure(message: "SpringBoard key up event failed"))
+        }
+    }
+
+    // MARK: Clipboard / typeText helpers (main-thread via CHRemote)
 
     private enum SBClipboardRead {
         case text(String)
         case nonText
         case tooLarge
-        case unavailable
+        case unavailable(String)
+    }
+
+    private func springBoardSetClipboard(_ text: String) -> Result<Void, SBUIFailure> {
+        let raw = lara_sb_clipboard_set_json(text)
+        guard let obj = sbJSONObject(raw) else {
+            return .failure(SBUIFailure(message: "SpringBoard clipboard fallback returned invalid response"))
+        }
+        if (obj["ok"] as? Bool) == true { return .success(()) }
+        return .failure(SBUIFailure(message: (obj["error"] as? String) ?? "SpringBoard pasteboard write failed"))
     }
 
     private func springBoardGetClipboard(maxBytes: Int) -> Result<SBClipboardRead, SBUIFailure> {
-        sbWithUIProc { proc in
-            let pb = sbPasteboard(proc)
-            guard pb != 0 else { return .failure(SBUIFailure(message: "SpringBoard UIPasteboard unavailable")) }
-            let ns = sbMsgSend(proc, pb, "string", [])
-            if ns == 0 {
-                let items = sbMsgSend(proc, pb, "numberOfItems", [])
-                return .success(items > 0 ? .nonText : .text(""))
-            }
-            let cstr = sbMsgSend(proc, ns, "UTF8String", [])
-            guard cstr != 0 else { return .success(.nonText) }
-            let len = rcCallRaw(proc, "strlen", [cstr])
-            if len > UInt64(maxBytes) { return .success(.tooLarge) }
-            var data = Data(count: Int(len))
-            if len > 0 {
-                let ok = data.withUnsafeMutableBytes { raw -> Bool in
-                    guard let base = raw.baseAddress else { return false }
-                    return proc.remoteRead(cstr, to: base, size: len)
-                }
-                guard ok else { return .success(.unavailable) }
-            }
-            return .success(.text(String(data: data, encoding: .utf8) ?? ""))
+        let raw = lara_sb_clipboard_get_json(maxBytes)
+        guard let obj = sbJSONObject(raw) else {
+            return .failure(SBUIFailure(message: "SpringBoard clipboard fallback returned invalid response"))
+        }
+        if let err = obj["error"] as? String, (obj["available"] as? Bool) != true {
+            return .failure(SBUIFailure(message: err))
+        }
+        let available = (obj["available"] as? Bool) == true
+        let text = obj["text"] as? String
+        let reason = obj["reason"] as? String
+        if available, let text { return .success(.text(text)) }
+        switch reason {
+        case "non-text": return .success(.nonText)
+        case "too-large": return .success(.tooLarge)
+        default: return .success(.unavailable(reason ?? (obj["error"] as? String) ?? "unavailable"))
         }
     }
 
     private func springBoardTypeText(_ text: String) -> Result<Void, SBUIFailure> {
-        switch springBoardSetClipboard(text) {
-        case .failure(let err): return .failure(err)
-        case .success: break
+        let beginRaw = lara_sb_clipboard_replace_begin_json(text)
+        guard let begin = sbJSONObject(beginRaw), (begin["ok"] as? Bool) == true else {
+            let err = (sbJSONObject(beginRaw)?["error"] as? String) ?? "SpringBoard clipboard replace begin failed"
+            return .failure(SBUIFailure(message: err))
         }
-        return sbWithUIProc { proc in
-            if let err = sbEnsureUIResources(proc) { return .failure(err) }
+        let prevHex = (begin["previousItems"] as? String) ?? ""
+        let previousItems = UInt64(prevHex.hasPrefix("0x") ? String(prevHex.dropFirst(2)) : prevHex, radix: 16) ?? 0
+        let expectedChange = (begin["expectedChangeCount"] as? NSNumber)?.int64Value ?? 0
+        let keyResult: Result<Void, SBUIFailure> = sbWithUIProc { proc in
+            if case .failure(let err) = sbEnsureHIDClientLocked(proc) { return .failure(err) }
             let createKey = sbSymbol(proc, "IOHIDEventCreateKeyboardEvent")
             let dispatch = sbSymbol(proc, "IOHIDEventSystemClientDispatchEvent")
             let release = sbSymbol(proc, "CFRelease")
             guard createKey != 0, dispatch != 0 else {
                 return .failure(SBUIFailure(message: "SpringBoard keyboard HID symbols unavailable"))
             }
-            func keyEvent(_ page: UInt64, _ usage: UInt64, _ down: Bool) -> UInt64 {
-                let ts = rcCallRaw(proc, "mach_absolute_time", [])
-                return rcCallPointer(proc, createKey, [0, ts, page, usage, down ? 1 : 0, 0])
+            func send(_ usage: UInt64, _ down: Bool) -> Bool {
+                sbSendKeyEvent(proc, createKey: createKey, dispatch: dispatch, release: release,
+                               page: 0x07, usage: usage, down: down)
             }
-            func send(_ page: UInt64, _ usage: UInt64, _ down: Bool) -> Bool {
-                let ev = keyEvent(page, usage, down)
-                guard ev != 0 else { return false }
-                _ = rcCallPointer(proc, dispatch, [sbUIHIDClient, ev])
-                if release != 0 { _ = rcCallPointer(proc, release, [ev]) }
-                return true
+            var cmdDown = false, vDown = false
+            defer {
+                if vDown { if !send(0x1A, false) { _ = send(0x1A, false) } }
+                if cmdDown { if !send(0xE3, false) { _ = send(0xE3, false) } }
             }
-            usleep(40000)
-            guard send(0x07, 0xE3, true) else { return .failure(SBUIFailure(message: "SpringBoard Cmd down failed")) }
-            usleep(20000)
-            guard send(0x07, 0x1A, true) else { return .failure(SBUIFailure(message: "SpringBoard V down failed")) }
-            usleep(20000)
-            _ = send(0x07, 0x1A, false)
-            usleep(20000)
-            _ = send(0x07, 0xE3, false)
+            _ = interruptibleSleep(0.04, token: nil)
+            guard send(0xE3, true) else {
+                return .failure(SBUIFailure(message: "SpringBoard Cmd down failed"))
+            }
+            cmdDown = true
+            _ = interruptibleSleep(0.02, token: nil)
+            guard send(0x1A, true) else {
+                return .failure(SBUIFailure(message: "SpringBoard V down failed"))
+            }
+            vDown = true
+            _ = interruptibleSleep(0.02, token: nil)
+            var vUpOK = send(0x1A, false)
+            if !vUpOK { vUpOK = send(0x1A, false) }
+            vDown = false
+            var cmdUpOK = send(0xE3, false)
+            if !cmdUpOK { cmdUpOK = send(0xE3, false) }
+            cmdDown = false
+            guard vUpOK && cmdUpOK else {
+                return .failure(SBUIFailure(message: "SpringBoard typeText key-up failed"))
+            }
+            return .success(())
+        }
+        if case .success = keyResult {
+            _ = interruptibleSleep(0.15, token: nil)
+        }
+        let restoreRaw = lara_sb_clipboard_replace_restore_json(previousItems, expectedChange)
+        let restoreOK = (sbJSONObject(restoreRaw)?["ok"] as? Bool) == true
+        switch keyResult {
+        case .failure(let err):
+            return .failure(err)
+        case .success:
+            if !restoreOK {
+                print("[ui-fallback] typeText dispatched but clipboard restore failed: \(restoreRaw)")
+            }
             return .success(())
         }
     }
 
+    // MARK: App launch / open URL / screenshot
+
     private func springBoardOpenApp(_ bundle: String) -> Result<Void, SBUIFailure> {
-        sbWithUIProc { proc in
-            let cls = sbClass(proc, "LSApplicationWorkspace")
-            guard cls != 0 else { return .failure(SBUIFailure(message: "LSApplicationWorkspace unavailable in SpringBoard")) }
-            let ws = sbMsgSend(proc, cls, "defaultWorkspace")
-            guard ws != 0 else { return .failure(SBUIFailure(message: "LSApplicationWorkspace defaultWorkspace failed")) }
-            let ns = sbNSString(proc, bundle)
-            guard ns != 0 else { return .failure(SBUIFailure(message: "Could not create bundle string")) }
-            let ok = sbMsgSend(proc, ws, "openApplicationWithBundleID:", [ns])
-            return ok != 0 ? .success(()) : .failure(SBUIFailure(message: "SpringBoard openApplicationWithBundleID returned NO"))
+        let raw = lara_sb_open_app_json(bundle)
+        guard let obj = sbJSONObject(raw) else {
+            return .failure(SBUIFailure(message: "SpringBoard app launch returned invalid response"))
         }
+        if (obj["ok"] as? Bool) == true { return .success(()) }
+        return .failure(SBUIFailure(message: (obj["error"] as? String) ?? "SpringBoard openApplicationWithBundleID failed"))
     }
 
     private func springBoardOpenURL(_ url: String) -> Result<Void, SBUIFailure> {
-        sbWithUIProc { proc in
-            let cls = sbClass(proc, "LSApplicationWorkspace")
-            guard cls != 0 else { return .failure(SBUIFailure(message: "LSApplicationWorkspace unavailable in SpringBoard")) }
-            let ws = sbMsgSend(proc, cls, "defaultWorkspace")
-            guard ws != 0 else { return .failure(SBUIFailure(message: "LSApplicationWorkspace defaultWorkspace failed")) }
-            let urlCls = sbClass(proc, "NSURL")
-            guard urlCls != 0 else { return .failure(SBUIFailure(message: "NSURL unavailable")) }
-            let ns = sbNSString(proc, url)
-            guard ns != 0 else { return .failure(SBUIFailure(message: "Could not create URL string")) }
-            let nsURL = sbMsgSend(proc, urlCls, "URLWithString:", [ns])
-            guard nsURL != 0 else { return .failure(SBUIFailure(message: "NSURL URLWithString returned nil")) }
-            let dictCls = sbClass(proc, "NSDictionary")
-            let options = dictCls != 0 ? sbMsgSend(proc, dictCls, "dictionary") : 0
-            let ok = sbMsgSend(proc, ws, "openURL:withOptions:", [nsURL, options])
-            if ok != 0 { return .success(()) }
-            let ok2 = sbMsgSend(proc, ws, "openURL:", [nsURL])
-            return ok2 != 0 ? .success(()) : .failure(SBUIFailure(message: "SpringBoard openURL returned NO"))
+        let raw = lara_sb_open_url_json(url)
+        guard let obj = sbJSONObject(raw) else {
+            return .failure(SBUIFailure(message: "SpringBoard openURL returned invalid response"))
         }
-    }
-
-    private func processScreenshotData(_ data: Data, format: String, quality: Double,
-                                       maxWidth: Double) -> Result<(Data, Int, Int), SBUIFailure> {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return .failure(SBUIFailure(message: "SpringBoard screenshot decode failed"))
-        }
-        var outputImage = image
-        if maxWidth > 0, Double(image.width) > maxWidth {
-            let scale = maxWidth / Double(image.width)
-            let tw = max(1, Int((Double(image.width) * scale).rounded()))
-            let th = max(1, Int((Double(image.height) * scale).rounded()))
-            let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-            guard let ctx = CGContext(data: nil, width: tw, height: th, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: space,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-                return .failure(SBUIFailure(message: "SpringBoard screenshot resize context failed"))
-            }
-            ctx.interpolationQuality = .high
-            ctx.draw(image, in: CGRect(x: 0, y: 0, width: tw, height: th))
-            guard let scaled = ctx.makeImage() else {
-                return .failure(SBUIFailure(message: "SpringBoard screenshot resize failed"))
-            }
-            outputImage = scaled
-        }
-        let encoded = NSMutableData()
-        let uti: CFString = format == "jpeg" ? ("public.jpeg" as CFString) : ("public.png" as CFString)
-        guard let dest = CGImageDestinationCreateWithData(encoded, uti, 1, nil) else {
-            return .failure(SBUIFailure(message: "Could not create image destination"))
-        }
-        var props: [CFString: Any] = [:]
-        if format == "jpeg" {
-            props[kCGImageDestinationLossyCompressionQuality] = quality
-        }
-        CGImageDestinationAddImage(dest, outputImage, props.isEmpty ? nil : (props as CFDictionary))
-        guard CGImageDestinationFinalize(dest) else {
-            return .failure(SBUIFailure(message: "Screenshot encoding failed"))
-        }
-        return .success((encoded as Data, outputImage.width, outputImage.height))
+        if (obj["ok"] as? Bool) == true { return .success(()) }
+        return .failure(SBUIFailure(message: (obj["error"] as? String) ?? "SpringBoard openURL failed"))
     }
 
     private func springBoardScreenshot(format: String, quality: Double, maxWidth: Double,
                                        orientation: String) -> Result<[String: Any], SBUIFailure> {
-        let path = "/tmp/lara_ui_sb_shot.png"
-        let capture: Result<Void, SBUIFailure> = sbWithUIProc { proc in
+        let capture: Result<Data, SBUIFailure> = sbWithUIProc { proc in
             let createSym = sbSymbol(proc, "_UICreateScreenUIImage")
             let pngSym = sbSymbol(proc, "UIImagePNGRepresentation")
             guard createSym != 0, pngSym != 0 else {
                 return .failure(SBUIFailure(message: "SpringBoard screen capture symbols unavailable"))
             }
             let img = rcCallPointer(proc, createSym, [])
-            guard img != 0 else { return .failure(SBUIFailure(message: "SpringBoard _UICreateScreenUIImage returned nil")) }
+            guard img != 0 else {
+                return .failure(SBUIFailure(message: "SpringBoard _UICreateScreenUIImage returned nil"))
+            }
+            defer { sbRelease(proc, img) }
             let nsdata = rcCallPointer(proc, pngSym, [img])
-            guard nsdata != 0 else { return .failure(SBUIFailure(message: "UIImagePNGRepresentation returned nil")) }
-            let nsPath = sbNSString(proc, path)
-            guard nsPath != 0 else { return .failure(SBUIFailure(message: "Could not create screenshot path string")) }
-            let ok = sbMsgSend(proc, nsdata, "writeToFile:atomically:", [nsPath, 0])
-            guard ok != 0 else { return .failure(SBUIFailure(message: "SpringBoard could not write screenshot file")) }
-            return .success(())
+            guard nsdata != 0 else {
+                return .failure(SBUIFailure(message: "UIImagePNGRepresentation returned nil"))
+            }
+            let length = sbMsgSend(proc, nsdata, "length")
+            guard length > 0, length <= UInt64(Self.sbRawScreenshotMaxBytes) else {
+                return .failure(SBUIFailure(message: "SpringBoard screenshot payload is empty or exceeds \(Self.sbRawScreenshotMaxBytes) bytes"))
+            }
+            let buf = rcCallRaw(proc, "malloc", [length])
+            guard buf != 0 else {
+                return .failure(SBUIFailure(message: "SpringBoard screenshot buffer allocation failed"))
+            }
+            defer { _ = rcCallRaw(proc, "free", [buf]) }
+            guard sbResponds(proc, nsdata, "getBytes:length:") else {
+                return .failure(SBUIFailure(message: "NSData getBytes:length: unavailable in SpringBoard"))
+            }
+            _ = sbMsgSend(proc, nsdata, "getBytes:length:", [buf, length])
+            var data = Data(count: Int(length))
+            let ok = data.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                return proc.remoteRead(buf, to: base, size: length)
+            }
+            guard ok else {
+                return .failure(SBUIFailure(message: "could not copy SpringBoard screenshot bytes"))
+            }
+            return .success(data)
         }
+        let rawData: Data
         switch capture {
         case .failure(let err): return .failure(err)
-        case .success: break
+        case .success(let d): rawData = d
         }
-        let pngData: Data
-        switch readFile(path) {
-        case .success(let data): pngData = data
-        case .failure(let err): return .failure(SBUIFailure(message: "Could not read SpringBoard screenshot: \(err.message)"))
+        var encodeError: NSError?
+        guard let encoded = lara_screenshot_encode_captured_data(rawData as NSData,
+                                                                format, quality, maxWidth,
+                                                                orientation,
+                                                                "springboard_rc_screenshot",
+                                                                &encodeError) else {
+            return .failure(SBUIFailure(message: encodeError?.localizedDescription ?? "SpringBoard screenshot encode failed"))
         }
-        let processed: (Data, Int, Int)
-        switch processScreenshotData(pngData, format: format, quality: quality, maxWidth: maxWidth) {
-        case .success(let value): processed = value
-        case .failure(let err): return .failure(err)
-        }
-        var result: [String: Any] = [
-            "width": processed.1,
-            "height": processed.2,
-            "format": format,
-            "mimeType": format == "jpeg" ? "image/jpeg" : "image/png",
-            "orientation": orientation,
-            "rotationApplied": 0,
-            "colorSpace": "sRGB",
-            "strategy": "springboard_rc_screenshot",
-            "verified": false,
-            "data": processed.0,
-        ]
-        if format == "jpeg" { result["quality"] = quality }
+        var result = (encoded as? [String: Any]) ?? [:]
+        result["verified"] = false
+        result["provider"] = "springboard_rc"
         return .success(result)
     }
 
+    // MARK: SpringBoard idle timer
+
+    private func springBoardSetIdleTimerLocked(_ proc: RemoteCall, _ disabled: Bool) -> Bool {
+        let cls = sbClass(proc, "UIApplication")
+        guard cls != 0 else { return false }
+        let app = sbMsgSend(proc, cls, "sharedApplication")
+        guard app != 0, sbResponds(proc, app, "setIdleTimerDisabled:"),
+              sbResponds(proc, app, "isIdleTimerDisabled") else { return false }
+        _ = sbMsgSend(proc, app, "setIdleTimerDisabled:", [disabled ? 1 : 0])
+        let readBack = sbMsgSend(proc, app, "isIdleTimerDisabled") != 0
+        guard readBack == disabled else { return false }
+        sbUIIdleTimerOwned = disabled
+        return true
+    }
+
     func springBoardSetIdleTimerDisabled(_ disabled: Bool) -> Bool {
-        guard let proc = rcSession(process: USBDebugTarget.springBoard) else { return false }
-        return withRCOperationLock {
-            let cls = sbClass(proc, "UIApplication")
-            guard cls != 0 else { return false }
-            let app = sbMsgSend(proc, cls, "sharedApplication")
-            guard app != 0 else { return false }
-            _ = sbMsgSend(proc, app, "setIdleTimerDisabled:", [disabled ? 1 : 0])
-            sbUIIdleTimerOwned = disabled
-            return true
+        withRCOperationLock {
+            guard let proc = rcSession(process: USBDebugTarget.springBoard),
+                  proc.isTargetAlive, !proc.isBroken else { return false }
+            return springBoardSetIdleTimerLocked(proc, disabled)
+        }
+    }
+
+    func springBoardSetIdleTimerDisabled(on proc: RemoteCall, _ disabled: Bool) -> Bool {
+        withRCOperationLock {
+            guard proc.isTargetAlive, !proc.isBroken else { return false }
+            return springBoardSetIdleTimerLocked(proc, disabled)
         }
     }
 
@@ -4950,5 +6131,237 @@ extension USBDebugServer {
         case .success:
             return springBoardSetIdleTimerDisabled(disabled)
         }
+    }
+
+    private func springBoardReleaseIdleTimerLocked(expectedPid: Int32)
+        -> (released: Bool, pidChanged: Bool, message: String?) {
+        guard let live = rcSession(process: USBDebugTarget.springBoard),
+              live.isTargetAlive, !live.isBroken else {
+            return (false, false, "no live SpringBoard RemoteCall session")
+        }
+        if expectedPid > 0 && live.pid != expectedPid {
+            return (true, true, nil)
+        }
+        let ok = springBoardSetIdleTimerLocked(live, false)
+        return (ok, false, ok ? nil : "SpringBoard did not confirm idleTimerDisabled=false")
+    }
+
+    /// Release a previously acquired SpringBoard idle-timer override. Uses an
+    /// existing session if present; otherwise (off-main) may auto-initialize
+    /// SpringBoard RemoteCall when Allow Dangerous Writes is enabled so a
+    /// leftover crash marker can be cleaned up. If the SpringBoard pid changed,
+    /// the old override died with the old process and is treated as released.
+    func springBoardReleaseIdleTimer(expectedPid: Int32)
+        -> (released: Bool, pidChanged: Bool, message: String?) {
+        if rcSession(process: USBDebugTarget.springBoard) != nil {
+            return withRCOperationLock { springBoardReleaseIdleTimerLocked(expectedPid: expectedPid) }
+        }
+        guard !Thread.isMainThread else {
+            return (false, false, "SpringBoard release requires a background thread")
+        }
+        switch ensureSpringBoardAutomationSession(allowAutoInit: true,
+                                                   allowBackground: true) {
+        case .failure(let err):
+            return (false, false, err.message)
+        case .success:
+            return withRCOperationLock { springBoardReleaseIdleTimerLocked(expectedPid: expectedPid) }
+        }
+    }
+
+    // MARK: Overlay target-file helper
+
+    func ensureOverlaySpringBoardSession() -> Bool {
+        switch ensureSpringBoardAutomationSession(allowAutoInit: true, allowBackground: true) {
+        case .failure:
+            return false
+        case .success(let proc):
+            ch_remote_set_session(proc)
+            return true
+        }
+    }
+
+    func automationOverlayWriteTargetFile(_ path: String, _ data: Data) -> Bool {
+        switch ensureSpringBoardAutomationSession(allowAutoInit: true, allowBackground: true) {
+        case .failure:
+            return false
+        case .success(let expected):
+            return withRCOperationLock {
+                guard let live = rcSession(process: USBDebugTarget.springBoard),
+                      live === expected, live.isTargetAlive, !live.isBroken else { return false }
+                switch rcWriteFile(live, path, data) {
+                case .success: return true
+                case .failure: return false
+                }
+            }
+        }
+    }
+}
+
+// MARK: - UI automation state / wait / key helpers
+
+extension USBDebugServer {
+    func rpcOptionalBoolParam(_ params: [String: Any], _ key: String) -> RPCParamResult<Bool?> {
+        guard let raw = params[key] else { return .success(nil) }
+        if raw is NSNull { return .failure("\(key) must be a boolean") }
+        guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else {
+            return .failure("\(key) must be a boolean")
+        }
+        return .success(n.boolValue)
+    }
+
+    func rpcOptionalIntegerParam(_ params: [String: Any], _ key: String) -> RPCParamResult<Int?> {
+        guard let raw = params[key] else { return .success(nil) }
+        if raw is NSNull { return .failure("\(key) must be an integer") }
+        guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else {
+            return .failure("\(key) must be an integer")
+        }
+        let d = n.doubleValue
+        guard d.isFinite, d.rounded(.towardZero) == d, d >= Double(Int.min), d <= Double(Int.max) else {
+            return .failure("\(key) must be an integer")
+        }
+        return .success(Int(d))
+    }
+
+    func currentAutomationOverlayGeometry() -> AutomationOverlayGeometry? {
+        let status = automationStatusObject()
+        if let geo = AutomationOverlayGeometry(status: status) { return geo }
+        let screen = UIScreen.main.bounds
+        guard screen.width > 0, screen.height > 0 else { return nil }
+        let orientation = screen.width > screen.height ? "landscapeRight" : "portrait"
+        return AutomationOverlayGeometry(width: screen.width, height: screen.height, orientation: orientation)
+    }
+
+    @discardableResult
+    func showAutomationOverlayAction(kind: String, label: String, provider: String,
+                                     geometry: AutomationOverlayGeometry?,
+                                     x1: Double = 0, y1: Double = 0,
+                                     x2: Double = 0, y2: Double = 0,
+                                     duration: Double? = nil) -> Bool {
+        guard let geo = geometry ?? currentAutomationOverlayGeometry() else { return false }
+        return LaraUIAutomationOverlay.shared.showAction(kind: kind, label: label, provider: provider,
+                                                         geometry: geo, x1: x1, y1: y1,
+                                                         x2: x2, y2: y2, duration: duration)
+    }
+
+    func springBoardUIStateResult() -> Result<[String: Any], SBUIFailure> {
+        switch ensureSpringBoardAutomationSession(allowAutoInit: true, allowBackground: true) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let proc):
+            ch_remote_set_session(proc)
+        }
+        let raw = lara_ui_state_json()
+        guard let obj = sbJSONObject(raw) else {
+            return .failure(SBUIFailure(message: "SpringBoard state returned invalid JSON"))
+        }
+        if let err = obj["error"] as? String, obj["screen"] == nil {
+            return .failure(SBUIFailure(message: err))
+        }
+        var out = obj
+        let status = automationStatusObject()
+        if let geo = status["geometry"] as? [String: Any] {
+            out["orientation"] = geo["orientation"] ?? "unknown"
+            let w = (geo["screenWidth"] as? NSNumber)?.doubleValue ?? 0
+            let h = (geo["screenHeight"] as? NSNumber)?.doubleValue ?? 0
+            out["display"] = [
+                "width": w,
+                "height": h,
+                "scale": Double(UIScreen.main.scale),
+                "points": true,
+            ]
+        }
+        out["provider"] = "springboard_rc"
+        return .success(out)
+    }
+
+    func pressNamedButtonProvider(name: String, holdSeconds: Double,
+                                  status: [String: Any]) -> Result<String, SBUIFailure> {
+        let usage: UInt32
+        switch name {
+        case "home": usage = 0x40
+        case "lock", "power": usage = 0x30
+        case "volumeUp": usage = 0xE9
+        case "volumeDown": usage = 0xEA
+        case "mute": usage = 0xE2
+        case "siri": usage = 0xCF
+        default:
+            return .failure(SBUIFailure(message: "unsupported button name"))
+        }
+        if (status["keyboardAvailable"] as? Bool) == true,
+           name.withCString({ lara_automation_press_button($0, holdSeconds) }) {
+            return .success("lara_hid")
+        }
+        switch springBoardPressConsumer(usage: usage, holdSeconds: holdSeconds) {
+        case .success: return .success("springboard_rc")
+        case .failure(let err): return .failure(err)
+        }
+    }
+
+    func pressKeyProvider(page: UInt32, usage: UInt32, modifiers: [UInt32],
+                          holdSeconds: Double, status: [String: Any]) -> Result<String, SBUIFailure> {
+        if (status["keyboardAvailable"] as? Bool) == true {
+            let ok: Bool = modifiers.withUnsafeBufferPointer { buf in
+                lara_automation_press_key(page, usage, buf.baseAddress, UInt32(buf.count), holdSeconds)
+            }
+            if ok { return .success("lara_hid") }
+        }
+        switch springBoardPressKey(page: page, usage: usage, modifiers: modifiers, holdSeconds: holdSeconds) {
+        case .success: return .success("springboard_rc")
+        case .failure(let err): return .failure(err)
+        }
+    }
+
+    func springBoardAppListResult(filter: String?, includeSystem: Bool,
+                                  limit: Int) -> Result<[String: Any], SBUIFailure> {
+        switch ensureSpringBoardAutomationSession(allowAutoInit: true, allowBackground: true) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let proc):
+            ch_remote_set_session(proc)
+        }
+        let raw = lara_ui_app_list_json(filter, includeSystem, limit)
+        guard let obj = sbJSONObject(raw) else {
+            return .failure(SBUIFailure(message: "SpringBoard app list returned invalid JSON"))
+        }
+        if let err = obj["error"] as? String {
+            return .failure(SBUIFailure(message: err))
+        }
+        return .success(obj)
+    }
+
+    func springBoardAppTerminateResult(bundleId: String) -> Result<[String: Any], SBUIFailure> {
+        switch ensureSpringBoardAutomationSession(allowAutoInit: true, allowBackground: true) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let proc):
+            ch_remote_set_session(proc)
+        }
+        let raw = lara_ui_app_terminate_json(bundleId)
+        guard let obj = sbJSONObject(raw) else {
+            return .failure(SBUIFailure(message: "SpringBoard app terminate returned invalid JSON"))
+        }
+        if let err = obj["error"] as? String {
+            return .failure(SBUIFailure(message: err))
+        }
+        return .success(obj)
+    }
+
+    func safeURLOverlayLabel(_ url: String) -> String {
+        guard let comps = URLComponents(string: url), let scheme = comps.scheme else {
+            return "OPEN URL"
+        }
+        if let host = comps.host, !host.isEmpty {
+            return "OPEN URL \(scheme)://\(host)"
+        }
+        return "OPEN URL \(scheme)"
+    }
+
+    func waitForUISessionLease(sessionId: String) -> Bool {
+        UIAutomationSessionManager.shared.validateAndTouch(sessionId: sessionId)
+    }
+
+    func pollSleep(milliseconds: Int) {
+        let us = useconds_t(max(1, min(milliseconds, 5000)) * 1000)
+        usleep(us)
     }
 }

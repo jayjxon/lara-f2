@@ -955,6 +955,46 @@ static NSDictionary<NSString *, id> * _Nullable lara_shot_encode_image(UIImage *
 #undef LARA_SHOT_ENCODE_FAIL
 }
 
+static UIInterfaceOrientation lara_shot_interface_orientation_from_name(NSString * _Nullable name)
+{
+    if (![name isKindOfClass:[NSString class]]) return UIInterfaceOrientationPortrait;
+    NSString *n = name.lowercaseString;
+    if ([n isEqualToString:@"portraitupsidedown"]) return UIInterfaceOrientationPortraitUpsideDown;
+    if ([n isEqualToString:@"landscapeleft"]) return UIInterfaceOrientationLandscapeLeft;
+    if ([n isEqualToString:@"landscaperight"]) return UIInterfaceOrientationLandscapeRight;
+    return UIInterfaceOrientationPortrait;
+}
+
+NSDictionary<NSString *, id> * _Nullable lara_screenshot_encode_captured_data(
+    NSData *data,
+    NSString * _Nullable format,
+    double quality,
+    double maxWidth,
+    NSString * _Nullable orientation,
+    NSString * _Nullable strategy,
+    NSError * _Nullable * _Nullable error)
+{
+    if (![data isKindOfClass:[NSData class]] || data.length == 0) {
+        lara_shot_set_error(error, LaraScreenshotErrorCaptureFailed, @"Captured image data is empty", @[]);
+        return nil;
+    }
+    if (!isfinite(quality) || quality < 0.0 || quality > 1.0) quality = 0.8;
+    if (!isfinite(maxWidth) || maxWidth < 0.0) maxWidth = 0.0;
+    UIImage *image = [UIImage imageWithData:data];
+    if (!image || !image.CGImage) {
+        lara_shot_set_error(error, LaraScreenshotErrorCaptureFailed, @"Captured image bytes could not be decoded", @[]);
+        return nil;
+    }
+    NSString *fmt = [format isKindOfClass:[NSString class]] ? format.lowercaseString : @"png";
+    if ([fmt isEqualToString:@"jpg"]) fmt = @"jpeg";
+    if (![fmt isEqualToString:@"png"] && ![fmt isEqualToString:@"jpeg"]) fmt = @"png";
+    UIInterfaceOrientation screenOrientation = lara_shot_interface_orientation_from_name(orientation);
+    NSString *strategyName = [strategy isKindOfClass:[NSString class]] && strategy.length
+        ? strategy : @"springboard_rc_screenshot";
+    return lara_shot_encode_image(image, fmt, quality, maxWidth, screenOrientation,
+                                  strategyName, @[], error);
+}
+
 static void lara_shot_record_result(NSString * _Nullable error,
                                     NSString * _Nullable strategy,
                                     BOOL succeeded) {

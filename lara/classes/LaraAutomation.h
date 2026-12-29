@@ -59,6 +59,13 @@ BOOL lara_automation_press_home(void);
 /// volumeUp, volumeDown, mute, siri. `holdSeconds` is clamped to 0.01...5.0.
 BOOL lara_automation_press_button(const char * _Nullable name, double holdSeconds);
 
+/// Press an arbitrary HID key/usage with optional modifier usages.
+/// `modifiers` is an array of keyboard-page usages (ctrl 0xE0, shift 0xE1,
+/// alt/option 0xE2, cmd/GUI 0xE3). `holdSeconds` is clamped to 0.01...5.0.
+BOOL lara_automation_press_key(uint32_t page, uint32_t usage,
+                               const uint32_t * _Nullable modifiers,
+                               uint32_t modifierCount, double holdSeconds);
+
 /// Paste text via a verified general-pasteboard write followed by HID Cmd+V.
 /// Rejects NULL/invalid/empty text, verifies the write via changeCount and
 /// read-back before dispatching Cmd+V, and restores the previous clipboard

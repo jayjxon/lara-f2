@@ -305,9 +305,12 @@ final class PreferenceStore {
         // one-byte granularity, which is needed when only a few bytes differ.
         if let existingPad {
             let current = existingPad.count
-            let lower = max(0, current - 256)
-            let upper = current + 512
-            for length in lower...upper {
+            let delta = targetSize - data.count
+            // Search every feasible pad length. A large shrink can need a pad
+            // shorter than current-256, and growing new keys may need a pad
+            // longer than current+512.
+            let upper = current + max(0, delta) + 512
+            for length in 0...upper {
                 var candidateDict = dict
                 candidateDict[paddingKey] = String(repeating: "#", count: length)
                 guard let candidate = try? PropertyListSerialization.data(
@@ -317,18 +320,19 @@ final class PreferenceStore {
                 ) else { continue }
                 if candidate.count == targetSize { return candidate }
                 if candidate.count <= targetSize {
-                    if let current = best {
-                        if candidate.count > current.count { best = candidate }
+                    if let currentBest = best {
+                        if candidate.count > currentBest.count { best = candidate }
                     } else {
                         best = candidate
                     }
                 }
-                if candidate.count > targetSize && length > current { break }
+                if candidate.count > targetSize && length > current + max(0, delta) + 64 { break }
             }
         }
 
-        // No usable padding key yet: add one and search for a fitting length.
+        // No usable padding key yet: adding one can only grow the plist.
         let deficit = targetSize - data.count
+        guard deficit >= 0 else { return nil }
         let maxLength = max(deficit + 96, 16)
         for length in 0...maxLength {
             var candidateDict = dict

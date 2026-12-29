@@ -15,6 +15,7 @@ struct USBDebugSettingsView: View {
     @AppStorage(USBDebugDefaults.portKey) private var port: Int = Int(USBDebugDefaults.port)
     @AppStorage(USBDebugDefaults.lanKey) private var allowLAN: Bool = false
     @AppStorage(USBDebugDefaults.mutateKey) private var allowDangerousWrites: Bool = false
+    @AppStorage(LaraDaemon.uiOverlayKey) private var uiOverlay: Bool = true
     @State private var token: String = USBDebugServer.currentToken()
     @State private var copied: Bool = false
 
@@ -133,6 +134,15 @@ struct USBDebugSettingsView: View {
                         .foregroundColor(.red)
                         .font(.caption2)
                 }
+
+                Toggle(L("Show UI Automation Overlay"), isOn: $uiOverlay)
+                    .onChange(of: uiOverlay) { newValue in
+                        LaraUIAutomationOverlay.shared.setMasterEnabled(newValue)
+                    }
+
+                Text(L("Shows a persistent UI AUTOMATION ACTIVE top bar in SpringBoard while a UI session is active, plus transient markers for taps, swipes, buttons, typing, clipboard, screenshots and app actions. Screenshots exclude the overlay by default unless includeOverlay:true is passed."))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
 
                 Text(L("POST /v1/rpc · GET /v1/capabilities · GET /v1/status"))
                     .font(.system(.caption2, design: .monospaced))

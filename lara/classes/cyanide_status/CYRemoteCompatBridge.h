@@ -30,6 +30,7 @@ void ch_remote_set_debug_calls(int on);
 #endif
 
 uint64_t ch_remote_call_current_process_generation(void);
+int remote_call_current_pid(void);
 bool ch_remote_read(uint64_t src, void *dst, uint64_t size);
 uint64_t ch_remote_read64(uint64_t src);
 bool ch_remote_write(uint64_t dst, const void *src, uint64_t size);

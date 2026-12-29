@@ -548,6 +548,7 @@ final class laramgr: ObservableObject {
         lifecycleTeardownInFlight = true
         sceneResume.invalidate()
         bumpLifecycleGeneration()
+        USBDebugServer.shared.cancelActiveUIGestures()
         ch_remote_begin_drain()
         let hadDs = dsready || ds_is_ready()
         let hadRc = rcready || rcrunning || sbProc != nil || ytProc != nil
@@ -581,6 +582,8 @@ final class laramgr: ObservableObject {
             print("[lifecycle] cleanupQueue: destroy remote call begin")
             fflush(stdout)
             ch_remote_wait_drain()
+            LaraUIAutomationOverlay.shared.endSession()
+            UIAutomationSessionManager.shared.releaseScreenPowerForRemoteCallTeardown(proc: proc)
             cy_clear_external_proc()
             USBDebugServer.shared.withRCOperationLock {
                 proc?.destroy()
@@ -627,6 +630,7 @@ final class laramgr: ObservableObject {
         sceneIsActive = false
         sceneResume.invalidate()
         bumpLifecycleGeneration()
+        USBDebugServer.shared.cancelActiveUIGestures()
         ch_remote_begin_drain()
         ds_request_cancel()
         if dsrunning, let signal = dsRunSignal {
@@ -650,6 +654,8 @@ final class laramgr: ObservableObject {
         let done = DispatchSemaphore(value: 0)
         cleanupQueue.async {
             ch_remote_wait_drain()
+            LaraUIAutomationOverlay.shared.endSession()
+            UIAutomationSessionManager.shared.releaseScreenPowerForRemoteCallTeardown(proc: proc)
             cy_clear_external_proc()
             USBDebugServer.shared.withRCOperationLock {
                 proc?.destroy()
@@ -687,6 +693,7 @@ final class laramgr: ObservableObject {
         backgroundSuspendInFlight = true
         sceneResume.invalidate(suspended: dsready)
         bumpLifecycleGeneration()
+        USBDebugServer.shared.cancelActiveUIGestures()
         ch_remote_begin_drain()
         let hadRc = wasRcReadyBeforeLifecycle || rcready || rcrunning || sbProc != nil || ytProc != nil
         if ds_hw_mte_enabled() != 0 && !rcready && sbProc == nil && ytProc == nil {
@@ -708,6 +715,8 @@ final class laramgr: ObservableObject {
             // Wait for any in-flight whole SpringBoard operation before
             // touching overlays, clearing session or destroying RemoteCall.
             ch_remote_wait_drain()
+            LaraUIAutomationOverlay.shared.endSession()
+            UIAutomationSessionManager.shared.releaseScreenPowerForRemoteCallTeardown(proc: proc)
             if let proc, !proc.isBroken && proc.isTargetAlive {
                 cy_stop_all_status_overlays()
             }
@@ -817,6 +826,7 @@ final class laramgr: ObservableObject {
         logmsg("lifecycle foreground: \(reason); tearing down stale RemoteCall and reinitializing")
         sceneResume.invalidate()
         bumpLifecycleGeneration()
+        USBDebugServer.shared.cancelActiveUIGestures()
         ch_remote_begin_drain()
         setRcReady(false)
         rcrunning = false
@@ -825,6 +835,8 @@ final class laramgr: ObservableObject {
         let generation = lifecycleGeneration
         cleanupQueue.async { [weak self] in
             ch_remote_wait_drain()
+            LaraUIAutomationOverlay.shared.endSession()
+            UIAutomationSessionManager.shared.releaseScreenPowerForRemoteCallTeardown(proc: proc)
             cy_clear_external_proc()
             USBDebugServer.shared.withRCOperationLock {
                 proc.destroy()
@@ -1463,8 +1475,10 @@ final class laramgr: ObservableObject {
         } else if sbProc == nil, rcready {
             setRcReady(false)
         }
+        let backgroundAllowed = !appInBackground ||
+            (allowBackground && LaraDaemon.shared.isKeepingProcessAlive)
         guard dsready, !rcready, !lifecycleTeardownInFlight, !rcrunning,
-              !sceneTransitioning, (!appInBackground || allowBackground) else {
+              !sceneTransitioning, backgroundAllowed else {
             completion?(false)
             return
         }
@@ -1478,8 +1492,10 @@ final class laramgr: ObservableObject {
             let proc = RemoteCall(process: process, useMigFilterBypass: migbypass)
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                let backgroundStillAllowed = !self.appInBackground ||
+                    (allowBackground && LaraDaemon.shared.isKeepingProcessAlive)
                 if self.lifecycleGeneration != generation || self.lifecycleTeardownInFlight ||
-                   self.backgroundSuspendInFlight || self.appInBackground {
+                   self.backgroundSuspendInFlight || !backgroundStillAllowed {
                     self.logmsg("remote call init finished after lifecycle change; discarding")
                     self.rcrunning = false
                     if let proc {
@@ -1574,6 +1590,7 @@ final class laramgr: ObservableObject {
         }
         logmsg("destroying remote call session...")
         bumpLifecycleGeneration()
+        USBDebugServer.shared.cancelActiveUIGestures()
         ch_remote_begin_drain()
         setRcReady(false)
         let proc = sbProc
@@ -1582,6 +1599,8 @@ final class laramgr: ObservableObject {
         ytProc = nil
         cleanupQueue.async { [weak self] in
             ch_remote_wait_drain()
+            LaraUIAutomationOverlay.shared.endSession()
+            UIAutomationSessionManager.shared.releaseScreenPowerForRemoteCallTeardown(proc: proc)
             let preserveTheme = (proc != nil && !proc!.isBroken && proc!.isTargetAlive)
             cy_clear_external_proc_preserving_theme(preserveTheme)
             USBDebugServer.shared.withRCOperationLock {

@@ -355,6 +355,30 @@ static bool r_selector_is_pure_query(const char *selName)
         // SBApplication flags read for every app by Hide New App Dots.
         "_isNewlyInstalled",
         "_isRecentlyUpdated",
+        // Read-only property/metadata getters used by UI automation state and
+        // app enumeration (they must not leave target work in flight).
+        "bundleIdentifier",
+        "UTF8String",
+        "localizedName",
+        "displayName",
+        "applicationType",
+        "allApplications",
+        "allObjects",
+        "runningApplications",
+        "sharedInstance",
+        "defaultWorkspace",
+        "lockScreenEnvironment",
+        "isFrontmost",
+        "isForeground",
+        "isActive",
+        "isUILocked",
+        "isLockScreenVisible",
+        "isLockScreenActive",
+        "isInScreenOffMode",
+        "isIdleTimerDisabled",
+        "isEqualToString:",
+        "hasPrefix:",
+        "length",
         NULL,
     };
     for (int i = 0; kPureQueries[i]; i++) {

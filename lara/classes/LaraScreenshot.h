@@ -45,4 +45,20 @@ NSDictionary<NSString *, id> * _Nullable lara_screenshot_capture(NSString * _Nul
                                                                  double maxWidth,
                                                                  NSError * _Nullable * _Nullable error);
 
+/// Encode raw captured image bytes (for example a PNG produced by a
+/// SpringBoard RemoteCall fallback capture) through the same orientation,
+/// sRGB, maxWidth, dimension/pixel-budget and encoded-size checks as the
+/// native capture path. `orientation` uses UIInterfaceOrientation names
+/// ("portrait", "landscapeLeft", ...). On success the returned dictionary has
+/// the same schema as lara_screenshot_capture with strategy set by the caller
+/// through `strategy` (defaults to "springboard_rc_screenshot" when nil).
+NSDictionary<NSString *, id> * _Nullable lara_screenshot_encode_captured_data(
+    NSData *data,
+    NSString * _Nullable format,
+    double quality,
+    double maxWidth,
+    NSString * _Nullable orientation,
+    NSString * _Nullable strategy,
+    NSError * _Nullable * _Nullable error);
+
 NS_ASSUME_NONNULL_END

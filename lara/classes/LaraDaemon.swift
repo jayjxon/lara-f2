@@ -19,6 +19,7 @@ final class LaraDaemon: ObservableObject {
 
     static let enabledKey = "lara.daemon.enabled"
     static let uiAutomationKey = "lara.daemon.uiAutomation"
+    static let uiOverlayKey = "lara.daemon.uiOverlay"
 
     // KeepAliveManager ownership token; never stored in cyanideKeepAlive.
     private static let keepAliveOwner = "lara.daemon"
@@ -31,6 +32,11 @@ final class LaraDaemon: ObservableObject {
 
     static var isUIAutomationEnabled: Bool {
         UserDefaults.standard.bool(forKey: uiAutomationKey)
+    }
+
+    static var isUIAutomationOverlayEnabled: Bool {
+        if UserDefaults.standard.object(forKey: uiOverlayKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: uiOverlayKey)
     }
 
     @Published private(set) var enabled = false
@@ -268,7 +274,8 @@ final class LaraDaemon: ObservableObject {
         }
         guard !backgroundCleanupDone else { return }
         backgroundCleanupDone = true
-        UIAutomationSessionManager.shared.endAll(reason: "app backgrounded without keep-alive")
+        USBDebugServer.shared.cancelActiveUIGestures()
+        UIAutomationSessionManager.shared.endAllForBackgroundTeardown()
         USBDebugServer.shared.destroyDaemonSessionsNow()
     }
 
@@ -280,6 +287,8 @@ final class LaraDaemon: ObservableObject {
             // the app cannot be suspended with synthetic target threads alive.
             USBDebugServer.shared.destroyDaemonSessionsNow {
                 DispatchQueue.main.async {
+                    USBDebugServer.shared.cancelActiveUIGestures()
+                    UIAutomationSessionManager.shared.endAllForBackgroundTeardown()
                     globallogger.stopcapture()
                     laramgr.shared.suspendForBackground {
                         token.end()

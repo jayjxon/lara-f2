@@ -302,7 +302,7 @@
 "Get the needed hashes for Pocket Poster without the need of a PC." = "無需電腦即可獲取 Pocket Poster 所需的雜湊值。";
 "GID (e.g. 501)" = "GID（例如 501）";
 "Glitches" = "故障效果";
-“Go back to the homepage, click Run Exploit, and then click Initialize System.” = “返回主頁，點擊”執行漏洞利用”，然後點擊”初始化系統”。”;
+"Go back to the homepage, click Run Exploit, and then click Initialize System." = "返回主頁，點擊「執行漏洞利用」，然後點擊「初始化系統」。";
 "Go to Home" = "前往主目錄";
 "Go to Root" = "前往根目錄";
 "GPU Time" = "GPU 時間";
@@ -769,7 +769,7 @@
 "VFS only (skips sandbox escape)" = "僅 VFS（略過沙盒逃逸）";
 "MTE hardware detected: socket-carrier-only mode; ANE DMA disabled." = "偵測到 MTE 硬體：僅使用通訊端載體模式；已停用 ANE DMA。";
 "MTE hardware: socket carrier required (ANE fallback refused) — see log" = "MTE 硬體：需要通訊端載體（已拒絕 ANE 回退）— 請查看日誌";
-"MTE hardware: socket carrier unavailable; ANE fallback active (may be unstable)." = "MTE 硬體：ANE 直連回退已啟用（通訊端載體不可用；模板驗證已通過）。";
+"MTE hardware: ANE-direct fallback active (socket carrier unavailable; sealed templates verified)." = "MTE 硬體：ANE 直連回退已啟用（通訊端載體不可用；模板驗證已通過）。";
 "Profile/template invariant validation failed — see log" = "設定檔/模板不變量驗證失敗 — 請查看日誌";
 
 // Screen Time and USB / Remote Debug
@@ -934,3 +934,7 @@
 "none" = "無";
 "python3 lara_usb.py --token %@ status" = "python3 lara_usb.py --token %@ status";
 "type: %@" = "類型：%@";
+
+// UI automation overlay
+"Show UI Automation Overlay" = "顯示 UI 自動化疊加層";
+"Shows a persistent UI AUTOMATION ACTIVE top bar in SpringBoard while a UI session is active, plus transient markers for taps, swipes, buttons, typing, clipboard, screenshots and app actions. Screenshots exclude the overlay by default unless includeOverlay:true is passed." = "在 UI 工作階段啟用時，在 SpringBoard 中顯示常駐的「UI AUTOMATION ACTIVE」頂部列，並為點擊、滑動、按鈕、輸入、剪貼簿、截圖與應用程式操作顯示短暫標記。除非傳入 includeOverlay:true，否則截圖預設不包含疊加層。";

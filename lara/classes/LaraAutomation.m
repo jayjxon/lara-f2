@@ -987,6 +987,63 @@ BOOL lara_automation_press_button(const char * _Nullable name, double holdSecond
     }
 }
 
+BOOL lara_automation_press_key(uint32_t page, uint32_t usage,
+                               const uint32_t * _Nullable modifiers,
+                               uint32_t modifierCount, double holdSeconds) {
+    if (page == 0 || page > 0xFF) { return NO; }
+    if (usage == 0 || usage > 0xFFFF) { return NO; }
+    if (modifierCount > 8) { return NO; }
+    if (!isfinite(holdSeconds) || holdSeconds <= 0.0) { holdSeconds = 0.05; }
+    if (holdSeconds < 0.01) { holdSeconds = 0.01; }
+    if (holdSeconds > 5.0) { holdSeconds = 5.0; }
+    @autoreleasepool {
+        lara_automation_init_once();
+        if (!lara_automation_prepare_hid(NO, YES)) {
+            lara_automation_set_diag(@"pressKey", @"HID keyboard preconditions unavailable (entitlement, symbols, or client)");
+            return NO;
+        }
+        @synchronized(gGestureLock) {
+            uint32_t downMods[8];
+            uint32_t downCount = 0;
+            BOOL keyDown = NO;
+            BOOL failure = NO;
+            for (uint32_t i = 0; i < modifierCount; i++) {
+                uint32_t mod = modifiers[i];
+                if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, mod, YES)) {
+                    failure = YES;
+                    break;
+                }
+                downMods[downCount++] = mod;
+            }
+            if (!failure) {
+                if (!lara_automation_key_locked(page, usage, YES)) {
+                    failure = YES;
+                } else {
+                    keyDown = YES;
+                    lara_automation_sleep_us((uint64_t)(holdSeconds * 1000000.0));
+                    if (!lara_automation_key_locked(page, usage, NO)) {
+                        (void)lara_automation_key_locked(page, usage, NO);
+                    }
+                    keyDown = NO;
+                }
+            }
+            if (keyDown) { (void)lara_automation_key_locked(page, usage, NO); }
+            for (uint32_t i = downCount; i > 0; i--) {
+                uint32_t mod = downMods[i - 1];
+                if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, mod, NO)) {
+                    (void)lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, mod, NO);
+                }
+            }
+            if (failure) {
+                lara_automation_set_diag(@"pressKey", @"failed to construct or dispatch key event");
+                return NO;
+            }
+            lara_automation_set_diag(@"pressKey", nil);
+            return YES;
+        }
+    }
+}
+
 // ---- Clipboard ----------------------------------------------------------
 
 static BOOL lara_clipboard_lock(void) {
