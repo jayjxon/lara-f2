@@ -21,6 +21,10 @@ final class UIAutomationSessionManager: ObservableObject {
     static let defaultTTL: TimeInterval = 60
     static let minTTL: TimeInterval = 10
     static let maxTTL: TimeInterval = 300
+    static let idleSleepKey = "SBDisableIdleSleep"
+    static let autoDimKey = "SBDisableAutoDim"
+    static let screenAwakeKeys = [UIAutomationSessionManager.idleSleepKey,
+                                  UIAutomationSessionManager.autoDimKey]
 
     private static let markerKey = "lara.daemon.uiSession.active"
     private static let savedKey = "lara.daemon.screenPower.saved"
@@ -271,7 +275,7 @@ final class UIAutomationSessionManager: ObservableObject {
                     "applied": prefsApplied,
                     "restorePending": defaults.bool(forKey: Self.savedKey),
                     "error": prefsError.map { $0 as Any } ?? NSNull(),
-                    "keys": ["SBDisableIdleSleep", "SBDisableAutoDim"],
+                    "keys": Self.screenAwakeKeys,
                 ] as [String: Any],
             ]
             if let session = activeSession {
@@ -395,23 +399,23 @@ final class UIAutomationSessionManager: ObservableObject {
                 return
             }
             if !defaults.bool(forKey: Self.savedKey) {
-                let idleExisting = dict["SBDisableIdleSleep"]
+                let idleExisting = dict[Self.idleSleepKey]
                 defaults.set(idleExisting != nil, forKey: Self.hadIdleKey)
                 defaults.set(plistBool(idleExisting) ?? false, forKey: Self.originalIdleKey)
-                let dimExisting = dict["SBDisableAutoDim"]
+                let dimExisting = dict[Self.autoDimKey]
                 defaults.set(dimExisting != nil, forKey: Self.hadAutoDimKey)
                 defaults.set(plistBool(dimExisting) ?? false, forKey: Self.originalAutoDimKey)
                 defaults.set(true, forKey: Self.savedKey)
             }
-            let idleOn = plistBool(dict["SBDisableIdleSleep"]) == true
-            let dimOn = plistBool(dict["SBDisableAutoDim"]) == true
+            let idleOn = plistBool(dict[Self.idleSleepKey]) == true
+            let dimOn = plistBool(dict[Self.autoDimKey]) == true
             if idleOn && dimOn {
                 prefsApplied = true
                 prefsError = nil
             } else {
                 var changes: [String: Any?] = [:]
-                changes["SBDisableIdleSleep"] = true
-                changes["SBDisableAutoDim"] = true
+                changes[Self.idleSleepKey] = true
+                changes[Self.autoDimKey] = true
                 let result = PreferenceStore.shared.write(
                     changes: changes,
                     to: .springboard,
@@ -444,14 +448,14 @@ final class UIAutomationSessionManager: ObservableObject {
             let originalAutoDim = defaults.bool(forKey: Self.originalAutoDimKey)
             var changes: [String: Any?] = [:]
             if hadIdle {
-                changes["SBDisableIdleSleep"] = originalIdle
+                changes[Self.idleSleepKey] = originalIdle
             } else {
-                changes["SBDisableIdleSleep"] = nil
+                changes[Self.idleSleepKey] = nil
             }
             if hadAutoDim {
-                changes["SBDisableAutoDim"] = originalAutoDim
+                changes[Self.autoDimKey] = originalAutoDim
             } else {
-                changes["SBDisableAutoDim"] = nil
+                changes[Self.autoDimKey] = nil
             }
             let result = PreferenceStore.shared.write(
                 changes: changes,

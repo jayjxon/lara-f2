@@ -11,10 +11,10 @@ struct USBDebugSettingsView: View {
     @StateObject private var server = USBDebugServer.shared
     @ObservedObject private var daemon = LaraDaemon.shared
     @ObservedObject private var uiSession = UIAutomationSessionManager.shared
-    @AppStorage("lara.usbdebug.enabled") private var enabled: Bool = false
-    @AppStorage("lara.usbdebug.port") private var port: Int = Int(USBDebugServer.defaultPort)
-    @AppStorage("lara.usbdebug.lan") private var allowLAN: Bool = false
-    @AppStorage("lara.usbdebug.mutateAllowed") private var allowDangerousWrites: Bool = false
+    @AppStorage(USBDebugDefaults.enabledKey) private var enabled: Bool = false
+    @AppStorage(USBDebugDefaults.portKey) private var port: Int = Int(USBDebugDefaults.port)
+    @AppStorage(USBDebugDefaults.lanKey) private var allowLAN: Bool = false
+    @AppStorage(USBDebugDefaults.mutateKey) private var allowDangerousWrites: Bool = false
     @State private var token: String = USBDebugServer.currentToken()
     @State private var copied: Bool = false
 
@@ -48,7 +48,7 @@ struct USBDebugSettingsView: View {
         List {
             Section(
                 header: HeaderLabel(text: "USB / Remote Debug", icon: "terminal"),
-                footer: Text("Binds an authenticated HTTP control server to 127.0.0.1. Connect over USB with `iproxy 4712 4712`. Requires Run Exploit + Initialize System before reading or writing system paths.")
+                footer: Text("Binds an authenticated HTTP control server to 127.0.0.1. Connect over USB with `iproxy \(USBDebugDefaults.port) \(USBDebugDefaults.port)`. Requires Run Exploit + Initialize System before reading or writing system paths.")
             ) {
                 Toggle("Enable Debug Server", isOn: $enabled)
                     .onChange(of: enabled) { newValue in
@@ -66,7 +66,7 @@ struct USBDebugSettingsView: View {
                 HStack {
                     Text("Port")
                     Spacer()
-                    TextField("4712", value: $port, formatter: NumberFormatter())
+                    TextField("\(USBDebugDefaults.port)", value: $port, formatter: NumberFormatter())
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
@@ -167,8 +167,8 @@ struct USBDebugSettingsView: View {
             }
 
             Section(header: HeaderLabel(text: "Host Setup", icon: "laptopcomputer"),
-                    footer: Text("On your computer: iproxy 4712 4712, then python3 lara_usb.py --token <TOKEN> status")) {
-                Text("iproxy 4712 4712").font(.system(.caption, design: .monospaced))
+                    footer: Text("On your computer: iproxy \(USBDebugDefaults.port) \(USBDebugDefaults.port), then python3 lara_usb.py --token <TOKEN> status")) {
+                Text("iproxy \(USBDebugDefaults.port) \(USBDebugDefaults.port)").font(.system(.caption, design: .monospaced))
                 Text("python3 lara_usb.py --token \(token) status")
                     .font(.system(.caption2, design: .monospaced))
                     .textSelection(.enabled)

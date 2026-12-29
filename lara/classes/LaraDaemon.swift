@@ -23,7 +23,7 @@ final class LaraDaemon: ObservableObject {
     // KeepAliveManager ownership token; never stored in cyanideKeepAlive.
     private static let keepAliveOwner = "lara.daemon"
     // USBDebugServer listener ownership token.
-    private static let serverOwner = "daemon"
+    private static let serverOwner = USBDebugDefaults.daemonOwner
 
     static var isEnabled: Bool {
         UserDefaults.standard.bool(forKey: enabledKey)
