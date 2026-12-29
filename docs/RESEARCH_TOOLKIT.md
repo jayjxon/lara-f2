@@ -393,7 +393,10 @@ if (!rc.attachPreset('remotemanagementd', { timeoutMs: 8000 })) {
   throw new Error('attach failed');
 }
 // ... work in remotemanagementd ...
-rc.destroy(); // optional; /script destroys daemon sessions automatically
+// rc.destroy() tears down daemon sessions and the SpringBoard session (optional:
+// /script automatically destroys daemon sessions created by the script unless
+// keeprc=1; preexisting daemon sessions survive that auto-cleanup).
+rc.destroy();
 ```
 
 ScreenTimeAgent needs a delayed PAC-signed notify wake; `rc.init` / `rc.attach`
@@ -602,7 +605,7 @@ exploit is ready, host alloc/read/call/dladdr plus kernel base/ownProc.
 
 ## Verification and device-test notes
 
-Offline verification performed in this branch:
+Offline verification run in this branch:
 
 * `node --check lara/classes/USBDebugToolkit.js`
 * `node --check tools/research/lara_research_toolkit.js`

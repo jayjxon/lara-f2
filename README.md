@@ -126,7 +126,7 @@ Deep dives:
 
 * English remains the default and source language; all UI strings fall back to English.
 * **Simplified Chinese (`zh-Hans`)** and **Traditional Chinese (`zh-Hant`)** localizations
-  shipped as standard `Localizable.strings` resources (735 entries each; covers the existing
+  shipped as standard `Localizable.strings` resources (about 775 entries each; covers the existing
   main screen, Settings/About/Credits, alerts, status/progress messages, and tweak
   sections/labels/warnings; newly added experimental Screen Time and daemon/usb-debug
   screens are still being localized and fall back to English).
@@ -246,13 +246,14 @@ Third-party components retain their licenses under
 
 ## Known issues & limitations (v1.0.30)
 
-- **Background/foreground freeze (issues #45, #43, #55, #80, #94).** v1.0.30 no longer tears
-  down the kernel exploit, socket carrier or SpringBoard RemoteCall worker when lara is
-  backgrounded, and no longer reruns `ds_run()` on every foreground transition. Backgrounding
-  now only waits for in-flight Cyanide RemoteCall ticks to finish and quiesces new ticks; the
-  same session resumes on foreground. `RemoteCall` also restores the target task state even
-  if `procbypid` transiently fails. Retest on affected devices is still required; if a
-  session still wedges, reboot before starting a new session.
+- **Background/foreground freeze (issues #45, #43, #55, #80, #94).** Normal backgrounding
+  no longer reruns `ds_run()` on foreground; it tears down SpringBoard RemoteCall sessions
+  and suspends/closes the socket carrier under the lifecycle cleanup queue (Terminus/MTE
+  runtime paths may keep the carrier active for fast resume). The persistent daemon mode
+  suppresses background teardown only while its KeepAlive audio is healthy and fails closed
+  on `.inactive`/`.background` if KeepAlive dies. See `docs/LIFECYCLE_FIX.md` and
+  `docs/DAEMON_AUTOMATION.md`. Retest on affected devices is still required; if a session
+  still wedges, reboot before starting a new session.
 - **Cylinder live animation.** The Cylinder-Reborn port ships the embedded Lua 5.5.1 runtime,
   all 62 bundled effects, catalog/prefs/formulas/script viewer and in-app Lua preview. Live
   SpringBoard per-frame Lua animation is not applied via current RemoteCall-only primitives;

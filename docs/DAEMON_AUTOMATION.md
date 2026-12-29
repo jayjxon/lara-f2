@@ -14,65 +14,155 @@ Settings → USB / Remote Debug:
 - **Persistent Background Daemon** (`lara.daemon.enabled`)
   Starts the HTTP bridge if needed, holds Keep Alive on, and keeps the
   exploit/RemoteCall state alive on scene `.inactive` / `.background` while the
-  keepalive audio loop is healthy. If the keepalive dies, lara attempts to re-arm
-  it; if that fails, normal background teardown runs instead of leaving a live
-  RemoteCall/carrier without a keepalive. While enabled, the daemon also owns its
-  own listener reference, so the UI "Enable Debug Server" toggle can stay off
-  while the listener shows **Running (daemon)**. Stopping the daemon releases its
-  listener ownership (the listener stops unless the user toggle also owns it),
-  ends any active UI session, and performs normal background teardown if lara is
-  in the background.
+  keepalive audio loop is healthy. While enabled, the daemon owns its own
+  listener reference, so the UI "Enable Debug Server" toggle can stay off while
+  the listener shows **Running (daemon)**. Stopping the daemon releases its
+  listener ownership (the listener stops unless the user toggle also owns it);
+  if the daemon was enabled/held, stopping also ends any active UI session,
+  initiates daemon-session destruction, and performs normal background teardown
+  if lara is not active.
 - **Allow UI Automation RPC** (`lara.daemon.uiAutomation`)
   Separate opt-in for `ui.*` and `app.*` methods. It also gates creating a UI
-  session (`ui.session.begin`).
+  session (`ui.session.begin`) and is checked again when validating/touching a
+  session or starting an action; disabling it atomically ends the active session.
 
 Launching with `-daemon` enables daemon mode **for that process only**; it does
 not persist `lara.daemon.enabled`. Persistent daemon mode is restored at launch
-only when the Settings toggle was left on. Daemon mode is still an app process:
-iOS can kill it, and a force-quit while a kernel carrier is active can wedge
-SpringBoard/kernel state. Stop the daemon before closing lara.
+only when the Settings toggle was left on **and** the launch is not a
+diagnostic/autorun smoke test: launch args `-lifetest`, `-sysinit`,
+`-sigtermtest`, `-primtest`, `-autorun`, `-rcprobe`, `-rctest`, `-rcdump2`,
+`-rcdump3`, `-doubleinit`, `-holdrc`, and `-holdtest` suppress persistent-daemon
+auto-start so lifecycle tests exercise normal teardown; pass `-daemon`
+explicitly to opt in during a test. The raw debug-server setting is independent
+and still starts on launch if enabled.
+
+Daemon mode is still an app process: iOS can kill it, and a force-quit while a
+kernel carrier is active can wedge SpringBoard/kernel state. Stop the daemon
+before closing lara.
+
+### Background decisions and fail-closed lifecycle
+
+- The background keepalive decision is made once per background transition on
+  the main thread and cached (`backgroundDecisionSuppressed`): if the daemon is
+  enabled, not failed closed, and `KeepAliveManager.snapshot().running` is true
+  (which requires the `AVAudioPlayer` to actually report `isPlaying`), teardown
+  is suppressed. Otherwise lara tries `KeepAliveManager.acquire(owner:)` once,
+  re-checks health, and caches the result. `USBDebugServer`,
+  `UIAutomationSessionManager`, and the scene-phase handler all go through this
+  same `LaraDaemon` decision, so notification observers cannot tear down UI
+  sessions/daemon RemoteCall sessions before the keepalive re-arm attempt.
+- If the decision is **not** suppressed, `performBackgroundCleanupIfNeeded()`
+  runs once: it ends any UI session and calls `destroyDaemonSessionsNow()` with
+  `closeForBackground: true` (closing the RemoteCall init gate and advancing the
+  daemon session generation), then the normal scene background handler tears
+  down SpringBoard/YouTube RemoteCall sessions and suspends/tears down the
+  socket carrier under the shared `rcOpLock`. In daemon-suppressed mode, UI
+  sessions and daemon RemoteCall sessions remain alive with the app.
+- **Fail-closed:** if the daemon is enabled, not already failed closed, and the
+  keepalive is not running while `UIApplication.shared.applicationState !=
+  .active` (both `.inactive` and `.background`), `keepAliveFailedInBackground()`
+  runs once: it sets `failedClosed = true`, releases the daemon KeepAlive owner,
+  ends all UI sessions (`keepalive failed`), stops the debug server, sets
+  `running = false` and a `lastError`, and starts a background teardown that
+  awaits daemon-session destruction before stopping log capture and running
+  `suspendForBackground`/carrier teardown and ending the background task.
+  `failedClosed` remains true until foreground activation; the persisted
+  `enabled` setting stays true, `state` is `"failedClosed"`, and
+  `isKeepingProcessAlive` returns false. On foreground, lara clears the cached
+  background decision and `failedClosed`, clears the RC background gate
+  (`noteForeground`), re-arms KeepAlive if needed, restarts the daemon-owned
+  server if needed, and retries.
+- `destroyDaemonSessionsNow(completion:closeForBackground:)` always runs on the
+  dedicated destroy queue: it takes and clears the daemon/extra session tables
+  and advances `rcGeneration`, destroys the sessions under `rcOpLock`, then
+  invokes `completion` after destruction finishes. `runBackgroundTeardown` waits
+  for that completion before `suspendForBackground` and before ending the
+  `UIBackgroundTask`, so the app is not suspended with parked synthetic daemon
+  threads. `stop()` foreground path still initiates the async destroy when it
+  stops daemon sessions.
+- **KeepAlive ownership/transitions:** `KeepAliveManager` keeps authoritative
+  state under a lock and publishes `@Published` mirrors on the main thread.
+  `acquire(owner:)` records an external owner (`lara.daemon`) without touching
+  the stored user setting; `release(owner:)` restores user/other-owner behavior
+  and only stops audio when no user setting or external owner remains. Health
+  snapshots require both the running flag and `player.isPlaying == true`, so a
+  stopped/cancelled player is reported unhealthy and the daemon fails closed
+  instead of claiming to be alive. Route/media-services notifications revive or
+  rebuild the player within that ownership model.
+
+Daemon status (returned by `daemon.status`, `/v1/status.daemon`, `/status.daemon`)
+includes `enabled`, `running`, `state` (`stopped` | `starting` | `running` |
+`failedClosed`), `failedClosed`, `keepAliveHeldByDaemon`, `keepAliveRunning`,
+`backgroundAudio`, `debugServer`, `debugServerStarting`,
+`debugServerOwnedByDaemon`, `debugServerError`, `uiAutomation`,
+`uiAutomationEnabled`, `uiSession`, and when available `startedAt`/`lastError`.
+`debugServer` is the actual listener running state; start/stop are asynchronous,
+so `starting`/`debugServerStarting` can be true briefly.
 
 ## Transport, auth, limits
 
-All endpoints use the existing `X-Lara-Token` header. The token is generated with
-`SecRandomCopyBytes`; random-generation failures fail closed (empty token never
-authenticates) and confirmation-token generation failures return an error.
+All endpoints use the existing `X-Lara-Token` header. Auth tokens are 24 random
+bytes hex (`SecRandomCopyBytes`); random-generation failures fail closed (empty
+token never authenticates) and confirmation-token generation failures return an
+error. Token comparison is constant-time. HTTP headers are authenticated before
+a request body is accepted; malformed/duplicate headers, unsupported
+`Transfer-Encoding`, and invalid/negative `Content-Length` return `400`.
+Connection/header/body limits apply as documented in
+[`USB_DEBUG.md`](USB_DEBUG.md#api).
 
-- `GET /v1/status` — exploit/daemon/device/capability summary, UI automation
-  provider status, and active UI session state
-- `GET /v1/capabilities` — method manifest, session policy, and error codes
+- `GET /v1/status` — API version, device, daemon status, active UI session,
+  exploit states, transport flags (`port`, `lan`, `dangerousWrites`,
+  `uiAutomationEnabled`), capability summary, full `uiAutomation` object, and
+  `screenshotStatus`
+- `GET /v1/capabilities` — `transport` info, general `limits` object, method
+  manifest, session policy, error codes, and notes
 - `POST /v1/rpc` — JSON-RPC 2.0 request (single object or batch array up to 32)
 
-Limits: `/v1/rpc` bodies are capped at **1 MiB** (HTTP 413 before JSON parse),
-other HTTP bodies at 64 MiB, headers at 64 KiB, `GET /logs`/`system.logs lines`
-at `0...10000`, `ui.typeText` text at 65,536 UTF-8 bytes, `ui.setClipboard` text
-at 262,144 UTF-8 bytes, `app.openURL` URL at 4,096 bytes, and `app.launch`
-bundle IDs at 256 bytes (ASCII letters/digits/`.`/`_`/`-`). `ui.screenshot`
-accepts `format` `png`/`jpeg`, `quality` `0...1`, and integer `maxWidth`
-`16...8192`; successful responses embed base64 bytes and are not subject to the
-1 MiB request cap. `Transfer-Encoding`, duplicate headers,
-invalid/negative `Content-Length`, and malformed headers are rejected.
+Limits (`USBDebugLimits`): `/v1/rpc` bodies are capped at **1 MiB**; an oversized
+`/v1/rpc` body is rejected before JSON parsing with **HTTP 413** and a JSON-RPC
+`-32600` error object with `id: null`. Other HTTP bodies are capped at 64 MiB
+(HTTP 413 plain text), headers at 64 KiB, connections at 64 (extra connections
+get 503), connection timeout 30 s (408), total buffered bytes 128 MiB,
+confirmation previews 128, `GET /logs`/`system.logs lines` at `0...10000`
+(default 200 HTTP / 100 RPC), `ui.typeText` text at 65,536 UTF-8 bytes,
+`ui.setClipboard`/`ui.getClipboard` text at 262,144 UTF-8 bytes, `app.openURL`
+URL at 4,096 bytes, and `app.launch` bundle IDs at 256 bytes (ASCII letters/
+digits/`.`/`_`/`-`). `ui.screenshot` accepts `format` `png`/`jpeg`, `quality`
+`0...1` (JPEG only), and integer `maxWidth` `16...8192`; successful responses
+embed base64 bytes and are not subject to the 1 MiB request cap, but the
+encoded image is capped at 32 MiB (base64 expands it ~33%, so plan for large
+responses and avoid concurrent screenshot requests on memory-constrained
+devices).
 
 JSON-RPC semantics:
 
 - Requests must be JSON objects with `"jsonrpc":"2.0"` and a non-empty string
-  `"method"`. `"params"` is optional and must be an object.
-- `"id"` may be a string, number, or null. Requests without an `id` are
-  notifications: they execute but return HTTP 204 with no body. Batches containing
-  only notifications return 204; otherwise the response is a JSON array.
-- Read-only methods can be called without a UI session unless noted.
+  `"method"`. `"params"` is optional and, when present, must be an object
+  (non-object => `-32602`).
+- `"id"` may be a string, number, or null (booleans/objects/arrays are invalid
+  and produce `-32600` with `id: null`). A syntactically valid request without
+  an `id` is a notification: it executes but its response (including method
+  errors) is suppressed. **Invalid envelopes without `id` are not
+  notifications**: bad `jsonrpc`/`method`/`params` return the corresponding
+  error with `"id": null`, including inside batches. Batches containing only
+  valid notifications return HTTP 204 with no body; otherwise the response is a
+  JSON array. Non-object batch entries receive `-32600` with `id: null`; an
+  empty batch or a batch over 32 returns one `-32600` error object.
+- Parse errors return JSON-RPC `-32700` with HTTP 200 and `id: null`. JSON-RPC
+  method/param/gate errors also use HTTP 200 with the error object, except the
+  pre-parse oversized-body HTTP 413 case above.
 
 Error codes:
 
 | Code | Meaning |
 |---|---|
 | `-32700` | Parse error (invalid JSON) |
-| `-32600` | Invalid Request (bad jsonrpc/method/id/params shape, oversized batch, body too large) |
+| `-32600` | Invalid Request (bad jsonrpc/method/id/params shape, oversized batch, invalid envelope) |
 | `-32601` | Method not found |
 | `-32602` | Invalid params (wrong type, bool where number required, non-finite/out-of-range, bounds/size/URL/bundle validation) |
-| `-32603` | Internal error (e.g. session id generation failure) |
+| `-32603` | Internal error (e.g. session id generation failure, missing screenshot payload) |
 | `-32001` | Permission denied (UI automation toggle off, or `daemon.enable`/`daemon.disable` without Allow Dangerous Writes) |
-| `-32002` | Provider unavailable / action failed (HID symbols, entitlement, client, geometry, app launch, clipboard failure) |
+| `-32002` | Provider unavailable / action failed (HID symbols/entitlement/client, geometry, app launch, clipboard failure, screenshot capture/encode failure) |
 | `-32003` | UI session missing, expired, or invalid |
 
 ### RPC mutation gating
@@ -81,87 +171,165 @@ Error codes:
   Writes** (otherwise `-32001`). A token alone cannot flip daemon mode, start the
   keepalive audio loop, or start the listener.
 - `ui.session.begin` requires **Allow UI Automation RPC** (`-32001` otherwise).
+  The manager's own begin check returns permission denied if the toggle changed.
 - `ui.*` (including `ui.getClipboard` and `ui.screenshot`) and `app.*` methods
   require both **Allow UI Automation RPC** and a valid active UI session; they
-  accept a `sessionId` param (or alias `session`) and return `-32003` when it is
-  missing, expired, or invalid. Each accepted call refreshes the lease to
-  now + TTL.
-- `ui.session.end` is idempotent, accepts an optional `sessionId` (omitted ends
-  any active session), and `ui.session.status` is readable without a session.
+  accept a `sessionId` param (or alias `session`, trimmed) and return `-32003`
+  when it is missing/empty, expired, or invalid. Parameters are validated before
+  refreshing the lease, so invalid requests do not keep an idle session alive;
+  each accepted action refreshes the lease to now + TTL.
+- `ui.session.end` is idempotent, accepts optional `sessionId` or `session`
+  (omitted ends any active session), and `ui.session.status` / `ui.capabilities`
+  are readable without a session. Ending a mismatched active session returns
+  `-32003`; ending an expired session returns `ended:false` and triggers restore.
+- Only `/v1/rpc` methods listed in the manifest are accepted; unknown methods
+  return `-32601`. `system.capabilities` returns the same manifest/limits object
+  as `GET /v1/capabilities`.
 
 ## UI automation session lease and screen-awake behavior
 
 Sessions are in-memory leases, not long-lived tokens:
 
 - `ui.session.begin {ttlSeconds?}` returns
-  `{sessionId, expiresAt, lastActivityAt, ttlSeconds, screenPower}`. Optional
-  `ttlSeconds` defaults to **60** and is bounded **10...300**; invalid values
-  return `-32602`.
+  `{sessionId, expiresAt, lastActivityAt, ttlSeconds, screenPower:{applied,error}}`.
+  Optional `ttlSeconds` defaults to **60** and is bounded **10...300**; invalid
+  values return `-32602` (`begin` also rejects invalid TTL internally).
 - Each accepted UI/app request refreshes the lease to `now + ttlSeconds`. A
-  server-side timer ends the session automatically after an idle TTL even if no
-  further request arrives.
+  server-side timer on its own queue ends the session automatically after an
+  idle TTL even if no further request arrives.
 - `ui.session.end {sessionId?}` ends the matching active session (or any active
   session if omitted) and returns `{ended, session}`. Ending an already-idle
   session is a no-op success; ending with a different active `sessionId` returns
   `-32003`.
 - `ui.session.status` returns `{active, sessionId?, expiresAt?, lastActivityAt?,
   remainingSeconds, ttlSeconds, minTtlSeconds, maxTtlSeconds, defaultTtlSeconds,
-  screenPower:{applied, restorePending, error, keys}}`.
-- `/v1/status` and `daemon.status` also include the current `uiSession`
-  snapshot.
+  screenPower:{applied, restorePending, error, keys}}`. `/v1/status` and
+  `daemon.status` also include the current `uiSession` snapshot.
+- Any holder of the auth token can read the active `sessionId` from status and
+  use/end the session; the session ID is not a separate secret/capability.
+
+### Serialization and disable/end races
+
+- Session transitions (`begin`, `end`/`endAll`, `setAutomationEnabled`,
+  expiry, timer expiry, validation/touch) serialize on `transitionLock` and
+  mutate state under `stateQueue`. Disabling UI automation atomically persists
+  the pref, invalidates the session, increments `operationEpoch`, cancels the
+  timer, and clears the marker under the same transition lock.
+- Each action validates/renews the session through `beginOperation`, which
+  increments an in-flight operation count and returns the current
+  `operationEpoch` token; the action must finish with `endOperation`. A
+  pre-action check (`isOperationValid`) also requires the session to still be
+  active, the toggle enabled, and the epoch unchanged, so an action cannot
+  start after invalidation. Ending/disabling increments the epoch immediately
+  and restores screen preferences only after waiting for in-flight operations
+  (`waitForOperations`) so a running tap/clipboard/screenshot cannot overlap
+  preference restore.
+- **What remains best-effort:** an already-admitted action is not cancelled; it
+  finishes and its result is returned. On the main thread, `end`/`disable`
+  schedules the operation barrier + preference restore on a background queue
+  and returns before that restore completes (avoiding a main-thread deadlock
+  when an action needs `dispatch_sync(main)`); off-main callers wait in the
+  barrier before returning. Expiry observed from a status/read query likewise
+  invalidates immediately and schedules restore asynchronously rather than
+  writing VFS preferences on the status path. If the process is killed, the
+  persisted journal is the recovery path.
 
 While a session is active, lara writes SpringBoard preferences
 `SBDisableIdleSleep = true` **and** `SBDisableAutoDim = true` in the
-`com.apple.springboard` domain, leaving `SBDontDimOrLockOnAC` untouched. The
-original presence/value (including absent-vs-present) of both keys is persisted
-in UserDefaults before writing, using `PreferenceStore` (binary plist fitting,
-cfprefsd flush, and read-back verification). When the session ends explicitly,
-expires, UI automation is disabled, the daemon stops, or the app terminates,
-lara restores the original values (removing keys that were originally absent),
-flushes cfprefsd, verifies, and clears the persisted originals. A session marker
-is also persisted; if the process dies while a session is active, the next
-launch restores the saved originals and clears the marker. If VFS/SBX is not
-ready or the write fails, the error is reported in `screenPower.error` and the
-operation is retried on readiness / foreground / next UI request. lara also sets
-`UIApplication.shared.isIdleTimerDisabled` as a best-effort foreground aid.
+`com.apple.springboard` domain, leaving `SBDontDimOrLockOnAC` untouched.
 
-**Caveat:** SpringBoard caches preferences; the screen-sleep/auto-dim change may
-require a respring or otherwise not take effect immediately. Restoring works the
-same way. Errors are surfaced rather than thrown away.
+- **Crash-consistent originals:** before touching SpringBoard preferences, lara
+  reads the existing keys and records whether each key (idle/auto-dim) and the
+  internal `laraPrefsPadding` key were present, plus the original idle/auto-dim
+  values, in an atomic binary plist journal
+  `Documents/lara_ui_screenpower_journal.plist` (fsynced file and directory). If
+  the journal cannot be persisted, lara refuses to edit SpringBoard preferences
+  and reports the error in `screenPower.error`. The same originals are also
+  mirrored to UserDefaults as a legacy fallback; recovery prefers the journal.
+- **Absent-key exact restore:** on explicit end, expiry, UI automation disable,
+  daemon stop, or app termination, lara restores original values and removes
+  keys that were originally **absent** (verified by read-back), clears the
+  journal/marker only after a successful verified restore, flushes cfprefsd via
+  `PreferenceStore`, and clears `restorePending`. On next launch,
+  `recoverLeftoverIfNeeded` restores any leftover journal/saved originals and
+  clears the stale marker.
+- **VFS-only padding limitation:** `PreferenceStore.write` prefers SBX, which
+  can resize the plist normally; when only VFS is ready it must keep the
+  original file size and uses a binary plist padded with a reserved
+  `laraPrefsPadding` string. The SpringBoard keys growing the plist therefore
+  require SBX (or enough existing padding); if VFS-only cannot fit, the write
+  fails, `screenPower.applied` stays false, `screenPower.error` is surfaced, and
+  the operation is retried when preference readiness/foreground/session paths
+  run. On restore, `laraPrefsPadding` is stripped if it was not originally
+  present, but under VFS-only fallback the fixed-size constraint may retain/add
+  that padding key; exact key removal for idle/auto-dim still works, while the
+  padding artifact is a known limitation of the VFS-only path.
+- `screenPower.applied: true` means both keys were verified as `true` in the
+  plist file; it does **not** prove SpringBoard has reloaded them. **Caveat:**
+  SpringBoard caches preferences; the screen-sleep/auto-dim change may require a
+  respring or otherwise not take effect immediately. Restoring works the same
+  way and any read-back/write failure is surfaced as `screenPower.error` with
+  `restorePending` remaining true. A failed restore does not falsely clear
+  `applied` if the keys may still be set, and it keeps the idle-timer guard
+  disabled (`true`) until the saved state is cleared.
+- **Idle timer:** `UIApplication.shared.isIdleTimerDisabled` updates go through
+  a lock-protected generation counter; only the latest generation applies on
+  the main thread (immediate if already on main, async dispatch otherwise), so
+  a stale async `true`/`false` cannot reorder past a newer state. If prefs
+  restore fails, the idle timer stays disabled rather than releasing the guard
+  while SpringBoard may still sleep-disabled.
+- `handleWillTerminate` takes the transition lock and attempts a synchronous
+  restore; if the process is killed before/during that, the journal drives
+  next-launch recovery. Journal/UserDefaults recovery itself still requires the
+  app to launch again, so a reboot/uninstall without relaunch can leave
+  SpringBoard preferences as written until the next lara launch.
 
 ## Methods
 
 Read-only (no session needed unless noted):
 
 - `system.status`, `system.capabilities`, `system.logs {lines?}`
-- `device.state`
-- `daemon.status` (includes `uiSession`)
+- `device.state` — model/name/OS/screen geometry/scale/brightness/app state/
+  interface orientation (when a foreground/inactive scene exists)/battery state
+- `daemon.status` (includes `uiSession`, `state`, `failedClosed`, keepalive and
+  server fields)
 - `ui.capabilities` (truthful HID/entitlement/client/geometry/capability status;
-  accepts no session)
+  accepts no session; adds `enabled`, `sessionRequired:true`,
+  `coordinateSpace`, `screenshotAvailable`, `screenshot`, `session`)
 - `ui.session.status`
 - `ui.getClipboard` — **requires Allow UI Automation RPC + active session**
   (clipboard contents are privacy-sensitive)
 - `ui.screenshot {format?, quality?, maxWidth?, sessionId}` — **requires Allow
   UI Automation RPC + active session** (screen contents are privacy-sensitive;
-  works over the HTTP/Tailscale listener without USB)
+  works over the HTTP listener without USB)
 
 Mutating / lifecycle:
 
 - `daemon.enable`, `daemon.disable` — require Allow Dangerous Writes
 - `ui.session.begin {ttlSeconds?}` — requires Allow UI Automation RPC
 - `ui.session.end {sessionId?}`
-- `ui.tap {x, y, sessionId}`
-- `ui.longPress {x, y, duration?, sessionId}` (`duration` 0.15...5.0 s, default 0.8)
+- `ui.tap {x, y, sessionId}` → `{dispatched:true, verified:false}`
+- `ui.longPress {x, y, duration?, sessionId}` (`duration` 0.15...5.0 s, default
+  0.8) → `{dispatched:true, verified:false}`
 - `ui.swipe {x1, y1, x2, y2, duration?, sessionId}` (`duration` 0.05...8.0 s,
-  default 0.35)
-- `ui.typeText {text, sessionId}` (clipboard + HID Cmd+V; text cap 65,536 bytes)
-- `ui.pressHome {sessionId}`
-- `ui.setClipboard {text, sessionId}` (text cap 262,144 bytes)
-- `ui.getClipboard {sessionId}`
+  default 0.35) → `{dispatched:true, verified:false}`
+- `ui.typeText {text, sessionId}` — rejects empty text, max 65,536 UTF-8 bytes;
+  clipboard write + Cmd+V with read-back/changeCount verification; returns
+  `{dispatched:true, verified:false}` (see pasteboard caveats)
+- `ui.pressHome {sessionId}` → `{dispatched:true, verified:false}`
+- `ui.setClipboard {text, sessionId}` — max 262,144 UTF-8 bytes; verified write
+  via changeCount/read-back (does not restore previous clipboard) → `{ok:true}`
+- `ui.getClipboard {sessionId}` — returns
+  `{text: string, available: true}` for text (including an empty clipboard),
+  `{text: null, available:false, reason:"non-text"}` when items have no string
+  representation, or `{text: null, available:false, reason:"unavailable"}` on
+  read failure; text over 262,144 UTF-8 bytes returns `-32002` with a cap error
 - `ui.screenshot {format?, quality?, maxWidth?, sessionId}` (`format` `png`
-  default or `jpeg`, `quality` 0...1 default 0.8, `maxWidth` 16...8192 pixels)
-- `app.launch {bundleId, sessionId}`
-- `app.openURL {url, sessionId}` (valid non-file URL with scheme)
+  default or `jpeg`/`jpg` alias; `quality` 0...1 default 0.8, validated only for
+  JPEG and ignored for PNG; `maxWidth` integer 16...8192 pixels)
+- `app.launch {bundleId, sessionId}` → `{launched:true}`
+- `app.openURL {url, sessionId}` (valid non-file URL with scheme; no whitespace;
+  max 4,096 bytes) → `{opened:true}`
 
 Example flow:
 
@@ -172,90 +340,178 @@ Example flow:
 
 {"jsonrpc":"2.0","id":2,"method":"ui.tap",
  "params":{"x":196,"y":420,"sessionId":"<id>"}}
+# -> result: {"dispatched": true, "verified": false}
 
 {"jsonrpc":"2.0","id":3,"method":"ui.screenshot",
  "params":{"format":"png","maxWidth":1170,"sessionId":"<id>"}}
 # -> result: {format, mimeType, width, height, bytes, sha256, base64,
-#              strategy, orientation}
+#              strategy, orientation, rotationApplied, colorSpace[, quality]}
 
 {"jsonrpc":"2.0","id":4,"method":"ui.session.end","params":{"sessionId":"<id>"}}
 ```
 
 ### Coordinates and geometry
 
-Coordinates are screen points in the current scene/interface orientation,
-bounded by the active `UIWindowScene` coordinate space. Internally lara converts
-them to the fixed-portrait digitizer coordinate space using
-`scene.coordinateSpace` → `UIScreen.fixedCoordinateSpace`, then normalizes to
-`0...1`. Non-finite values and coordinates outside the current bounds are
-rejected with `-32602`; unavailable geometry is rejected with `-32002` (there is
-no hard-coded fallback resolution). `ui.capabilities` reports geometry validity,
-current screen size, fixed-portrait size, and orientation.
+Coordinates are screen points in lara's current scene/interface orientation,
+bounded by that coordinate space. Internally lara converts them to the
+fixed-portrait digitizer coordinate space using `scene.coordinateSpace` ->
+`UIScreen.fixedCoordinateSpace`, then normalizes to `0...1`. Non-finite values
+and coordinates outside the current bounds are rejected with `-32602`;
+unavailable geometry is rejected with `-32002` (there is no hard-coded fallback
+resolution). `ui.capabilities.geometry` reports `valid`, `orientation`,
+`screenWidth`/`screenHeight`, `fixedWidth`/`fixedHeight`, and `source`
+(`foregroundScene` or `screenFallback`).
+
+Geometry prefers lara's foreground-active `UIWindowScene` (then
+foreground-inactive); if no such scene exists (for example while lara is
+backgrounded behind another app), it falls back to `UIScreen.coordinateSpace`
+with `UIScreen.fixedCoordinateSpace`, derives orientation from the coordinate
+transform, and finally falls back to `UIDevice.orientation` / a deterministic
+dimension-based landscape-right/portrait guess. This is best-effort: a stale or
+unknown scene/screen orientation, multi-scene iPad selection, or a foreground
+app in a different orientation can still map coordinates to the wrong target;
+verify geometry/orientation before driving sensitive UI, and prefer checking
+`geometry.source`/`orientation` after rotation.
 
 ### HID injection limitation
 
 Touch/keyboard injection uses private IOKit HID symbols resolved at runtime
-(including fallback to `IOHIDEventSystemClientCreateSimpleClient` and cached
-load results). Availability does **not** claim success from symbols or client
-creation alone: lara checks the process entitlement
+(`dlopen`/`dlsym`, with bounded retry/caching, preferring
+`IOHIDEventSystemClientCreateSimpleClient` and falling back to the general
+client constructor). Availability does **not** claim success from symbols or
+client creation alone: lara checks the process entitlement
 `com.apple.private.hid.client.event-dispatch` at runtime (via `SecTask`), and
-reports separate `symbolsLoaded`, `touchLoaded`, `keyboardLoaded`,
-`clientCreated`, `entitlementChecked`, `entitled`/`authorized`, `available`, and
-`keyboardAvailable` fields. The entitlement is included in
-`Config/lara.entitlements` and `lara/other/lara.entitlements`, but only a build
-signed with it will pass the runtime check; without it these RPCs return
-`-32002` instead of pretending to work or crashing. Keyboard/consumer events do
-not use the touch digitizer sender ID. Partial failures send best-effort key-up /
-touch-up cleanup; sleeps are interruptible (`EINTR`-safe) deadline loops.
+the status object reports `symbolsLoaded` (`loaded`), `touchLoaded`,
+`keyboardLoaded`, `clientCreated`, `entitlementChecked`, `entitled`,
+`authorized`, `available`, `keyboardAvailable`, `symbolLoadAttempts`,
+`symbolLoadComplete`, `clientConstructor`, geometry,
+`appControlAvailable`/`appControlNote`, `openURLSupported`/`openURLProvider`,
+`clipboardSupported`/`clipboardReadSupported`, `entitlementKey`,
+`availableMeaning: "local_preconditions_only"`, `authorizationNote`,
+`dispatchVerified:false`, `dispatchVerification:"unverified"`,
+`dispatchAttempted`, `dispatchAttemptCount`, `dispatchResultCaveat`,
+`lastOperation`, and `lastError`. `available`/`keyboardAvailable` mean local
+preconditions only (entitlement + symbols + client), not that IOKit or
+SpringBoard accepted an event.
+
+The entitlement is included in `Config/lara.entitlements` and
+`lara/other/lara.entitlements`, but only a build signed with it (for example the
+`ldid` flow in `scripts/build_ipa.sh`) will pass the runtime check; without it
+status reports `entitled:false`/`authorized:false` and these RPCs return
+`-32002` instead of pretending to work or crashing. Normal Apple-ID/free
+sideloading often strips private entitlements; see [`BUILD.md`](BUILD.md).
+Even when the entitlement bit is present, actual dispatch acceptance is
+unverified because `IOHIDEventSystemClientDispatchEvent` returns `void`;
+therefore gesture/keyboard RPC successes report
+`{"dispatched":true,"verified":false}` and never guarantee an app acted on the
+input. The raw private HID field IDs/masks/sender ID and the ABI are compiled
+without private headers and must be validated on-device; wrong field IDs fail
+silently. The consumer Home usage is also unverified on iOS 27. Keyboard/consumer
+events do not use the touch digitizer sender ID. Partial failures send
+best-effort key-up / touch-up cleanup; gesture sleeps are interruptible
+(`EINTR`-safe) deadline loops.
 
 Gesture calls serialize on a gesture lock separate from HID state and clipboard
 serialization, fetch/convert geometry on the main thread before taking the
 gesture lock, and never call `dispatch_sync(main)` while holding the gesture
-lock. `ui.typeText` checks HID/entitlement availability before touching the
-pasteboard, rejects invalid UTF-8, and serializes clipboard set + Cmd+V with
-clipboard operations.
+lock. Clipboard operations use a mutex (try-lock on the main thread, so a main
+caller reports busy instead of deadlocking against a background caller that is
+dispatching to main). `ui.typeText` checks HID/entitlement preconditions before
+touching the pasteboard, rejects NULL/invalid UTF-8/empty text, verifies the
+pasteboard write via changeCount + read-back, re-verifies before Cmd+V, then
+restores the previous pasteboard items after a short delay (~150 ms) only if
+the clipboard changeCount still matches its own write (another app's change is
+not clobbered). Subsequent secure text fields still reject programmatic paste;
+`ui.typeText` is not per-key typing. If restore fails or another writer changes
+the clipboard, the injected text may remain on the general pasteboard (the
+failure is recorded in automation status `lastError`); background restriction
+can also fail verification, which returns `-32002` rather than claiming
+success.
 
 ### Pasteboard background behavior
 
 `ui.setClipboard` / `ui.getClipboard` run on the main thread safely and are
 serialized with `ui.typeText`. On iOS, pasteboard access from the background is
-restricted: background writes may return success without persisting and
-background reads may return empty; `ui.typeText` relies on pasteboard + Cmd+V,
-so it may not work reliably in the background. This is an iOS limitation, not a
-reported success guarantee.
+restricted: background writes may be rejected or not advance `changeCount` and
+background reads may return empty/unavailable. Write verification catches a
+failed/no-op write and returns `-32002`; reads report `available:false` with a
+reason. `ui.typeText` relies on pasteboard + Cmd+V, so it may not work reliably
+in the background. This is an iOS limitation, not a reported success guarantee.
 
 ### Screenshots
 
 `ui.screenshot` captures the current display in lara's own process, so it works
-over the HTTP/Tailscale listener with no USB connection. It does not use HID
-injection and does not require the HID entitlement. It is gated like
-`ui.getClipboard`: Allow UI Automation RPC plus an active UI session, and it
-refreshes the session lease.
+over the HTTP listener with no USB connection. It does not use HID injection
+and does not require the HID entitlement. It is gated like `ui.getClipboard`:
+Allow UI Automation RPC plus an active UI session, and it refreshes the session
+lease. Capture itself is serialized in the native layer.
+
+Tiers (first usable result wins): `uikit_screen_image`
+(`_UICreateScreenUIImage`), `uikit_screen_image_with_rotation`
+(`_UICreateScreenUIImageWithRotation(NO)`), `render_server_capture_display`
+(`CARenderServerCaptureDisplay`), `screen_iosurface` (`UIWindow
++createScreenIOSurface` + `UICreateCGImageFromIOSurface`), and
+`render_server_display` (`CARenderServerRenderDisplay` into an IOSurface; main
+display only). Private symbols are resolved at runtime with `dlsym`; missing
+symbols are reported unavailable and skipped. `render_server_display` clears the
+surface before rendering and rejects an all-zero result (no pixels written), but
+a genuinely black screen can also fail that tier and the other tiers are
+best-effort; partial/stale content detection is not implemented.
 
 Optional parameters:
 
-- `format`: `png` (default) or `jpeg` (`jpg` accepted as an alias).
-- `quality`: JPEG quality `0...1` (default `0.8`; ignored for PNG).
+- `format`: `png` (default) or `jpeg` (`jpg` accepted as an alias; whitespace/
+  case normalized; non-string/empty/invalid => `-32602`).
+- `quality`: JPEG quality `0...1` (default `0.8`); non-finite/non-number/null
+  is rejected by parameter validation. For PNG any finite number is accepted
+  and ignored (native PNG encoding uses no quality); values are only
+  range-checked for JPEG.
 - `maxWidth`: integer `16...8192` maximum output pixel width; wider captures are
-  downscaled proportionally. Omitted keeps native resolution.
+  downscaled proportionally. Omitted keeps native resolution (the native C API
+  uses 0 as its "no downscale" sentinel, but the RPC rejects 0); non-integer,
+  negative, >8192, or non-number/null => `-32602`.
 
 The result is
-`{format, mimeType, width, height, bytes, sha256, base64, strategy, orientation}`
-where `width`/`height` are the encoded pixel dimensions and `strategy` names the
-capture path used (for example `uikit_screen_image`,
-`render_server_capture_display`, `screen_iosurface`, or
-`render_server_display`). `orientation` is the interface orientation applied
-while redrawing the capture. Captures are redrawn to 8-bit sRGB before
-encoding (avoiding 16-bit/wide-gamut encoding failures) and serialized so
-concurrent requests do not stack full-screen bitmap memory.
+`{format, mimeType, width, height, bytes, sha256, base64, strategy, orientation,
+rotationApplied, colorSpace[, quality]}` where `width`/`height` are encoded
+pixel dimensions, `strategy` names the capture tier used, `orientation` is the
+interface orientation metadata used while redrawing, `rotationApplied` reports
+whether an orientation rotation was applied (already-upright/pre-rotated
+landscape captures may skip rotation to avoid double-rotation), `colorSpace` is
+`sRGB`, and `quality` is present only for JPEG. `data` is replaced by
+`bytes`/`sha256`/`base64`. Captures are redrawn to an 8-bit standard-range sRGB
+bitmap before encoding (avoiding 16-bit/wide-gamut encoding failures) and
+downscaled to `maxWidth` before applying the output pixel budget.
+
+Output/processing caps: each dimension <=16384, pixel budget <=64 Mi pixels,
+encoded bytes <=32 MiB (`LaraScreenshot.m`); JPEG/PNG failures or exceeding the
+cap return `-32002` with `error.data.screenshot` (status snapshot) and
+`error.data.attempts` (failure messages; always present, possibly empty on the
+early unavailable check). Capture lock behavior: a non-main caller waits up to
+12 s for another capture, then fails with attempts; a main-thread caller
+try-locks and reports busy rather than deadlocking, and a background capture
+dispatches to main with a 10 s timeout (a hung private capture can still stall
+the main thread itself; there is no cancellation of an already-entered private
+call). Capture/encode memory can be significant at the 32 MiB encoded cap
+(~43 MiB base64 plus JSON copies), and the HTTP server can handle concurrent
+requests, so avoid parallel full-resolution captures.
 
 Private symbols are resolved at runtime with `dlsym`; `ui.capabilities.screenshot`
-reports which strategies are present (`uikitScreenImageAvailable`,
+(and `/v1/status.screenshotStatus`) reports `available`/`supported` (true when
+at least one strategy's symbols exist; **symbol-only**, `runtimeVerified:false`),
+`availabilityBasis:"symbols_only"`, `availabilityNote`, `symbolsAvailable`,
+`formats`, `defaultFormat`, `supportsQuality`, `supportsMaxWidth`,
+`maxWidthRange`, `maxDimension`, `maxPixels`, `maxEncodedBytes`, `colorSpace`,
+`bitsPerComponent`, `captureTimeoutSeconds`, `lockTimeoutSeconds`, `strategies`,
+`uikitScreenImageAvailable`,
 `uikitScreenImageWithRotationAvailable`,
 `renderServerCaptureDisplayAvailable`, `screenIOSurfaceAvailable`,
-`renderServerDisplayAvailable`, `strategies`, plus `lastError`/`lastStrategy`).
-If capture or encoding fails, the RPC returns `-32002` with the attempted
-strategies in `error.data` rather than fake success.
+`renderServerDisplayAvailable`, `displayScope:"active_foreground_screen"`,
+`renderServerDisplayMainDisplayOnly:true`, `lastError`, `lastStrategy`, and
+`lastCaptureSucceeded` (null before any attempt). `available:true` therefore
+does not guarantee a capture will succeed; if all tiers fail or encoding fails,
+the RPC returns `-32002` with attempted strategies in `error.data.attempts`
+rather than fake success.
 
 Caveats:
 
@@ -265,31 +521,94 @@ Caveats:
 - A locked/off screen can yield a locked-screen image or a capture failure;
   background execution or another foreground app may deny or blank the capture
   depending on iOS. Failures are surfaced as `-32002` with details.
+- Orientation/target selection is best-effort like geometry: it prefers a
+  foreground-active/inactive scene, falls back to screen coordinate spaces and
+  device orientation in the background, and supports only the main display for
+  the render-server-display tier; multi-scene/external display behavior is
+  unverified.
 - `ui.screenshot` captures the screen as the system sees it, including
   notifications or sensitive content on screen. Treat it as a sensitive read and
-  keep the listener tailnet/trusted-only.
+  keep the listener loopback/trusted-only.
 
 ### App launch / URL opening
 
 `app.launch` uses `LSApplicationWorkspace` `openApplicationWithBundleID:`
-(with a cached private-framework load fallback) and requires the class/method;
-`ui.capabilities.appControlAvailable` reports whether it is usable.
-`app.openURL` first tries `LSApplicationWorkspace` `openURL:withOptions:` (not
-`openSensitiveURL:`) and falls back to `UIApplication openURL:options:`; private
-calls are wrapped in `@try/@catch`, and the public fallback checks the semaphore
-timeout instead of reading uninitialized state. `ui.capabilities` reports
-`openURLSupported: true`.
+(loading `LSApplicationWorkspace` from the runtime or private MobileCoreServices/
+CoreServices frameworks and caching the class) and requires the class/method;
+`ui.capabilities.appControlAvailable` reports API/selector presence only (not
+that a launch will be allowed). `app.openURL` tries
+`LSApplicationWorkspace` `openURL:withOptions:` (not `openSensitiveURL:`) and
+falls back to `UIApplication openURL:options:completionHandler:` with a timeout
+semaphore; private calls are wrapped in `@try/@catch`. `ui.capabilities`
+reports `openURLSupported` and `openURLProvider` (`workspace`, `uiapplication`,
+or `none`). Both RPCs require a valid session and refresh it.
 
 ### Capabilities truthfulness
 
-`GET /v1/status` `capabilities` reports raw booleans from the runtime check:
-`touchInjection`, `keyboardInjection`, `hidLoaded`, `hidAuthorized`,
-`appControl`, `appOpenURL`, `clipboard`, `clipboardRead`, `screenshot`,
-`uiSession`, plus the full `uiAutomation` and `screenshotStatus` objects.
-`screenshot` is independent of HID/touch availability and only reflects whether
-a native capture strategy is present. `ui.capabilities` remains the detailed
-source for symbol/entitlement/client/geometry fields and session policy, and
-includes `screenshotAvailable` plus the `screenshot` capability object.
+`GET /v1/status.capabilities` reports raw booleans from runtime checks:
+`touchInjection` (= automation status `available`),
+`keyboardInjection` (= `keyboardAvailable`), `hidLoaded` (= `symbolsLoaded`),
+`hidAuthorized` (= `authorized`), `appControl` (= `appControlAvailable`),
+`appOpenURL` (= `openURLSupported`), `clipboard` (= `clipboardSupported`),
+`clipboardRead` (= `clipboardReadSupported`), `screenshot` (screenshot
+`available`, independent of HID), and `uiSession:true`, plus the full
+`uiAutomation` and `screenshotStatus` objects. `ui.capabilities` remains the
+detailed source for symbol/entitlement/client/geometry fields and session
+policy, and includes `enabled`, `sessionRequired`, `coordinateSpace`,
+`screenshotAvailable`, `screenshot`, and `session`.
+
+## RemoteCall and HTTP lifecycle guarantees
+
+- **RemoteCall serialization / use-after-destroy:** server RC operations take
+  `rcOpLock` and look up a live session (`isTargetAlive && !isBroken`) under the
+  session lock, so a destroy cannot run underneath an active RC call; calls are
+  serialized with external teardown (`withRCOperationLock`) from
+  `laramgr.suspendForBackground`/lifecycle teardown and are bounded by the 10 s
+  per-call `doStable` timeout (`rcCallTimeoutMillis`). `rcInitProcessInternal`
+  rejects concurrent init for the same process (`409`/error), destroys a
+  stale/broken stored session before replacing it, retries up to
+  `rcInitMaxAttempts` (5) within `rcInitMaxSeconds` (70 s), and uses a ~0.7 s
+  one-shot wake during init. `rcInitSpringBoard` returns `already:true` only if
+  a live, non-broken session exists and rejects concurrent init (`409`); its
+  semaphore wait is bounded by 60 s (`504` on timeout).
+- **Generation / lifecycle gates:** `USBDebugServer` tracks `rcGeneration` and
+  `rcClosedForBackground`. Background/stop destruction advances `rcGeneration`,
+  clears the session tables, and (for background) closes the init gate;
+  `rcInitProcessInternal` re-checks generation + `laramgr` lifecycle generation
+  after init and destroys a session that raced a teardown or foreground change
+  instead of storing it. `laramgr` bumps `lifecycleGeneration` on teardown,
+  clears `sbProc`/`ytProc`/ready flags under its state lock, and destroys the
+  SpringBoard/lazy YouTube RemoteCalls on its cleanup queue under
+  `withRCOperationLock`. Lifecycle/respring teardown waits up to 3 s for the
+  cleanup queue and termination waits up to 2 s; background suspension dispatches
+  cleanup asynchronously and relies on the background task/completion rather than
+  a fixed wait. A stale session is never written through after target
+  death/lifecycle change. `destroyDaemonSessionsNow` runs asynchronously on
+  `rcDestroyQueue`,
+  clears the daemon/extra table, advances `rcGeneration`, destroys under
+  `rcOpLock`, and calls its completion only after destruction; background
+  teardown awaits it before ending the background task.
+- **Script session preservation:** `/script` snapshots daemon session
+  identities before execution and, unless `keeprc=1`, destroys only sessions
+  created during that script; preexisting daemon/extra sessions survive.
+  `lara.rc.destroy()` inside a script (and `/cmd rcdestroy`) explicitly tears
+  down daemon sessions and the SpringBoard session. Script runs are serialized
+  by `scriptLock`; RC script helpers also serialize on `rcOpLock`.
+- **HTTP listener stability:** listener start/stop is asynchronous and
+  ownership-based (`user` and `daemon` tokens); stale old-listener callbacks
+  are ignored by identity checks. `waiting` state reports `running:false` with
+  `lastError`; failed listeners retry up to 3 times at 1 s intervals while an
+  owner exists; stopping clears pending confirms and closes active connections.
+  Start/stop status is snapshot-based (`running`, `starting`, `lastError`,
+  `daemonOwned`), so status can transiently show `starting` rather than a
+  blocking start result.
+- **Digest/path protections:** preview confirmation digests are canonicalized
+  length-prefixed method/path/sorted-query/body (plus script bytes for
+  `POST /script?path=`) and single-use within 120 s; paths reject NUL/control
+  chars and `..`, and `/script?path=` bytes are read once and reused. Failure
+  modes are surfaced as HTTP errors/`ok:false`; nothing here is a guarantee
+  against a target process dying mid-RC-call, which may leave a broken session
+  that is destroyed/replaced on the next init.
 
 ## Security
 
@@ -298,7 +617,11 @@ endpoints still require Allow Dangerous Writes plus the preview/digest/token
 two-step flow; that flow does not apply to `/v1/rpc`, which instead enforces the
 RPC-specific gates above. Sensitive confirmation previews log redacted query
 values (names only) plus the digest. UI/app automation is intended for trusted
-USB/local or tailnet access only; do not expose the listener publicly.
-`ui.screenshot` and `ui.getClipboard` return privacy-sensitive screen/clipboard
-contents and therefore require both Allow UI Automation RPC and a valid active
-UI session, alongside the API token.
+USB/local or private trusted-overlay access only; do not expose the listener
+publicly. `ui.screenshot` and `ui.getClipboard` return privacy-sensitive
+screen/clipboard contents and therefore require both Allow UI Automation RPC and
+a valid active UI session, alongside the API token. The active `sessionId` is
+visible in status to any token holder and the token remains full control. The
+HID entitlement is compiled into the binary regardless of the UI automation
+toggle; the toggle gates RPC exposure, not native code in lara (scripts already
+have in-process native access behind their own Dangerous Writes + confirm gate).

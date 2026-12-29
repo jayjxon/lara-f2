@@ -39,7 +39,10 @@ app was killed while the socket-carrier KRW was active, the kernel could also pa
   and auto-clears it after 2 s (also cleared on foreground). `respringview` loads the
   respring HTML only once via a Coordinator.
 - `laramgr.teardownForLifecycle(reason:)` runs on `scenePhase` `.inactive`/`.background`
-  and `UIApplication.willTerminateNotification`:
+  and `UIApplication.willTerminateNotification` (unless persistent daemon mode chooses to
+  suppress background teardown while KeepAlive is healthy; that fail-closed decision and
+  daemon teardown ordering are documented in
+  [`DAEMON_AUTOMATION.md`](DAEMON_AUTOMATION.md)):
   1. sets UI state unavailable (`dsready=false`, `rcready=false`, VFS/SBX false);
   2. destroys `RemoteCall` (`sbProc` and lazy `ytProc`) on a serial cleanup queue;
   3. calls `ds_fini()` → `krw_fini()` → `SOCKET_CARRIER DEINIT` (restores socket queue,

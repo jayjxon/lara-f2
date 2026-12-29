@@ -25,8 +25,8 @@ paths, `remotemanagementd` access details, and ServerHash notes.
   `Payload = { allowAppRemoval: true, forceITunesStorePasswordEntry: true }`;
   recomputed `ServerHash = 8d2b6f92348ae237e9be9a821f78191de363f79d`
   (SHA-1 of the XML plist of `Payload`).
-- Rollback/new payload blobs were kept in local (uncommitted) workspace
-  artifacts under `.jj-opencode/artifacts/`:
+- Rollback/new payload blobs were kept as local uncommitted workspace
+  artifacts (not part of the repository):
   `allowAppRemoval-old-payload.bin` and `allowAppRemoval-new-payload.bin`.
 - All other restriction rows were verified unchanged (26 rows before/after).
 
@@ -438,7 +438,7 @@ Schedule semantics (live-validated on reference device):
 | Year-1 GMT base epoch `-62135769600`, Sunday=day0 mapping, direct `setDayNStart:`/`setDayNEnd:` writes with read-back | Live-validated on reference device, original values restored |
 | Mode `"Ask"`/`"Block"` payload edit preserving Categories/ExemptApps and `ServerHash` recompute | Live-validated; original payload/hash restored |
 | Repeated direct `DaemonFactory makeDaemon` + `start` | Live-validated |
-| Always Allowed bundle ID update (`com.roooot.lara.FTTWJ8T8FY`) | Live-validated per task context; enforcement unverified beyond stored payload |
+| Always Allowed bundle ID update (`<test-bundle-id>`) | Live-validated per task context; enforcement unverified beyond stored payload |
 | `allowAppRemoval` → true via API route | Completed on device (see above) |
 | Current hardened bridge/UI (serial queue, rowToken, rollback, backups, confirmation dialogs, validation) | Implemented offline; **not yet built/run on device** |
 | CoreData `viewContext` main-queue confinement under RemoteCall thread | Unproven; mitigated by serialization/rollback/refresh only |

@@ -1,8 +1,9 @@
 # System & Camera preference tweaks
 
 This fork adds preference-backed tweak screens on top of the existing data-only
-VFS/SBX surfaces. They do not use RemoteCall or kernel writes; they edit the
-same preference plists SpringBoard and the Camera app read.
+VFS/SBX surfaces. They do not use RemoteCall; they edit the same preference
+plists SpringBoard and the Camera app read through the VFS/SBX preference writer
+(after the exploit/Initialize System context is available).
 
 ## What was added
 
@@ -103,7 +104,9 @@ to disk; before it only replaced the in-memory dictionary.
    `/var/Managed Preferences/mobile/` path when present.
 2. Captures the original value (including "absent") for every key it changes
    into `Documents/LaraPreferenceBackups/<domain>.plist`, before the first
-   write. Restore writes those originals back and removes the snapshot.
+   write; a backup write failure aborts the change. Reads/writes/restores are
+   serialized by an internal lock and the shared VFS mutation lock. Restore
+   writes those originals back and removes the snapshot.
 3. Flushes `cfprefsd` with `_CFPreferencesFlushCachesForIdentifier` (looked up
    with `dlsym`, so it degrades to a no-op if unavailable) before reading and
    after writing, so cached preferences do not clobber direct disk edits.

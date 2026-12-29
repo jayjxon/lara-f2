@@ -1,7 +1,16 @@
 # RMAdminStore / Screen Time findings and `remotemanagementd` access
 
-Read-only investigation notes (no database writes performed). Device: iPhone14,7, iOS 27.0.1
-(24A446), lara build with the `4e4962d` shared-cache slide fix.
+Historical read-only investigation notes (no database writes were made during this
+investigation). Reference device: iPhone, iOS 27.0.1 (build 24A446), lara build with the
+shared-cache slide fix. Device identifiers, host paths, family account IDs, and other
+personal operational details from the original session have been removed/genericized.
+
+For the current experimental write bridge, backup/rollback guarantees, in-app editors,
+privacy handling, and the live-validation matrix, see
+[`HANDOFF_SCREENTIME_API.md`](HANDOFF_SCREENTIME_API.md). This document records the Store
+layout, `remotemanagementd` access technique, and historical investigation context; the
+current bridge supersedes the obsolete raw-byte/obfuscation steps and does not require direct
+SQLite edits.
 
 ## Store location and files
 
@@ -13,27 +22,21 @@ Path:
 
 Files observed in the context of `remotemanagementd`:
 
-| File | Size at capture | Notes |
-|---|---:|---|
-| `RMAdminStore-Local.sqlite` | 86,499,328 bytes | SQLite 3, page size 4096 |
-| `RMAdminStore-Local.sqlite-wal` | 519,152 bytes | WAL grows while daemons are active |
-| `RMAdminStore-Local.sqlite-shm` | 32,768 bytes | WAL shared memory |
-| `RMAdminStore-Local.sqlite-journal` | absent | WAL mode is active |
+| File | Notes |
+|---|---|
+| `RMAdminStore-Local.sqlite` | SQLite 3, page size 4096 |
+| `RMAdminStore-Local.sqlite-wal` | WAL grows while daemons are active |
+| `RMAdminStore-Local.sqlite-shm` | WAL shared memory |
+| `RMAdminStore-Local.sqlite-journal` | absent (WAL mode is active) |
 
-The database is mostly Core Data persistent history: `ACHANGE` has 1,984,430 rows and
-`ATRANSACTION` 2,116 rows at capture. The actual configuration tables are small.
+The database is mostly Core Data persistent history (`ACHANGE` has millions of rows and
+`ATRANSACTION` thousands at capture); the actual configuration tables are small. A host-side
+copy of the SQLite/WAL/SHM files was used for read-only analysis; it was not a device backup
+and is not part of the repository.
 
-Host-side capture used for analysis (not a device backup):
-
-```
-/tmp/opencode/rmdb/RMAdminStore-Local.sqlite
-/tmp/opencode/rmdb/RMAdminStore-Local.sqlite-wal
-/tmp/opencode/rmdb/RMAdminStore-Local.sqlite-shm
-```
-
-A copy of the same data was written by lara to the app container as 86 chunk files under
-`Documents/rmdump/` (`main_0000.bin`..`main_0082.bin`, `wal_0000.bin`..`wal_0001.bin`,
-`shm_0000.bin`). The app container path changes on reinstall; query `lara.home()`.
+A copy of the same data was written by lara to the app container as chunk files under
+`Documents/rmdump/` (`main_0000.bin`..`main_NNNN.bin`, `wal_0000.bin`.., `shm_0000.bin`).
+The app container path changes on reinstall; query `lara.home()`.
 
 ## How `remotemanagementd` was accessed
 
@@ -52,7 +55,7 @@ lara.notify("com.apple.remotemanagement.accountsChanged");
 
 then wait for `lara.procExists("remotemanagementd")`. It exits when idle, so RC init must
 happen immediately after it appears. SpringBoard's `wake_up_daemon` path cannot start it:
-launchd logs `denied lookup: name = com.apple.remotemanagementd, requestor = SpringBoard[37],
+launchd logs `denied lookup: name = com.apple.remotemanagementd, requestor = SpringBoard[...],
 error = 159: Sandbox restriction` (same for lara and `RemoteManagementAgent`).
 
 ### 2. Why normal RemoteCall failed: private dyld shared-cache slide
@@ -63,28 +66,24 @@ processes (SpringBoard, launchd, sharingd, amsaccountsd, containermanagerd, appc
 backboardd, remoted, profiled, ScreenTimeAgent, ManagedSettingsAgent, etc.) shared lara's
 submap (delta 0).
 
-Observed deltas:
+The observed per-boot deltas were nonzero and boot-specific (tens of MB, positive or
+negative); do not hardcode them. How the delta is found:
 
-- Previous boot: `-0x44c0000`
-- Current boot: `+0x1079c000` (`mmap` target `0x2553eed8c` vs lara `0x244c52d8c`)
-
-How it was found:
-
-1. Walk target task's `vm_map` with kernel R/W (`task + off_task_map`, then `vm_map` header
-   at `+0`, `vm_map_entry` next `+0x08`, start `+0x10`, end `+0x18`, tagged object `+0x28`,
-   alias/offset `+0x30`, flags `+0x38`). Kernel pointers read from fields must be normalized
-   with `lara.stripPtr` / `nativestrip` (PAC bits in high bits).
+1. Walk the target task's `vm_map` with kernel R/W (`task + off_task_map`, then `vm_map`
+   header at `+0`, `vm_map_entry` next `+0x08`, start `+0x10`, end `+0x18`, tagged object
+   `+0x28`, alias/offset `+0x30`, flags `+0x38`). Kernel pointers read from fields must be
+   normalized with `lara.stripPtr` / `nativestrip` (PAC bits in high bits).
 2. Find the top-level submap entry containing lara's `mmap` address. Its nested submap has
-   143 entries. In the target, a one-off clone has the same mapped-entry size sequence but
-   every mapped entry is shifted by a constant delta; the first/last hole entries are bounded
-   at fixed limits and are ignored when matching.
+   many mapped entries; in the target, a one-off clone has the same mapped-entry size
+   sequence but every mapped entry is shifted by a constant delta; the first/last hole
+   entries are bounded at fixed limits and are ignored when matching.
 3. Apply the delta to all shared-cache symbols in the target.
 
-With the old code the target executed lara's `mmap` address (`0x24edb2d8c` in that boot) and
-fetched `0x2701ffff` as an instruction: `EXC_BAD_INSTRUCTION` was `code=0x1/0x2701ffff`
-(`EXC_ARM_UNDEFINED`, faulting instruction word) — it was not a stack fault.
+With the old code the target executed lara's unadjusted `mmap` address and faulted as an
+instruction (`EXC_BAD_INSTRUCTION` / `EXC_ARM_UNDEFINED`, faulting instruction word); it was
+not a stack fault.
 
-**Fix (commit `4e4962d`):**
+**Fix:**
 
 - `rc_shared_slide_delta_for_task()` / `rc_shared_slide_delta_for_process()` detect the
   per-process delta from the kernel `vm_map`.
@@ -104,22 +103,13 @@ After the slide fix, the original thread guard, `mmap`, `memset`, and
 `pthread_create_suspended_np` all worked in `remotemanagementd`, but the synthetic worker
 still failed:
 
-```
-(rc.term) shared-cache slide delta=276414464 target_mmap=0x2553eed8c
-(rc.term) session ready original_pc=...
-(rc.term) scratch mmap=0x71ee688000
-(rc.term) synthetic pthread_create ret=0x0 ...
-(rc.term) synthetic thread=0xffffffde1e2ad2a0 port=0x4313 ...
-(rc.term) resume_synth: got original return fault pc=0x401
-(rc.term) resume_synth: original thread resumeFn returned 0x35 (synthPort=0x4313); synthetic guard never arrived
-```
-
-- `0x35` = `KERN_DENIED` (53).
-- Cleanup `thread_terminate(0x4313)` then raised `EXC_GUARD`:
-  `code=0x2000000200004313` = guard type 1 (Mach port), flavor 2 (`MOD_REFS`/pinned),
-  target port `0x4313`, subcode 3.
-- launchd reported the process exited with
-  `OS_REASON_GUARD, code 0x2000000200004313`.
+- `pthread_create_suspended_np` returned a synthetic thread/port, but resuming it returned
+  `KERN_DENIED` (0x35) and the synthetic guard never arrived.
+- Cleanup `thread_terminate` then raised `EXC_GUARD` (`code=0x2000000200004313` = guard type
+  1 (Mach port), flavor 2 (`MOD_REFS`/pinned), target port matching the synthetic port,
+  subcode 3).
+- launchd reported the process exited with `OS_REASON_GUARD, code
+  0x2000000200004313`.
 - On iOS 27, `thread_resume`/`thread_terminate` in `libsystem_kernel` are `mach_msg2` MIG
   client stubs (disassembly shows `mig_get_reply_port` + `mach_msg2_internal`), not simple
   trap stubs. Sending to the synthetic pthread's thread port hits the pinned-send-right
@@ -132,26 +122,24 @@ still failed:
 (`rc_set_next_init_no_synthetic(1)`), which makes Terminus init use the hijacked original
 target thread and skip creating/resuming the synthetic worker.
 
-The symbol is not exported to `dlsym` from JS, so the flag was set directly in lara's
-`__DATA`:
+That symbol is not exported to `dlsym` from JS; the historical investigation located it in
+lara's own Mach-O and wrote `1` to its `__DATA` slot via `lara.writeBytes` before
+`lara.rc.initDaemon()`, then restored `0` afterwards. The exact symbol offset is
+build-specific and must not be hardcoded across builds. The current research toolkit
+exposes original-thread mode through `rc.withOriginalThread(...)` / `attachPreset(...)`
+(which locate and toggle the flag for you), and the daemon/SpringBoard session helpers use
+their own lifecycle handling; prefer those helpers.
 
-- Symbol in the built lara Mach-O: `_g_rc_disable_synthetic_next` at vmaddr
-  `0x100805140` (offset `0x805140` from `__TEXT` base `0x100000000`).
-- Runtime `__TEXT` base: read from lara's own `vm_map` first entry start via kernel R/W
-  (e.g. `0x1008c8000` this boot).
-- Write `1` to `text_base + 0x805140` with `lara.writeBytes` (safe own-process `vm_write`),
-  verify the word changed from `0` to `1`.
-- Immediately spawn `remotemanagementd`, call `lara.rc.initDaemon()` (attempts=1,
-  `ok:true`, `pid:625`), then restore the flag to `0`.
-
-With original-thread mode there is no synthetic pthread, so no guarded `thread_resume`.
-Caveat: the session keeps the target's original thread parked until the script ends and
-lara auto-destroys the session; do the intended reads/writes within that same script.
+With original-thread mode there is no synthetic pthread, so there is no guarded
+`thread_resume`. Caveat: the session keeps the target's original thread parked until the
+script ends and lara auto-destroys the session (or until `rc.destroy()`); do the intended
+reads/writes within that same script.
 
 ### 5. Reading the 86 MB database
 
-`rcReadFile` starts at offset 0 and is not suitable for the full DB in chunks. Instead, while
-the original-thread session was alive:
+`rcReadFile` starts at offset 0 and reads up to its `max` cap; it is not suitable for
+arbitrary offset chunks of a huge DB by itself. Instead, while the original-thread session
+was alive:
 
 1. `open(path, O_RDONLY)` and `pread(fd, targetBuf, want, offset)` inside
    `remotemanagementd` via `lara.rc.call`.
@@ -160,25 +148,24 @@ the original-thread session was alive:
 3. `lara.writeFileBase64(home() + "/Documents/rmdump/<name>", b64)` writes raw bytes into
    lara's app container. **Important:** the destination must be under the app's
    `Documents/` or tmp, otherwise the bridge treats it as a VFS overwrite and fails with
-   `Cannot read target before overwrite`.
+   `Cannot read target before overwrite` (or rejects growth the same way).
 4. Host fetches each chunk with `GET /file?path=<app>/Documents/rmdump/<name>` and
    concatenates locally.
 
-The copy completed in one RC session:
-`main_0000.bin..main_0082.bin` (1 MiB chunks, last 516,096 bytes), WAL 2 chunks, SHM 1
-chunk. The extracted SQLite + WAL + SHM opened cleanly with Python `sqlite3` (`schema 4`,
-100 schema objects, 35 tables).
+The copy completed in one RC session over a series of 1 MiB chunk files. The extracted
+SQLite + WAL + SHM opened cleanly with Python `sqlite3` (schema 4, 100 schema objects,
+35 tables).
 
 ## Restrictions found in RMAdminStore
 
-Active Screen Time restrictions belong to `ZBLUEPRINT` PK 3:
+Active Screen Time restrictions belong to the primary `ZBLUEPRINT` row:
 
-- `ZIDENTIFIER`: `digital_health_restrictions.18610590672`
+- `ZIDENTIFIER`: `digital_health_restrictions.<family-dsid>`
 - `ZTYPE`: `restrictions`
 - `ZENABLED`: 1
 - `ZLIMITENABLED`: 1
 - `ZORGANIZATION`: 2
-- assigned to user DSID `18610590672` via `Z_3USERS` (`Z_17USERS=1`)
+- assigned to the family user/DSID via `Z_3USERS` (`Z_17USERS=1`)
 
 Decoded `ZBLUEPRINTCONFIGURATION` rows for that blueprint:
 
@@ -194,25 +181,25 @@ Decoded `ZBLUEPRINTCONFIGURATION` rows for that blueprint:
 | 1 | `com.apple.configuration.system.web.contentfilter.basic` | `restrictWeb: true`, `useContentFilter: true` |
 | 4 | `com.apple.configuration.system.music` | `{}` |
 
-Other blueprints:
+Other blueprints (family suffix genericized as `<family-dsid>`):
 
-- **PK 4** `bedtime_activation_family_18610590672` (type `downtime`, enabled):
+- **PK 4** `bedtime_activation_family_<family-dsid>` (type `downtime`, enabled):
   - `policy.category` PK 2: `Mode: "Ask"`, all categories `DH1001`–`DH1013`
     (`CategoriesVersion2` includes `DH1011`–`DH1013`)
   - active `ZBLUEPRINTSCHEDULE` PK 1
-- **PK 2** `always_allow_activation_family_18610590672` (type `always-allowed-apps`, enabled):
+- **PK 2** `always_allow_activation_family_<family-dsid>` (type `always-allowed-apps`,
+  enabled):
   - `policy.application` PK 9: `Mode: "Override"`, `ExemptApps: []`,
     `Apps: ["com.apple.mobilephone", "com.apple.MobileSMS", "com.apple.facetime", "com.apple.Maps"]`
-- **PK 1** `managed_user_activation_18610590672` (type `managed-user`, **ZENABLED=0**):
+- **PK 1** `managed_user_activation_<family-dsid>` (type `managed-user`, **ZENABLED=0**):
   - `system.dateandtime`: `forceAutomaticDateAndTime: true`
   - `policy.icloud.account`: `Mode: "Disallowed"`
-- **Temporary usage overrides**: blueprint PK 3436–3448, all `one_more_minute_*`
-  (`usage-limit-override`), each with one `policy.website` (m.youtube.com for PK 3436) or
-  one `policy.category` payload.
+- **Temporary usage overrides**: multiple `one_more_minute_*` (`usage-limit-override`)
+  blueprints, each with one `policy.website` or one `policy.category` payload.
 
 Non-DDM fields in the store:
 
-`ZCOREORGANIZATIONSETTINGS` PK 2 (`ZUNIQUEIDENTIFIER = famset:18610590672`):
+`ZCOREORGANIZATIONSETTINGS` PK 2 (`ZUNIQUEIDENTIFIER = famset:<family-dsid>`):
 
 - `ZISMANAGED=1`, `ZALLLIMITSENABLED=1`, `ZISAPPANDWEBSITEACTIVITYENABLED1=1`
 - `ZCOMMUNICATIONWHILELIMITEDPOLICY=3`, `ZCONTACTMANAGEMENTSTATE=2`
@@ -225,39 +212,44 @@ Non-DDM fields in the store:
 
 `ZSCREENTIMESETTINGS` PK 1: `ZSCREENTIMEENABLED=1`, `ZCLOUDSYNCENABLED=1`.
 
-`ZUSERDEVICESTATE`: management and Screen Time enabled for the managed user on this device
-(`Z_PK=1`, `ZUSER=1`, `ZDEVICE=6` where `ZCOREDEVICE.ZIDENTIFIER =
-00008110-001835910CF2601E`, name `fbi van`).
+`ZUSERDEVICESTATE` records that management and Screen Time are enabled for the managed user
+on the reference device. Device identifiers/names from that row are intentionally not
+recorded here.
 
 ### Target keys and payload details
 
 Only one row contains each target key:
 
-- `allowAppRemoval` → `ZBLUEPRINTCONFIGURATION.Z_PK=3`, payload length 314 bytes,
-  binary plist (`bplist00`). Key string at offset 164 (`0xa4`); its boolean `false`
-  object is at offset 211 (`0xd3`, `0x08`); `forceITunesStorePasswordEntry`'s `true`
-  boolean is the adjacent byte at offset 212 (`0xd4`, `0x09`). Flip `0xd3` to `0x09`.
-- `allowAccountModification` → `ZBLUEPRINTCONFIGURATION.Z_PK=284`, payload length 271 bytes,
-  binary plist. Key string at offset 160 (`0xa0`); its `false` boolean is at offset 184
-  (`0xb8`, immediately before the `ServerHash` string object); flip `0xb8` to `0x09`.
+- `allowAppRemoval` -> `ZBLUEPRINTCONFIGURATION.Z_PK=3`, payload length 314 bytes,
+  binary plist (`bplist00`). Key string at offset 164 (`0xa4`); its boolean `false` object
+  is at offset 211 (`0xd3`, `0x08`); `forceITunesStorePasswordEntry`'s `true` boolean is the
+  adjacent byte at offset 212 (`0xd4`, `0x09`). Flip `0xd3` to `0x09` (historical raw-byte
+  research only; use the API/editor bridge instead).
+- `allowAccountModification` -> `ZBLUEPRINTCONFIGURATION.Z_PK=284`, payload length 271
+  bytes, binary plist. Key string at offset 160 (`0xa0`); its `false` boolean is at offset
+  184 (`0xb8`, immediately before the `ServerHash` string object); flip `0xb8` to `0x09`.
+- `ServerHash` in both payloads is the **SHA-1 hex digest of the XML plist of the `Payload`
+  dictionary**. If the payload is edited, this hash can be recomputed to stay internally
+  consistent (the current bridge does this for supported payload types; see HANDOFF for
+  canonicalization limits).
 
-`ServerHash` in both payloads is the **SHA-1 hex digest of the XML plist of the `Payload`
-dictionary** (verified for both rows; e.g. PK 3
-`eef0f53a4a94616af5dedf8c7c84db3c6a61c255`, PK 284
-`9e2c39409ed3eaee7a3cf4238e042ae5372ee473`). If the payload is edited, this hash can be
-recomputed to stay internally consistent.
-
-No files were modified during this investigation.
+These raw-byte offsets are documented only to explain the original read-only research; the
+current in-app editor and `screentime.h` bridge operate through Core Data objects and
+backups/rollback, not direct SQLite or byte edits.
 
 ## Using Settings/Screen Time APIs instead of raw DB edits
 
-Current findings:
+The original investigation recommended calling the ScreenTime/Settings persistence APIs
+rather than editing SQLite. That API route is now implemented in the experimental Screen
+Time bridge (`lara/kexploit/screentime.{h,m}` and the in-app editor); see
+[`HANDOFF_SCREENTIME_API.md`](HANDOFF_SCREENTIME_API.md) for the current implementation,
+guarantees, and what remains unverified. The findings below remain useful background:
 
-- `ScreenTimeAgent` (pid 253), `ScreenTimeSettingsAgent` (260), `ManagedSettingsAgent`
-  (83), `ManagedSettingsSubscriber` (637), `PasscodeSettingsSubscriber` (628),
-  `ManagedAppsSubscriber` (629), `FamilyControlsAgent` (343), `profiled` (180),
-  `manageddeviced` (170), `appmanagedfeaturesd` (382) are running and all currently share
-  lara's shared-cache layout (slide delta 0).
+- `ScreenTimeAgent` (`ScreenTimeAgent`, `ScreenTimeSettingsAgent`,
+  `ManagedSettingsAgent`, `ManagedSettingsSubscriber`, `PasscodeSettingsSubscriber`,
+  `ManagedAppsSubscriber`, `FamilyControlsAgent`, `profiled`, `manageddeviced`,
+  `appmanagedfeaturesd`) were observed running and sharing lara's shared-cache layout
+  (slide delta 0).
 - `ATRANSACTION`/`ATRANSACTIONSTRING` show history authors including
   `com.apple.ScreenTimeAgent`, `ScreenTimeAgent`, `com.apple.Preferences`, `Preferences`,
   and `STPersistLocalAppsOperation`, confirming ScreenTimeCore/CoreData is the normal
@@ -269,35 +261,23 @@ Current findings:
   `RMConfigurationSubscriberClient`, `RMConfigurationSubscriberDescription`.
   `STPersistenceController`/`STBlueprint*` and `ManagedSettingsStore` are not loaded in
   `remotemanagementd`.
-- The RemoteManagement API surface is therefore callable from lara via target
-  `objc_msgSend` helpers. The ScreenTime/Settings persistence API (`STPersistenceController`,
+- The RemoteManagement API surface is callable from lara via target `objc_msgSend`
+  helpers. The ScreenTime/Settings persistence API (`STPersistenceController`,
   `STBlueprint`, `STBlueprintConfiguration`) lives in `ScreenTimeAgent` (ScreenTimeCore);
   `ManagedSettings` APIs live in `ManagedSettingsAgent`.
 
-Attempting to attach RC to `ScreenTimeAgent` with the normal synthetic-worker path failed:
+Attempting to attach RC to `ScreenTimeAgent` with the normal synthetic-worker path failed
+because its threads are idle (likely blocked in `mach_msg`): the injected guard AST does not
+fire before the wait times out. This is the same wake problem seen with
+`RemoteManagementAgent`. The current bridge uses original-thread/wake handling and
+target-side `NSInvocation`/Core Data calls as documented in the handoff; the old raw-byte
+or direct SQLite fallback is superseded (and risky).
 
-```
-[usbdebug] rcinit ScreenTimeAgent: attempt 1
-(rc.term) shared-cache slide delta=0 target_mmap=0x244c52d8c
-(rc.term) failed to receive first guard exception
-```
+## Research artifacts
 
-Its threads are idle (likely blocked in `mach_msg`), so the injected guard AST does not fire
-before the wait times out. This is the same wake problem seen with `RemoteManagementAgent`.
-The next step for the API approach is to attach RC to `ScreenTimeAgent` /
-`ManagedSettingsAgent` with original-thread mode + a wake (signal or service
-notification), then introspect the exact class/selector methods and call the same
-CoreData/ManagedSettings methods Settings uses. If that works, it should be preferable to
-raw SQLite edits because it produces proper CoreData transactions/persistent history and
-notifies the policy daemons.
-
-## Read-only research scripts / artifacts
-
-Temporary scripts from this session (host only, not part of the app):
-
-- `/tmp/opencode/rm_dump_full.js` — spawn + original-thread RC + chunked DB copy
-- `/tmp/opencode/rm_read_origthread.js` — first successful original-thread init
-- `/tmp/opencode/rmd_api_probe.js` — class/loaded-image probe in `remotemanagementd`
-- `/tmp/opencode/rmdb/` — host copy of the three SQLite files
-- `/tmp/opencode/lara_bin_extract/` — extracted lara Mach-O used to resolve
-  `_g_rc_disable_synthetic_next` (`llvm-nm` offset)
+Temporary host-only research scripts/artifact copies from the original investigation
+(spawn + original-thread RC + chunked DB copy; first original-thread init; class/loaded-image
+probe; host SQLite copy; extracted lara Mach-O for symbol lookup) were not committed and are
+not required to use the current bridge. Any new device research should live in temporary
+local notes rather than the repository and should avoid recording device identifiers,
+family account IDs, tailnet addresses, or host paths.

@@ -40,7 +40,7 @@ the old code assumed the first message was the original return fault.
   with port 0, clears guard state, restores `task_exc_guard`, then destroys the port.
 - `rc_term_task_still_alive()` (walk `procbypid(pid)` → `proc_task`) gates every target
   task/thread write, preventing `proc_task` UAF writes if the target respawned/died.
-- No direct `thread_ro` writes are performed.
+- No direct `thread_ro` writes are made.
 
 ## 3. vm_map 64-bit tagged pointer / VM_OBJECT_NULL auto-fault
 
