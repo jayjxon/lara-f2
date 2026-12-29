@@ -388,7 +388,7 @@ final class UIAutomationSessionManager: ObservableObject {
             if CFGetTypeID(n) == CFBooleanGetTypeID() {
                 return n.boolValue
             }
-            return n.boolValue != 0
+            return n.boolValue
         }
         if let b = value as? Bool { return b }
         return nil
