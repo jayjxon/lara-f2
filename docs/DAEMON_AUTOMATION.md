@@ -305,8 +305,10 @@ preference write while the fallback is active.
   `screenPower.error` explains the pending release) and is retried on foreground/
   readiness or next launch. A clean background teardown ends the session and
   attempts restore synchronously before the SpringBoard session is destroyed.
-  A force-kill/crash leaves the marker on disk and next launch/foreground
-  recovery releases SpringBoard's override when possible.
+  A force-kill/crash leaves the marker on disk; next launch/foreground recovery
+  releases SpringBoard's override when a live SpringBoard RemoteCall session is
+  available (restore never auto-initializes RemoteCall while holding session
+  locks), otherwise the marker stays pending until a session exists.
 - **Idle timer:** `UIApplication.shared.isIdleTimerDisabled` updates go through
   a lock-protected generation counter; only the latest generation applies on
   the main thread (immediate if already on main, async dispatch otherwise), so
@@ -378,8 +380,11 @@ Read-only / state (sessions noted per method):
   (bool), `locked` (bool); at least one is required. `requireAll` defaults true;
   `timeoutMs` 100...30000 default 10000; `pollMs` 50...2000 default 200.
   Returns `{matched, timedOut, elapsedMs, requireAll, conditions, state,
-  provider, lastError?}`. Each poll refreshes the session lease and stops with
-  `-32003` if the lease is ended mid-wait.
+  provider, lastError?}`. The accepted wait refreshes the lease once at start;
+  each poll checks session validity without taking the transition lock (so
+  background teardown can drain the in-flight wait) and stops with `-32003` if
+  the session is ended/expired mid-wait. Keep `timeoutMs` below the remaining
+  lease if you need the wait to complete under a short TTL.
 - `app.list {filter?, includeSystem?, limit?, sessionId}` — **requires session**;
   lists installed apps via SpringBoard `LSApplicationWorkspace/allApplications`.
   `filter` is a case-insensitive substring on bundle id/display name; `limit`

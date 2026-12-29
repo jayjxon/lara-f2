@@ -56,7 +56,8 @@ BOOL lara_automation_swipe(double x1, double y1, double x2, double y2, double du
 BOOL lara_automation_press_home(void);
 
 /// Press a hardware/consumer button by name: home, lock (or power),
-/// volumeUp, volumeDown, mute, siri. `holdSeconds` is clamped to 0.01...5.0.
+/// volumeUp, volumeDown, mute, siri. Non-positive/NaN holdSeconds defaults to
+/// 0.05s; other values are clamped to 0.01...5.0.
 BOOL lara_automation_press_button(const char * _Nullable name, double holdSeconds);
 
 /// Press an arbitrary HID key/usage with optional modifier usages.

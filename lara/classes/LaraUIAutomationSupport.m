@@ -8,6 +8,7 @@
 
 #import "LaraUIAutomationSupport.h"
 #import "cyanide_status/CYRemoteCompat.h"
+#import "cyanide_status/CYRemoteCompatBridge.h"
 #import <Foundation/Foundation.h>
 #import <notify.h>
 #import <string.h>

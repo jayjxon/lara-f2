@@ -2303,7 +2303,7 @@ private let usbRPCMethodSpecs: [USBRPCMethodSpec] = [
     USBRPCMethodSpec("ui.session.status"),
     USBRPCMethodSpec("ui.state", ui: true, session: true, params: ["sessionId"]),
     USBRPCMethodSpec("ui.wake", mutating: true, ui: true, session: true,
-                     params: ["onlyIfNeeded", "sessionId"]),
+                     params: ["onlyIfNeeded", "overlay", "sessionId"]),
     USBRPCMethodSpec("ui.tap", mutating: true, ui: true, session: true,
                      params: ["x", "y", "overlay", "sessionId"]),
     USBRPCMethodSpec("ui.doubleTap", mutating: true, ui: true, session: true,
@@ -3559,9 +3559,17 @@ extension USBDebugServer {
                         return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
                                               message: "Unknown modifier '\(item)' (use cmd/shift/alt/ctrl)")
                     }
+                    let canonical: String
+                    switch u {
+                    case 0xE3: canonical = "cmd"
+                    case 0xE1: canonical = "shift"
+                    case 0xE2: canonical = "alt"
+                    case 0xE0: canonical = "ctrl"
+                    default: canonical = norm
+                    }
                     if !modifierUsages.contains(u) {
                         modifierUsages.append(u)
-                        modifierNames.append(norm)
+                        modifierNames.append(canonical)
                     }
                 }
             }
@@ -3705,7 +3713,8 @@ extension USBDebugServer {
                 let directText: String? = isTextResult ? (clipText as String? ?? "") : nil
                 let directError = lara_automation_last_error()
                 let appInBackground = UIApplication.shared.applicationState != .active
-                let shouldTryFallback = !isTextResult || ((directText?.isEmpty ?? true) && appInBackground)
+                let shouldTryFallback = readResult.rawValue == 0 ||
+                    (isTextResult && (directText?.isEmpty ?? true) && appInBackground)
                 if shouldTryFallback {
                     switch self.springBoardGetClipboard(maxBytes: maxClipboardBytes) {
                     case .success(.text(let text)):
@@ -6155,19 +6164,14 @@ extension USBDebugServer {
     /// the old override died with the old process and is treated as released.
     func springBoardReleaseIdleTimer(expectedPid: Int32)
         -> (released: Bool, pidChanged: Bool, message: String?) {
-        if rcSession(process: USBDebugTarget.springBoard) != nil {
-            return withRCOperationLock { springBoardReleaseIdleTimerLocked(expectedPid: expectedPid) }
+        // Never auto-initialize RemoteCall from the restore path: restore runs
+        // during session invalidation/teardown while holding transitionLock,
+        // and a main-thread init wait there could deadlock. If no session is
+        // live, the persisted fallback marker stays for a later release.
+        guard rcSession(process: USBDebugTarget.springBoard) != nil else {
+            return (false, false, "no live SpringBoard RemoteCall session")
         }
-        guard !Thread.isMainThread else {
-            return (false, false, "SpringBoard release requires a background thread")
-        }
-        switch ensureSpringBoardAutomationSession(allowAutoInit: true,
-                                                   allowBackground: true) {
-        case .failure(let err):
-            return (false, false, err.message)
-        case .success:
-            return withRCOperationLock { springBoardReleaseIdleTimerLocked(expectedPid: expectedPid) }
-        }
+        return withRCOperationLock { springBoardReleaseIdleTimerLocked(expectedPid: expectedPid) }
     }
 
     // MARK: Overlay target-file helper
@@ -6359,7 +6363,9 @@ extension USBDebugServer {
     }
 
     func waitForUISessionLease(sessionId: String) -> Bool {
-        UIAutomationSessionManager.shared.validateAndTouch(sessionId: sessionId)
+        // Deliberately does not take transitionLock: background teardown holds
+        // transitionLock while waiting for in-flight operations to end.
+        UIAutomationSessionManager.shared.isSessionValid(sessionId: sessionId)
     }
 
     func pollSleep(milliseconds: Int) {

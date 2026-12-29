@@ -88,7 +88,21 @@ final class LaraUIAutomationOverlay {
 
     // MARK: Public state changes
 
+    private func preensureIfNeeded(requireActive: Bool) -> Bool {
+        lock.lock()
+        let want = masterEnabled && (!requireActive || (sessionActive && sessionEnabled))
+        lock.unlock()
+        guard want else { return false }
+        return USBDebugServer.shared.ensureOverlaySpringBoardSession()
+    }
+
     func setMasterEnabled(_ enabled: Bool) {
+        if enabled {
+            lock.lock()
+            let shouldEnsure = sessionActive && sessionEnabled
+            lock.unlock()
+            if shouldEnsure { _ = USBDebugServer.shared.ensureOverlaySpringBoardSession() }
+        }
         lock.lock()
         defer { lock.unlock() }
         masterEnabled = enabled
@@ -102,6 +116,9 @@ final class LaraUIAutomationOverlay {
 
     @discardableResult
     func beginSession(enabled: Bool, geometry: AutomationOverlayGeometry?, ttlSeconds: Double) -> [String: Any] {
+        if enabled && masterEnabled {
+            _ = USBDebugServer.shared.ensureOverlaySpringBoardSession()
+        }
         lock.lock()
         defer { lock.unlock() }
         sessionActive = true
@@ -142,6 +159,7 @@ final class LaraUIAutomationOverlay {
     }
 
     func setSessionEnabled(_ enabled: Bool, geometry: AutomationOverlayGeometry?) {
+        if enabled { _ = preensureIfNeeded(requireActive: true) }
         lock.lock()
         defer { lock.unlock() }
         sessionEnabled = enabled && masterEnabled
@@ -162,6 +180,13 @@ final class LaraUIAutomationOverlay {
                     x1: Double = 0, y1: Double = 0,
                     x2: Double = 0, y2: Double = 0,
                     duration: Double? = nil) -> Bool {
+        lock.lock()
+        let wants = sessionActive && sessionEnabled && masterEnabled && captureHideDepth == 0
+        lock.unlock()
+        guard wants else { return false }
+        // Ensure the SpringBoard session outside the overlay lock so a slow
+        // init cannot block teardown/status paths that need the overlay lock.
+        guard preensureIfNeeded(requireActive: true) else { return false }
         lock.lock()
         defer { lock.unlock() }
         guard sessionActive, sessionEnabled, masterEnabled, captureHideDepth == 0 else { return false }
@@ -246,13 +271,10 @@ final class LaraUIAutomationOverlay {
     }
 
     private func ensureWindowLocked(geometry: AutomationOverlayGeometry) -> Bool {
-        guard USBDebugServer.shared.ensureOverlaySpringBoardSession() else {
-            lastError = "SpringBoard RemoteCall session unavailable for overlay"
-            return false
-        }
+        // Callers pre-ensure the SpringBoard session outside the overlay lock.
         let pid = Int32(ch_remote_get_session()?.pid ?? 0)
         guard pid > 0 else {
-            lastError = "SpringBoard pid unavailable"
+            lastError = "SpringBoard RemoteCall session unavailable for overlay"
             return false
         }
         if pid != remotePid {

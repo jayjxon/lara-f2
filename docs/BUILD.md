@@ -43,7 +43,8 @@ CI uploads `build/lara.ipa` and `build/xcodebuild.log` as the PR artifact `lara-
 `com.apple.private.hid.client.event-dispatch` plus the other private entitlements lara relies
 on; without applying it, the direct HID provider reports `entitled:false`, but the UI RPC
 still works via the SpringBoard RemoteCall fallback (auto-created after Exploit + Initialize
-System; results report `provider:"springboard_rc"` and screenshot
+System when **Allow Dangerous Writes** is enabled; concurrent callers coalesce onto one
+init; results report `provider:"springboard_rc"` and screenshot
 `strategy:"springboard_rc_screenshot"`).
 
 ### B. `scripts/ipabuild.sh` (upstream unsigned flow, for iLoader/external signing)
@@ -124,14 +125,22 @@ xcrun devicectl device process launch --device "$UDID" "$BUNDLE"
   `ui.capabilities` / `/v1/status.uiAutomation` as `entitlementChecked:true`,
   `entitled:false`, `authorized:false`, `available:false`, `keyboardAvailable:false` (or
   `entitlementChecked:false` if the check itself fails). The UI RPC is still usable:
-  touch/keyboard/button (`ui.tap`, `ui.longPress`, `ui.swipe`, `ui.typeText`, `ui.pressHome`,
-  `ui.pressButton`), clipboard, screenshots, app launch/URL and the session idle-timer
-  keep-awake automatically fall back to a SpringBoard RemoteCall session, initialized on
-  demand while the exploit is ready (including from background daemon mode). Fallback results
-  include `provider:"springboard_rc"`; `ui.capabilities.springBoardFallback` reports readiness.
-  The fallback runs synthetic RemoteCall code inside SpringBoard (its private HID/screen-capture
+  touch/keyboard/keys/buttons (`ui.tap`, `ui.doubleTap`, `ui.longPress`, `ui.swipe`,
+  `ui.typeText`, `ui.pressHome`, `ui.pressKey`, `ui.pressButton`), state/wake/waits
+  (`ui.state`, `ui.wake`, `ui.waitFor`, `app.waitForForeground`), clipboard, screenshots,
+  app launch/URL/list/terminate and the session idle-timer keep-awake automatically fall back
+  to a SpringBoard RemoteCall session, initialized on demand while the exploit is ready
+  (background init additionally requires a healthy daemon keepalive). Fallback auto-init
+  requires **Allow Dangerous Writes**; an existing SpringBoard session can still be used
+  without it. Fallback results include `provider:"springboard_rc"`; the overlay/top bar also
+  uses the SpringBoard session and is enabled by default via **Show UI Automation Overlay**.
+  `ui.capabilities.springBoardFallback` reports `available`, `sessionActive`,
+  `autoInitReady`, `requiresDangerousWrites`, sanitized `lastError` and coverage. The fallback
+  runs synthetic RemoteCall code inside SpringBoard (its private HID/screen-capture
   entitlements); treat it as experimental and stop lara/session cleanly to avoid orphaning a
-  SpringBoard worker on force-kill.
+  SpringBoard worker on force-kill. Screenshot fallback copies PNG bytes directly from
+  SpringBoard memory (no temp file) and runs through the native sRGB/orientation/caps
+  pipeline; gesture cleanup and lifecycle cancellation are built in.
 * An ldid-signed build carrying the entitlement uses the direct provider and reports
   `entitled:true`, `authorized:true` with local-preconditions-only availability; actual IOHID
   dispatch acceptance remains unverified (`dispatchVerified:false`) and must be tested
@@ -193,7 +202,7 @@ pass `-daemon` explicitly when you want daemon behavior during a test.
   294,912 B) are copied into the app bundle and patched in memory per load using the signed
   profile `ane_template` and `ane_hwx_cpu_subtype`.
 * `en.lproj`, `zh-Hans.lproj`, `zh-Hant.lproj` contain `Localizable.strings` (English,
-  Simplified Chinese, Traditional Chinese; about 929 entries each). English remains the
+  Simplified Chinese, Traditional Chinese; about 931 entries each). English remains the
   default. Settings → Language can override the app language (stored in `AppleLanguages`;
   restart lara to apply; removing the override restores system default). The newest
   experimental Screen Time/daemon debug screens are not fully localized and fall back to

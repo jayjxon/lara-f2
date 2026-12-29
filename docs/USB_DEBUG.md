@@ -17,7 +17,9 @@ mutation gates.
 | `lara/classes/USBDebugWake.m` | JavaScriptCore execution-time watchdog (`JSContextGroupSetExecutionTimeLimit` wrapper) plus XPC wake/notify and safe `vm_read`/`vm_write` helpers |
 | `lara/classes/LaraDaemon.swift` | Opt-in in-process daemon mode, KeepAlive ownership hold, background decision/fail-closed teardown, UI automation toggle, shared status snapshot |
 | `lara/classes/UIAutomationSession.swift` | Expiring UI session leases, serialized transitions and operation barriers, SpringBoard screen-awake preference journal/save/restore |
-| `lara/classes/LaraAutomation.{h,m}` | Experimental UI automation primitives (HID/ObjC/clipboard/app launch) with entitlement checks, verified clipboard writes, and honest dispatch status |
+| `lara/classes/LaraAutomation.{h,m}` | Experimental UI automation primitives (HID touch/key/keys/buttons/ObjC/clipboard/app launch) with entitlement checks, verified clipboard writes, and honest dispatch status |
+| `lara/classes/LaraUIAutomationSupport.{h,m}` | SpringBoard main-thread/RemoteCall helpers for UI state, foreground app, app list/terminate, clipboard, app launch/openURL |
+| `lara/classes/LaraUIAutomationOverlay.swift` | SpringBoard top-bar + action marker/HUD overlay (lara-rendered PNGs hosted by a non-interactive SpringBoard UIWindow; hidden for clean screenshots) |
 | `lara/classes/LaraScreenshot.{h,m}` | Multi-tier native screen capture (private symbols resolved via `dlsym`), runtime capability/status reporting, caps and error attempts |
 | `lara/classes/laramgr.swift` | Lifecycle state snapshots/locks, generation-guarded RemoteCall init/teardown, background teardown serialized with debug-bridge RC operations |
 | `lara/views/app/settings/USBDebugSettingsView.swift` | Settings UI: bridge enable, port, LAN toggle, dangerous writes, daemon/UI session controls, token display/copy/regenerate |
@@ -62,13 +64,18 @@ reject the private entitlements in `Config/lara.entitlements`. Without
 `com.apple.private.hid.client.event-dispatch`, `ui.capabilities` reports
 `entitlementChecked:true`, `entitled:false`, `authorized:false` for lara's direct provider,
 but the UI RPC still works via the SpringBoard RemoteCall fallback: touch (`ui.tap`,
-`ui.longPress`, `ui.swipe`), keyboard (`ui.typeText`, `ui.pressHome`, `ui.pressButton`),
-clipboard read/write, screenshot capture, app launch/openURL and the session idle-timer
-keep-awake fall back to SpringBoard APIs (auto-initialized after Exploit + Initialize
-System). Results include `provider:"springboard_rc"`; `ui.screenshot` uses
+`ui.doubleTap`, `ui.longPress`, `ui.swipe`), keyboard/keys/buttons (`ui.typeText`,
+`ui.pressHome`, `ui.pressKey`, `ui.pressButton`), state/wake/waits (`ui.state`, `ui.wake`,
+`ui.waitFor`, `app.waitForForeground`), clipboard read/write, screenshot capture, app
+launch/openURL/list/terminate and the session idle-timer keep-awake fall back to SpringBoard
+APIs. Results include `provider:"springboard_rc"`; `ui.screenshot` uses
 `strategy:"springboard_rc_screenshot"`. `ui.capabilities.springBoardFallback` reports
-readiness. Even in an entitled build, actual HID dispatch acceptance cannot be verified
-(see the HID and fallback sections in [`DAEMON_AUTOMATION.md`](DAEMON_AUTOMATION.md)).
+session/auto-init readiness, requires **Allow Dangerous Writes** for auto-init (an existing
+SpringBoard session can still be used), and requires a healthy daemon keepalive for
+background init. The automation overlay/top bar (default on; **Show UI Automation Overlay**)
+also uses the SpringBoard session; screenshots exclude it unless `includeOverlay:true`.
+Even in an entitled build, actual HID dispatch acceptance cannot be verified (see the HID and
+fallback sections in [`DAEMON_AUTOMATION.md`](DAEMON_AUTOMATION.md)).
 
 ## DANGER model (dangerous writes gate)
 
@@ -90,8 +97,10 @@ operation that executed. Sensitive reads (`disabled.plist`, `EffectiveUserSettin
 `CloudConfigurationDetails`) also return an `X-Lara-Danger` warning header.
 
 `POST /v1/rpc` is not part of the HTTP mutation flow; it has its own gates
-(`Allow Dangerous Writes` for `daemon.enable`/`daemon.disable`, `Allow UI Automation RPC` plus
-an active UI session for `ui.*`/`app.*`). See [`DAEMON_AUTOMATION.md`](DAEMON_AUTOMATION.md).
+(`Allow Dangerous Writes` for `daemon.enable`/`daemon.disable` and for SpringBoard RemoteCall
+auto-init / session idle-timer fallback, `Allow UI Automation RPC` plus an active UI session
+for `ui.*`/`app.*`). `X-Lara-Danger` is attached to regular HTTP endpoint responses, not
+JSON-RPC responses. See [`DAEMON_AUTOMATION.md`](DAEMON_AUTOMATION.md).
 
 ## Use
 
