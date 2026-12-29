@@ -28,10 +28,10 @@ uint64_t ch_r_sel(const char *name);
 uint64_t ch_r_msg2_main(uint64_t obj, const char *selName,
                         uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t ch_r_msg2_main_raw(uint64_t obj, const char *selName,
-                            const void *a0, size_t a0Size,
-                            const void *a1, size_t a1Size,
-                            const void *a2, size_t a2Size,
-                            const void *a3, size_t a3Size);
+                            const void * _Nullable a0, size_t a0Size,
+                            const void * _Nullable a1, size_t a1Size,
+                            const void * _Nullable a2, size_t a2Size,
+                            const void * _Nullable a3, size_t a3Size);
 bool ch_r_responds(uint64_t obj, const char *selName);
 uint64_t ch_r_nsstr_retained(const char *s);
 void ch_r_release(uint64_t obj);

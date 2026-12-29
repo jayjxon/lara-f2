@@ -2579,7 +2579,7 @@ extension USBDebugServer {
         }
     }
 
-    private enum RPCParamResult<T> {
+    enum RPCParamResult<T> {
         case success(T)
         case failure(String)
     }
@@ -5486,9 +5486,11 @@ extension USBDebugServer {
     }
 
     private func sbResponds(_ proc: RemoteCall, _ obj: UInt64, _ selector: String) -> Bool {
-        guard obj != 0, let sel = sbSelector(proc, selector),
-              let respSel = sbSelector(proc, "respondsToSelector:"),
-              let fn = sbSymbol(proc, "objc_msgSend") else { return false }
+        guard obj != 0 else { return false }
+        let sel = sbSelector(proc, selector)
+        let respSel = sbSelector(proc, "respondsToSelector:")
+        let fn = sbSymbol(proc, "objc_msgSend")
+        guard sel != 0, respSel != 0, fn != 0 else { return false }
         return rcCallPointer(proc, fn, [obj, respSel, sel]) != 0
     }
 
@@ -6077,7 +6079,7 @@ extension USBDebugServer {
         case .success(let d): rawData = d
         }
         var encodeError: NSError?
-        guard let encoded = lara_screenshot_encode_captured_data(rawData as NSData,
+        guard let encoded = lara_screenshot_encode_captured_data(rawData,
                                                                 format, quality, maxWidth,
                                                                 orientation,
                                                                 "springboard_rc_screenshot",

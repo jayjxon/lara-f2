@@ -250,7 +250,7 @@ final class LaraUIAutomationOverlay {
             lastError = "SpringBoard RemoteCall session unavailable for overlay"
             return false
         }
-        let pid = Int32(remote_call_current_pid())
+        let pid = Int32(ch_remote_get_session()?.pid ?? 0)
         guard pid > 0 else {
             lastError = "SpringBoard pid unavailable"
             return false

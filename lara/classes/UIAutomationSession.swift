@@ -1121,10 +1121,18 @@ final class UIAutomationSessionManager: ObservableObject {
         }
         var changes: [String: Any?] = [:]
         if !matches(dict[Self.idleSleepKey], saved.hadIdle, saved.originalIdle) {
-            changes[Self.idleSleepKey] = saved.hadIdle ? saved.originalIdle : nil
+            if saved.hadIdle, let value = saved.originalIdle {
+                changes[Self.idleSleepKey] = value
+            } else {
+                changes.updateValue(nil, forKey: Self.idleSleepKey)
+            }
         }
         if !matches(dict[Self.autoDimKey], saved.hadAutoDim, saved.originalAutoDim) {
-            changes[Self.autoDimKey] = saved.hadAutoDim ? saved.originalAutoDim : nil
+            if saved.hadAutoDim, let value = saved.originalAutoDim {
+                changes[Self.autoDimKey] = value
+            } else {
+                changes.updateValue(nil, forKey: Self.autoDimKey)
+            }
         }
         if changes.isEmpty { return (true, nil) }
         let result = PreferenceStore.shared.write(
