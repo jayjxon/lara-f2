@@ -951,6 +951,42 @@ BOOL lara_automation_press_home(void) {
     }
 }
 
+BOOL lara_automation_press_button(const char * _Nullable name, double holdSeconds) {
+    if (!name) { return NO; }
+    uint32_t usage = 0;
+    if (strcmp(name, "home") == 0) { usage = LARA_HID_CONSUMER_HOME; }
+    else if (strcmp(name, "lock") == 0 || strcmp(name, "power") == 0) { usage = 0x30u; }
+    else if (strcmp(name, "volumeUp") == 0) { usage = 0xE9u; }
+    else if (strcmp(name, "volumeDown") == 0) { usage = 0xEAu; }
+    else if (strcmp(name, "mute") == 0) { usage = 0xE2u; }
+    else if (strcmp(name, "siri") == 0) { usage = 0xCFu; }
+    else { return NO; }
+    if (!isfinite(holdSeconds) || holdSeconds <= 0.0) { holdSeconds = 0.05; }
+    if (holdSeconds < 0.01) { holdSeconds = 0.01; }
+    if (holdSeconds > 5.0) { holdSeconds = 5.0; }
+    @autoreleasepool {
+        lara_automation_init_once();
+        if (!lara_automation_prepare_hid(NO, YES)) {
+            lara_automation_set_diag(@"pressButton", @"HID keyboard preconditions unavailable (entitlement, symbols, or client)");
+            return NO;
+        }
+        @synchronized(gGestureLock) {
+            if (!lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, usage, YES)) {
+                lara_automation_set_diag(@"pressButton", @"failed to construct or dispatch button down");
+                return NO;
+            }
+            lara_automation_sleep_us((uint64_t)(holdSeconds * 1000000.0));
+            if (!lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, usage, NO)) {
+                (void)lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, usage, NO);
+                lara_automation_set_diag(@"pressButton", @"failed to construct or dispatch button up");
+                return NO;
+            }
+            lara_automation_set_diag(@"pressButton", nil);
+            return YES;
+        }
+    }
+}
+
 // ---- Clipboard ----------------------------------------------------------
 
 static BOOL lara_clipboard_lock(void) {

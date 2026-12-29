@@ -55,6 +55,10 @@ BOOL lara_automation_long_press(double x, double y, double duration);
 BOOL lara_automation_swipe(double x1, double y1, double x2, double y2, double duration);
 BOOL lara_automation_press_home(void);
 
+/// Press a hardware/consumer button by name: home, lock (or power),
+/// volumeUp, volumeDown, mute, siri. `holdSeconds` is clamped to 0.01...5.0.
+BOOL lara_automation_press_button(const char * _Nullable name, double holdSeconds);
+
 /// Paste text via a verified general-pasteboard write followed by HID Cmd+V.
 /// Rejects NULL/invalid/empty text, verifies the write via changeCount and
 /// read-back before dispatching Cmd+V, and restores the previous clipboard

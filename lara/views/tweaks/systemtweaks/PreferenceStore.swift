@@ -422,8 +422,9 @@ final class PreferenceStore {
                     allowVFSFallback = (data.count == originalData.count)
                 } else if data.count == originalData.count {
                     allowVFSFallback = true
-                } else if data.count < originalData.count,
-                          let fitted = fitBinaryPlist(dict, to: originalData.count) {
+                } else if let fitted = fitBinaryPlist(dict, to: originalData.count) {
+                    // fitBinaryPlist can shrink/grow the laraPrefsPadding value,
+                    // including when new keys make the plist temporarily larger.
                     data = fitted
                     allowVFSFallback = true
                 } else if data.count > originalData.count {

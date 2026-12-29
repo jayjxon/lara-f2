@@ -93,6 +93,7 @@ final class UIAutomationSessionManager: ObservableObject {
     private var timer: DispatchSourceTimer?
     private var prefsApplied = false
     private var prefsError: String?
+    private var idleTimerFallback = false
     private var cancellables = Set<AnyCancellable>()
 
     private init() {
@@ -800,6 +801,17 @@ final class UIAutomationSessionManager: ObservableObject {
                 if result.ok {
                     prefsApplied = true
                     prefsError = nil
+                    idleTimerFallback = false
+                } else if USBDebugServer.shared.springBoardEnsureIdleTimerDisabled(true) {
+                    // The VFS overwrite cannot grow a no-padding SpringBoard
+                    // plist when the build signed by iLoader lacks write access.
+                    // Keep the screen awake via SpringBoard's UIApplication
+                    // idle-timer override instead; no preference bytes changed.
+                    idleTimerFallback = true
+                    prefsApplied = true
+                    prefsError = nil
+                    clearSavedDefaultsLocked()
+                    clearJournalLocked()
                 } else {
                     prefsApplied = false
                     prefsError = "screen-awake preference write failed: \(result.message)"
@@ -812,6 +824,15 @@ final class UIAutomationSessionManager: ObservableObject {
     private func restoreScreenPowerLocked() {
         var restored = false
         prefsQueue.sync {
+            if idleTimerFallback {
+                idleTimerFallback = false
+                prefsApplied = false
+                prefsError = nil
+                clearSavedDefaultsLocked()
+                clearJournalLocked()
+                restored = true
+                return
+            }
             guard let saved = loadSavedScreenPowerLocked() else {
                 prefsApplied = false
                 prefsError = nil
@@ -849,6 +870,7 @@ final class UIAutomationSessionManager: ObservableObject {
         }
         if restored || !hasSavedScreenPowerLocked() {
             setIdleTimerDisabled(false)
+            _ = USBDebugServer.shared.springBoardSetIdleTimerDisabled(false)
         } else {
             setIdleTimerDisabled(true)
         }

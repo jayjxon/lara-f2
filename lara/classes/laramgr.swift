@@ -1443,10 +1443,12 @@ final class laramgr: ObservableObject {
     }
     
     #if !DISABLE_REMOTECALL
-    func rcinit(process: String, migbypass: Bool = false, completion: ((Bool) -> Void)? = nil) {
+    func rcinit(process: String, migbypass: Bool = false, allowBackground: Bool = false,
+                completion: ((Bool) -> Void)? = nil) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
-                self?.rcinit(process: process, migbypass: migbypass, completion: completion)
+                self?.rcinit(process: process, migbypass: migbypass,
+                             allowBackground: allowBackground, completion: completion)
             }
             return
         }
@@ -1462,7 +1464,7 @@ final class laramgr: ObservableObject {
             setRcReady(false)
         }
         guard dsready, !rcready, !lifecycleTeardownInFlight, !rcrunning,
-              !sceneTransitioning, !appInBackground else {
+              !sceneTransitioning, (!appInBackground || allowBackground) else {
             completion?(false)
             return
         }
