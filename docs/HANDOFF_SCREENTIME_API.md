@@ -291,3 +291,53 @@ init), uses the existing controller if found by writable-memory isa scan or crea
 via `DaemonFactory makeDaemon`/`start`, invokes all object-returning methods through
 target-side `NSMethodSignature`/`NSInvocation`, and destroys the RC session on return.
 This code intentionally does not depend on `USBDebugServer.swift` or any USB debug files.
+
+## Always Allowed apps + Downtime editors (2026-12-28, offline implementation)
+
+Added to `lara/views/tweaks/ScreenTimeView.swift` and `lara/kexploit/screentime.{h,m}`:
+
+- **Always Allowed Apps**: lists `BlueprintConfiguration` rows for
+  `com.apple.configuration.policy.application` (`always_allow_app_configuration_*`)
+  and edits the `Payload.Apps` array. `ExemptApps`, `Mode`, and any other payload
+  keys are preserved; bundle IDs are validated in both Swift and the bridge;
+  `ServerHash` is recomputed as SHA-1 of the sorted-key XML plist of `Payload`;
+  the payload is encoded as a binary plist; the existing `BlueprintConfiguration`
+  save path backs up the old payload to `Documents/ScreenTimeBackups`, saves via
+  `saveContext:error:`, refreshes the view context, and verifies the target bytes
+  plus every other row unchanged. The row identifier can be omitted to discover
+  the first matching row dynamically.
+- **Downtime**: reads the `Blueprint` rows dynamically and selects the
+  `bedtime_activation_*` blueprint of type `downtime` (never hardcodes a DSID).
+  It reads `Blueprint.enabled` and the `Blueprint.schedule` (`STBlueprintSchedule`)
+  `day0Start`/`day0End` ... `day6Start`/`day6End` date fields, exposing each day's
+  active flag and local hour/minute (assumption: day 0..6 = Sunday..Saturday,
+  matching the ScreenTime store's fixed weekday-index convention). It also reads
+  the `bedtime_configuration_*` policy category row's `Payload.Mode` read-only.
+  Saving backs up the full old downtime state as an XML plist in
+  `Documents/ScreenTimeBackups/downtime-*.plist`, updates `Blueprint.enabled`
+  and schedule days via `STBlueprintSchedule` `setStartTime:endTime:forDay:`
+  (clearing inactive `dayNStart`/`dayNEnd`), verifies in-memory before saving,
+  then refreshes and refetches Blueprint rows to verify the persisted state.
+  Save failure paths roll back the view context.
+
+Bridge functions declared in `screentime.h`:
+
+- `screentime_always_allowed_list(sbProc, &err)` -> array of dictionaries
+  (`identifier`, `type`, `dsid`, `apps`, `exemptApps`, `mode`, optional `error`).
+- `screentime_always_allowed_save(sbProc, identifierOrNil, apps, &err)`.
+- `screentime_downtime_get(sbProc, &err)` -> dictionary with `identifier`, `type`,
+  `dsid`, `enabled`, `schedulePresent`, `calendarIdentifier`, `days[7]`,
+  `activeDays`, representative `startHour/startMinute/endHour/endMinute`,
+  `hasScheduleTimes`, `mixedSchedule`, `policyIdentifier`, `policyMode`,
+  `policyAvailable`.
+- `screentime_downtime_save(sbProc, identifierOrNil, enabled, updateSchedule,
+  activeDays, startHour, startMinute, endHour, endMinute, &err)`.
+
+**Device-test caveat**: this work was completed offline after the phone crashed
+from an unresolved ScreenTimeAgent RemoteCall quarantine; no device probes or
+live writes were performed for these features. The schema/selector assumptions
+above were derived from the existing docs, `/tmp/opencode/st/ScreenTimeAgent`
+strings, and public iOS ScreenTimeCore headers. The first live test should be
+read-only (`screentime_downtime_get` / `screentime_always_allowed_list`) before
+saving, especially to confirm the `day0..day6` weekday mapping and the
+`setStartTime:endTime:forDay:` argument handling on iOS 27.
