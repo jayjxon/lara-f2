@@ -41,7 +41,10 @@ CI uploads `build/lara.ipa` and `build/xcodebuild.log` as the PR artifact `lara-
 `if: always()` (so failure logs are available), and uploads `build/lara.ipa` as
 `release-ipa` on non-PR runs. `Config/lara.entitlements` includes
 `com.apple.private.hid.client.event-dispatch` plus the other private entitlements lara relies
-on; without applying it, HID UI automation reports `entitled:false` and returns `-32002`.
+on; without applying it, the direct HID provider reports `entitled:false`, but the UI RPC
+still works via the SpringBoard RemoteCall fallback (auto-created after Exploit + Initialize
+System; results report `provider:"springboard_rc"` and screenshot
+`strategy:"springboard_rc_screenshot"`).
 
 ### B. `scripts/ipabuild.sh` (upstream unsigned flow, for iLoader/external signing)
 
@@ -117,18 +120,23 @@ xcrun devicectl device process launch --device "$UDID" "$BUNDLE"
   `lara/other/lara.entitlements` include `platform-application`, `no-sandbox`, TCC/security
   exceptions, and `com.apple.private.hid.client.event-dispatch`.
 * Normal Apple-ID/free-developer sideloaders and automatic provisioning profiles typically
-  strip or reject private entitlements, so HID touch/keyboard RPCs (`ui.tap`,
-  `ui.longPress`, `ui.swipe`, `ui.typeText`, `ui.pressHome`) will return `-32002` even though
-  the rest of the app/bridge works. Expected reporting:
-  `ui.capabilities` / `/v1/status.uiAutomation` show `entitlementChecked:true`,
-  `entitled:false`, `authorized:false`, `available:false`, `keyboardAvailable:false`; if the
-  entitlement check itself fails, `entitlementChecked:false`. An ldid-signed build carrying
-  the entitlement reports `entitled:true`, `authorized:true` and availability as
-  local-preconditions-only; actual IOHID dispatch acceptance remains unverified
-  (`dispatchVerified:false`) and must be tested on-device.
-* Screenshots (`ui.screenshot`), clipboard RPCs, app launch/URL, and the rest of the HTTP
-  bridge do not require the HID entitlement; screenshots still require the UI automation
-  toggle plus an active UI session.
+  strip or reject private entitlements. The direct HID provider then reports
+  `ui.capabilities` / `/v1/status.uiAutomation` as `entitlementChecked:true`,
+  `entitled:false`, `authorized:false`, `available:false`, `keyboardAvailable:false` (or
+  `entitlementChecked:false` if the check itself fails). The UI RPC is still usable:
+  touch/keyboard/button (`ui.tap`, `ui.longPress`, `ui.swipe`, `ui.typeText`, `ui.pressHome`,
+  `ui.pressButton`), clipboard, screenshots, app launch/URL and the session idle-timer
+  keep-awake automatically fall back to a SpringBoard RemoteCall session, initialized on
+  demand while the exploit is ready (including from background daemon mode). Fallback results
+  include `provider:"springboard_rc"`; `ui.capabilities.springBoardFallback` reports readiness.
+  The fallback runs synthetic RemoteCall code inside SpringBoard (its private HID/screen-capture
+  entitlements); treat it as experimental and stop lara/session cleanly to avoid orphaning a
+  SpringBoard worker on force-kill.
+* An ldid-signed build carrying the entitlement uses the direct provider and reports
+  `entitled:true`, `authorized:true` with local-preconditions-only availability; actual IOHID
+  dispatch acceptance remains unverified (`dispatchVerified:false`) and must be tested
+  on-device. Screenshots/clipboard/app launch still work without the HID entitlement; all
+  require the UI automation toggle plus an active UI session where applicable.
 * `lara/other/lara.entitlements` is an alternate copy for upstream tooling; keep it in sync
   with `Config/lara.entitlements` if you change private entitlements.
 

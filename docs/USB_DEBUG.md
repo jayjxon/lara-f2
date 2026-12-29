@@ -57,14 +57,18 @@ ldid -SConfig/lara.entitlements /tmp/lara_pkg/Payload/lara.app/lara
 (cd /tmp/lara_pkg && zip -qry /tmp/lara-usbdebug.ipa Payload)
 ```
 
-Normal Apple-ID/free-developer re-signing flows generally strip or reject the private
-entitlements in `Config/lara.entitlements`. Without
+Normal Apple-ID/free-developer re-signing flows (iLoader/SideStore) generally strip or
+reject the private entitlements in `Config/lara.entitlements`. Without
 `com.apple.private.hid.client.event-dispatch`, `ui.capabilities` reports
-`entitlementChecked:true`, `entitled:false`, `authorized:false` and HID tap/key/pressHome/
-typeText RPCs return `-32002`; screenshots, clipboard read/write over the RPC, and app
-launch/URL calls do not depend on the HID entitlement. Even in an entitled build, actual
-HID dispatch acceptance cannot be verified (see the HID section in
-[`DAEMON_AUTOMATION.md`](DAEMON_AUTOMATION.md)).
+`entitlementChecked:true`, `entitled:false`, `authorized:false` for lara's direct provider,
+but the UI RPC still works via the SpringBoard RemoteCall fallback: touch (`ui.tap`,
+`ui.longPress`, `ui.swipe`), keyboard (`ui.typeText`, `ui.pressHome`, `ui.pressButton`),
+clipboard read/write, screenshot capture, app launch/openURL and the session idle-timer
+keep-awake fall back to SpringBoard APIs (auto-initialized after Exploit + Initialize
+System). Results include `provider:"springboard_rc"`; `ui.screenshot` uses
+`strategy:"springboard_rc_screenshot"`. `ui.capabilities.springBoardFallback` reports
+readiness. Even in an entitled build, actual HID dispatch acceptance cannot be verified
+(see the HID and fallback sections in [`DAEMON_AUTOMATION.md`](DAEMON_AUTOMATION.md)).
 
 ## DANGER model (dangerous writes gate)
 
@@ -382,9 +386,10 @@ Safety/format constraints:
   `0.0.0.0` and should be left off. Treat the token as a password and regenerate it if it
   leaks (regeneration invalidates existing clients).
 * **Verification status:** the bridge/daemon/UI session/screenshot code has been built in
-  CI and partially exercised on device, but HID dispatch acceptance, screen-awake preference
-  timing/respring behavior, screenshot behavior while locked/backgrounded, and some
-  RemoteCall/private-API behaviors remain best-effort/unverified; see the device-validation
+  CI and partially exercised on device, but HID dispatch acceptance, SpringBoard fallback
+  lifecycle/orphan safety, screen-awake preference/fallback timing, screenshot behavior
+  while locked/backgrounded, and some RemoteCall/private-API behaviors remain
+  best-effort/unverified; see the device-validation
   notes in [`DAEMON_AUTOMATION.md`](DAEMON_AUTOMATION.md),
   [`RESEARCH_TOOLKIT.md`](RESEARCH_TOOLKIT.md), and
   [`HANDOFF_SCREENTIME_API.md`](HANDOFF_SCREENTIME_API.md). Private HID constants and

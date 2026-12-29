@@ -235,7 +235,14 @@ Sessions are in-memory leases, not long-lived tokens:
 
 While a session is active, lara writes SpringBoard preferences
 `SBDisableIdleSleep = true` **and** `SBDisableAutoDim = true` in the
-`com.apple.springboard` domain, leaving `SBDontDimOrLockOnAC` untouched.
+`com.apple.springboard` domain, leaving `SBDontDimOrLockOnAC` untouched. If the
+fixed-size VFS preference write cannot grow a no-padding SpringBoard plist (common
+on stripped-entitlement sideloaded builds), lara falls back to setting
+SpringBoard's own `UIApplication.sharedApplication.idleTimerDisabled = true`
+through the RemoteCall session and clears the recovery journal; the fallback is
+undone (`idleTimerDisabled = false`) on session end/expiry/foreground recovery.
+A failure of both paths is reported in `screenPower.error` and
+`screenPower.applied` stays false.
 
 - **Crash-consistent originals:** before touching SpringBoard preferences, lara
   reads the existing keys and records whether each key (idle/auto-dim) and the
@@ -285,6 +292,17 @@ While a session is active, lara writes SpringBoard preferences
 
 ## Methods
 
+All UI methods are available in the JSON-RPC method manifest. When lara's own
+HID/screen-capture/entitlement path is unavailable (for example an iLoader or
+SideStore signed build without `com.apple.private.hid.client.event-dispatch`),
+the server transparently uses a SpringBoard RemoteCall fallback (auto-created
+when the exploit is ready). Results include a `provider` field:
+`lara_hid`/`lara_automation` for the direct path and `springboard_rc` for the
+fallback; `ui.screenshot` uses `strategy:"springboard_rc_screenshot"` when the
+fallback captured it. `ui.capabilities.springBoardFallback` reports whether the
+fallback is possible (`available`, `provider`, `autoInitializesRemoteCall`,
+`requiresExploitInit`, `covers`, `note`).
+
 Read-only (no session needed unless noted):
 
 - `system.status`, `system.capabilities`, `system.logs {lines?}`
@@ -292,43 +310,60 @@ Read-only (no session needed unless noted):
   interface orientation (when a foreground/inactive scene exists)/battery state
 - `daemon.status` (includes `uiSession`, `state`, `failedClosed`, keepalive and
   server fields)
-- `ui.capabilities` (truthful HID/entitlement/client/geometry/capability status;
-  accepts no session; adds `enabled`, `sessionRequired:true`,
-  `coordinateSpace`, `screenshotAvailable`, `screenshot`, `session`)
+- `ui.capabilities` (truthful direct HID/entitlement/client/geometry/capability
+  status plus `springBoardFallback`; accepts no session; adds `enabled`,
+  `sessionRequired:true`, `coordinateSpace`, `screenshotAvailable`, `screenshot`,
+  `session`)
 - `ui.session.status`
 - `ui.getClipboard` — **requires Allow UI Automation RPC + active session**
-  (clipboard contents are privacy-sensitive)
+  (clipboard contents are privacy-sensitive; reads lara's pasteboard first, then
+  SpringBoard's pasteboard via the fallback)
 - `ui.screenshot {format?, quality?, maxWidth?, sessionId}` — **requires Allow
   UI Automation RPC + active session** (screen contents are privacy-sensitive;
-  works over the HTTP listener without USB)
+  works over the HTTP listener without USB; tries SpringBoard RemoteCall capture
+  first, then lara's native capture tiers)
 
 Mutating / lifecycle:
 
 - `daemon.enable`, `daemon.disable` — require Allow Dangerous Writes
 - `ui.session.begin {ttlSeconds?}` — requires Allow UI Automation RPC
 - `ui.session.end {sessionId?}`
-- `ui.tap {x, y, sessionId}` → `{dispatched:true, verified:false}`
+- `ui.tap {x, y, sessionId}` → `{dispatched:true, verified:false, provider}`
 - `ui.longPress {x, y, duration?, sessionId}` (`duration` 0.15...5.0 s, default
-  0.8) → `{dispatched:true, verified:false}`
+  0.8) → `{dispatched:true, verified:false, provider}`
 - `ui.swipe {x1, y1, x2, y2, duration?, sessionId}` (`duration` 0.05...8.0 s,
-  default 0.35) → `{dispatched:true, verified:false}`
+  default 0.35) → `{dispatched:true, verified:false, provider}`
 - `ui.typeText {text, sessionId}` — rejects empty text, max 65,536 UTF-8 bytes;
-  clipboard write + Cmd+V with read-back/changeCount verification; returns
-  `{dispatched:true, verified:false}` (see pasteboard caveats)
-- `ui.pressHome {sessionId}` → `{dispatched:true, verified:false}`
+  direct path uses clipboard write + Cmd+V with read-back/changeCount
+  verification; fallback path uses SpringBoard UIPasteboard + Cmd+V key events;
+  returns `{dispatched:true, verified:false, provider}`
+- `ui.pressHome {sessionId}` — presses the consumer Home/Menu button; returns
+  `{dispatched:true, verified:false, provider}`
+- `ui.pressButton {name, duration?, sessionId}` — named hardware/consumer
+  button: `home`, `lock` (alias `power`, tap wakes/sleeps), `volumeUp`,
+  `volumeDown`, `mute`, `siri` (default duration 0.05 s, `siri` 1.0 s; explicit
+  `duration` clamped/validated 0.01...5.0 s). Use `lock` to wake a sleeping
+  screen before other UI calls if needed. Returns
+  `{dispatched:true, verified:false, provider, button}`
 - `ui.setClipboard {text, sessionId}` — max 262,144 UTF-8 bytes; verified write
-  via changeCount/read-back (does not restore previous clipboard) → `{ok:true}`
+  via changeCount/read-back on lara's pasteboard, with SpringBoard UIPasteboard
+  fallback (does not restore previous clipboard) → `{ok:true, provider}`
 - `ui.getClipboard {sessionId}` — returns
-  `{text: string, available: true}` for text (including an empty clipboard),
-  `{text: null, available:false, reason:"non-text"}` when items have no string
-  representation, or `{text: null, available:false, reason:"unavailable"}` on
-  read failure; text over 262,144 UTF-8 bytes returns `-32002` with a cap error
+  `{text: string, available: true, provider}` for text (including an empty
+  clipboard), `{text: null, available:false, reason:"non-text", provider}` when
+  items have no string representation, or
+  `{text: null, available:false, reason:"unavailable"}` on read failure; text
+  over 262,144 UTF-8 bytes returns `-32002` with a cap error
 - `ui.screenshot {format?, quality?, maxWidth?, sessionId}` (`format` `png`
   default or `jpeg`/`jpg` alias; `quality` 0...1 default 0.8, validated only for
-  JPEG and ignored for PNG; `maxWidth` integer 16...8192 pixels)
-- `app.launch {bundleId, sessionId}` → `{launched:true}`
+  JPEG and ignored for PNG; `maxWidth` integer 16...8192 pixels); result
+  includes `strategy` and `verified:false` when captured via SpringBoard
+- `app.launch {bundleId, sessionId}` → `{launched:true, provider}` (direct
+  `LSApplicationWorkspace` in lara, falling back to SpringBoard's workspace,
+  which is required when lara is backgrounded)
 - `app.openURL {url, sessionId}` (valid non-file URL with scheme; no whitespace;
-  max 4,096 bytes) → `{opened:true}`
+  max 4,096 bytes) → `{opened:true, provider}` (lara first, then SpringBoard
+  `LSApplicationWorkspace openURL:withOptions:`/`openURL:`)
 
 Example flow:
 
@@ -339,7 +374,7 @@ Example flow:
 
 {"jsonrpc":"2.0","id":2,"method":"ui.tap",
  "params":{"x":196,"y":420,"sessionId":"<id>"}}
-# -> result: {"dispatched": true, "verified": false}
+# -> result: {"dispatched": true, "verified": false, "provider": "springboard_rc"}
 
 {"jsonrpc":"2.0","id":3,"method":"ui.screenshot",
  "params":{"format":"png","maxWidth":1170,"sessionId":"<id>"}}
@@ -396,10 +431,31 @@ SpringBoard accepted an event.
 The entitlement is included in `Config/lara.entitlements` and
 `lara/other/lara.entitlements`, but only a build signed with it (for example the
 `ldid` flow in `scripts/build_ipa.sh`) will pass the runtime check; without it
-status reports `entitled:false`/`authorized:false` and these RPCs return
-`-32002` instead of pretending to work or crashing. Normal Apple-ID/free
-sideloading often strips private entitlements; see [`BUILD.md`](BUILD.md).
-Even when the entitlement bit is present, actual dispatch acceptance is
+status reports `entitled:false`/`authorized:false` for lara's direct provider.
+Normal Apple-ID/free sideloading (iLoader/SideStore) strips private
+entitlements; see [`BUILD.md`](BUILD.md).
+
+**SpringBoard RemoteCall fallback:** when the direct provider is unavailable,
+the server auto-initializes/uses a SpringBoard RemoteCall session (requires
+Exploit + Initialize System; allowed from background so OTA control works;
+`laramgr.rcinit(allowBackground:)`). It creates touch/button events inside
+SpringBoard using its own `com.apple.private.hid.client.event-dispatch`
+entitlement and a small runtime arm64 call trampoline for the double-valued
+IOHID constructors; copy/paste, screen capture and app launch/openURL also use
+SpringBoard APIs when lara's own path fails or is entitlement-gated. Touch
+coordinates are normalized from the reported geometry/orientation exactly like
+the direct path. If the fallback cannot be created (exploit not ready, init
+fails/times out), the RPC returns `-32002` with the fallback error. Fallback
+results report `provider:"springboard_rc"`; screenshot uses
+`strategy:"springboard_rc_screenshot"`. The fallback is experimental: it relies
+on SpringBoard's private APIs/entitlements, runs synthetic RemoteCall code in
+SpringBoard (a force-kill of lara while that session is active can orphan a
+parked SpringBoard worker until respring), and `springBoardFallback.available`
+only reports readiness conditions. Prefer a properly entitled build for
+long-lived unattended automation and stop the UI session / lara cleanly when
+done.
+
+Even when the direct entitlement bit is present, actual dispatch acceptance is
 unverified because `IOHIDEventSystemClientDispatchEvent` returns `void`;
 therefore gesture/keyboard RPC successes report
 `{"dispatched":true,"verified":false}` and never guarantee an app acted on the
@@ -431,21 +487,30 @@ success.
 
 `ui.setClipboard` / `ui.getClipboard` run on the main thread safely and are
 serialized with `ui.typeText`. On iOS, pasteboard access from the background is
-restricted: background writes may be rejected or not advance `changeCount` and
-background reads may return empty/unavailable. Write verification catches a
-failed/no-op write and returns `-32002`; reads report `available:false` with a
-reason. `ui.typeText` relies on pasteboard + Cmd+V, so it may not work reliably
-in the background. This is an iOS limitation, not a reported success guarantee.
+restricted for lara's own process: background writes may be rejected or not
+advance `changeCount` and background reads may return empty/unavailable. When
+that happens the server falls back to `UIPasteboard.generalPasteboard` inside
+SpringBoard (`provider:"springboard_rc"`), and `ui.typeText` sets the pasteboard
+there then sends Cmd+V via SpringBoard keyboard events. A failed direct write is
+reported only if the SpringBoard fallback also fails; unavailable/read failures
+still report `available:false` with a reason. Clipboard fallback is best-effort
+(no previous-clipboard restore on the fallback path) and remains experimental.
 
 ### Screenshots
 
-`ui.screenshot` captures the current display in lara's own process, so it works
-over the HTTP listener with no USB connection. It does not use HID injection
-and does not require the HID entitlement. It is gated like `ui.getClipboard`:
-Allow UI Automation RPC plus an active UI session, and it refreshes the session
-lease. Capture itself is serialized in the native layer.
+`ui.screenshot` works over the HTTP listener with no USB connection. It does
+not require HID injection. It is gated like `ui.getClipboard`: Allow UI
+Automation RPC plus an active UI session, and it refreshes the session lease.
+The server first tries the SpringBoard RemoteCall capture path
+(`_UICreateScreenUIImage` + `UIImagePNGRepresentation` executed in SpringBoard,
+written to `/tmp/lara_ui_sb_shot.png`, read via VFS, then resized/encoded in
+lara) because SpringBoard has the screen-capture entitlements; the result has
+`strategy:"springboard_rc_screenshot"`, `colorSpace:"sRGB"`,
+`verified:false`, and honors `format`/`quality`/`maxWidth`. If the SpringBoard
+path fails/unavailable, lara's own native capture tiers run (below). Native
+capture is serialized in the native layer.
 
-Tiers (first usable result wins): `uikit_screen_image`
+Tiers (first usable result wins once the SpringBoard fallback is unavailable): `uikit_screen_image`
 (`_UICreateScreenUIImage`), `uikit_screen_image_with_rotation`
 (`_UICreateScreenUIImageWithRotation(NO)`), `render_server_capture_display`
 (`CARenderServerCaptureDisplay`), `screen_iosurface` (`UIWindow
@@ -531,16 +596,18 @@ Caveats:
 
 ### App launch / URL opening
 
-`app.launch` uses `LSApplicationWorkspace` `openApplicationWithBundleID:`
-(loading `LSApplicationWorkspace` from the runtime or private MobileCoreServices/
-CoreServices frameworks and caching the class) and requires the class/method;
-`ui.capabilities.appControlAvailable` reports API/selector presence only (not
-that a launch will be allowed). `app.openURL` tries
-`LSApplicationWorkspace` `openURL:withOptions:` (not `openSensitiveURL:`) and
-falls back to `UIApplication openURL:options:completionHandler:` with a timeout
-semaphore; private calls are wrapped in `@try/@catch`. `ui.capabilities`
-reports `openURLSupported` and `openURLProvider` (`workspace`, `uiapplication`,
-or `none`). Both RPCs require a valid session and refresh it.
+`app.launch` first tries `LSApplicationWorkspace` `openApplicationWithBundleID:`
+inside lara (loading private MobileCoreServices/CoreServices if needed). If that
+fails (commonly because lara is backgrounded or lacks
+`com.apple.springboard.launchapplications`), it falls back to the same
+`LSApplicationWorkspace` call inside SpringBoard via RemoteCall and returns
+`provider:"springboard_rc"`; it works OTA even while lara is in the background.
+`app.openURL` tries lara's `LSApplicationWorkspace openURL:withOptions:` then
+`UIApplication openURL:options:completionHandler:`, and finally SpringBoard's
+`LSApplicationWorkspace openURL:withOptions:` / `openURL:`; results include
+`provider`. `ui.capabilities.appControlAvailable` reports API/selector presence
+only; `openURLSupported`/`openURLProvider` describe the direct path (`workspace`,
+`uiapplication`, or `none`). Both RPCs require a valid session and refresh it.
 
 ### Capabilities truthfulness
 
@@ -554,7 +621,7 @@ or `none`). Both RPCs require a valid session and refresh it.
 `uiAutomation` and `screenshotStatus` objects. `ui.capabilities` remains the
 detailed source for symbol/entitlement/client/geometry fields and session
 policy, and includes `enabled`, `sessionRequired`, `coordinateSpace`,
-`screenshotAvailable`, `screenshot`, and `session`.
+`screenshotAvailable`, `screenshot`, `session`, and `springBoardFallback` (readiness/provider/covers/note for the SpringBoard RemoteCall fallback).
 
 ## RemoteCall and HTTP lifecycle guarantees
 
@@ -605,7 +672,16 @@ policy, and includes `enabled`, `sessionRequired`, `coordinateSpace`,
   `/script?path=` bytes are read once and reused (no TOCTOU re-read). Failure
   modes are surfaced as HTTP errors/`ok:false`; nothing here is a guarantee
   against a target process dying mid-RC-call, which may leave a broken session
-  that is destroyed/replaced on the next init.
+  that is destroyed/replaced on the next init. The RemoteCall shared-memory page
+  cache is bounded (100 pages) with rotating eviction and port/mapping cleanup,
+  so long sessions doing many remote reads/writes (for example screenshots,
+  SpringBoard fallback symbols) do not fill the cache and fail every transfer;
+  `destroyRemoteCall` clears the cache.
+- **UI fallback initialization:** `laramgr.rcinit(... allowBackground: true)` is
+  used only by the SpringBoard UI fallback; normal lifecycle/background
+  suppression still enforces the foreground policy. The SpringBoard fallback's
+  stub, HID client and argument buffers are cached per RemoteCall identity/pid
+  and recreated if SpringBoard restarts.
 
 ## Security
 
