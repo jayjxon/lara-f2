@@ -431,7 +431,7 @@ Mutating / lifecycle:
   verification, Cmd+V with key-up cleanup, and restores previous clipboard items
   after ~150 ms if changeCount still matches. Returns `{dispatched:true,
   verified:false, provider}`. Secure fields may still reject paste; use
-  `ui.pressKey` for Return/Delete/etc. and see P2 notes.
+  `ui.pressKey` for Return/Delete/etc. or key-by-key entry into fields that reject paste.
 - `ui.pressHome {overlay?, sessionId}` — presses the consumer Home/Menu button;
   returns `{dispatched:true, verified:false, provider}`.
 - `ui.pressButton {name, duration?, overlay?, sessionId}` — named hardware/

@@ -3909,9 +3909,10 @@ extension USBDebugServer {
                     overlayHidden = false
                 }
                 if finalResult != nil && !includeOverlay {
+                    let captureProvider = (finalResult?["provider"] as? String) ?? "screenshot"
                     self.showAutomationOverlayAction(kind: "screenshot",
                                                      label: "SCREENSHOT \(shotFormat.uppercased())",
-                                                     provider: "capture",
+                                                     provider: captureProvider,
                                                      geometry: overlayGeo)
                 }
                 if let finalResult { return rpcSuccessObject(id: id, result: finalResult) }

@@ -398,7 +398,7 @@ final class UIAutomationSessionManager: ObservableObject {
     /// restore screen power (including releasing SpringBoard's idle-timer
     /// override) before the caller destroys the SpringBoard RemoteCall session.
     /// Bounded wait so a stuck target cannot block background teardown forever.
-    func endAllForBackgroundTeardown(timeout: TimeInterval = 3.0) {
+    func endAllForBackgroundTeardown(timeout: TimeInterval = 2.0) {
         transitionLock.lock()
         var ended = false
         stateQueue.sync {

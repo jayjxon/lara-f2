@@ -611,11 +611,11 @@ struct lara: App {
             fflush(stdout)
             return
         }
-        LaraDaemon.shared.performBackgroundCleanupIfNeeded()
         // Keep the kernel exploit/KRW/socket carrier alive across background,
         // but stop the SpringBoard RemoteCall session + status overlays before
         // iOS suspends us.  This avoids a dead synthetic worker/exception port
-        // if the app is killed from the app switcher (#94).
+        // if the app is killed from the app switcher (#94). Acquire the
+        // background task first so cleanup/restore has time to finish.
         var bgTask = UIBackgroundTaskIdentifier.invalid
         bgTask = UIApplication.shared.beginBackgroundTask(
             withName: "lara-lifecycle-suspend", expirationHandler: {
@@ -624,6 +624,7 @@ struct lara: App {
                     bgTask = .invalid
                 }
             })
+        LaraDaemon.shared.performBackgroundCleanupIfNeeded()
         mgr.suspendForBackground {
             if bgTask != .invalid {
                 UIApplication.shared.endBackgroundTask(bgTask)
