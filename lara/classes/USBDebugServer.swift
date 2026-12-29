@@ -2475,6 +2475,13 @@ extension USBDebugServer {
         return obj
     }
 
+    private func automationFailureMessage(_ fallback: String) -> String {
+        if let detail = lara_automation_last_error(), !detail.isEmpty {
+            return "\(fallback): \(detail)"
+        }
+        return fallback
+    }
+
     private func screenshotStatusObject() -> [String: Any] {
         let raw = lara_screenshot_status_json()
         guard let data = raw.data(using: .utf8),
@@ -2516,8 +2523,8 @@ extension USBDebugServer {
                 "hidAuthorized": status["authorized"] as? Bool ?? false,
                 "appControl": status["appControlAvailable"] as? Bool ?? false,
                 "appOpenURL": status["openURLSupported"] as? Bool ?? false,
-                "clipboard": true,
-                "clipboardRead": true,
+                "clipboard": status["clipboardSupported"] as? Bool ?? false,
+                "clipboardRead": status["clipboardReadSupported"] as? Bool ?? false,
                 "screenshot": shotAvailable,
                 "uiSession": true,
             ],
@@ -3051,7 +3058,8 @@ extension USBDebugServer {
             return withUISessionOperation(sessionId: sessionId, id: id) {
                 let ok = lara_automation_tap(x, y)
                 return ok ? rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false])
-                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                           message: automationFailureMessage("UI input provider unavailable"))
             }
         case "ui.longPress":
             let x: Double, y: Double, duration: Double
@@ -3086,7 +3094,8 @@ extension USBDebugServer {
             return withUISessionOperation(sessionId: sessionId, id: id) {
                 let ok = lara_automation_long_press(x, y, duration)
                 return ok ? rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false])
-                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                           message: automationFailureMessage("UI input provider unavailable"))
             }
         case "ui.swipe":
             let x1: Double, y1: Double, x2: Double, y2: Double, duration: Double
@@ -3129,7 +3138,8 @@ extension USBDebugServer {
             return withUISessionOperation(sessionId: sessionId, id: id) {
                 let ok = lara_automation_swipe(x1, y1, x2, y2, duration)
                 return ok ? rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false])
-                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                           message: automationFailureMessage("UI input provider unavailable"))
             }
         case "ui.typeText":
             let text: String
@@ -3149,7 +3159,7 @@ extension USBDebugServer {
                 let ok = text.withCString { lara_automation_type_text($0) }
                 return ok ? rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false])
                           : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
-                                           message: "UI keyboard provider unavailable or pasteboard/HID dispatch failed")
+                                           message: automationFailureMessage("UI keyboard provider unavailable or pasteboard/HID dispatch failed"))
             }
         case "ui.pressHome":
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
@@ -3160,7 +3170,8 @@ extension USBDebugServer {
             return withUISessionOperation(sessionId: sessionId, id: id) {
                 let ok = lara_automation_press_home()
                 return ok ? rpcSuccessObject(id: id, result: ["dispatched": true, "verified": false])
-                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                           message: automationFailureMessage("UI input provider unavailable"))
             }
         case "ui.setClipboard":
             let text: String
@@ -3172,19 +3183,32 @@ extension USBDebugServer {
             return withUISessionOperation(sessionId: sessionId, id: id) {
                 let ok = text.withCString { lara_automation_set_clipboard($0) }
                 return ok ? rpcSuccessObject(id: id, result: ["ok": true])
-                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Could not set clipboard")
+                          : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                           message: automationFailureMessage("Could not set clipboard"))
             }
         case "ui.getClipboard":
             if let err = invalidSessionError(sessionId: sessionId, id: id) { return err }
             return withUISessionOperation(sessionId: sessionId, id: id) {
-                guard let text = lara_automation_get_clipboard() else {
-                    return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false])
-                }
-                guard text.utf8.count <= maxClipboardBytes else {
+                var clipText: NSString?
+                let readResult = lara_automation_read_clipboard(&clipText)
+                switch readResult.rawValue {
+                case 1: // text
+                    guard let text = clipText as String? else {
+                        return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false, "reason": "unavailable"])
+                    }
+                    guard text.utf8.count <= maxClipboardBytes else {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                                              message: "Clipboard text exceeds \(maxClipboardBytes) byte read cap")
+                    }
+                    return rpcSuccessObject(id: id, result: ["text": text, "available": true])
+                case 2: // non-text
+                    return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false, "reason": "non-text"])
+                case 3: // too large
                     return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
                                           message: "Clipboard text exceeds \(maxClipboardBytes) byte read cap")
+                default:
+                    return rpcSuccessObject(id: id, result: ["text": NSNull(), "available": false, "reason": "unavailable"])
                 }
-                return rpcSuccessObject(id: id, result: ["text": text, "available": true])
             }
         case "ui.screenshot":
             var shotFormat = "png"
