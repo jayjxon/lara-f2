@@ -87,6 +87,10 @@ Deep dives:
 | [docs/AUTO_OFFSETS.md](docs/AUTO_OFFSETS.md) | Remote-only signed profile flow, profile schema, fail-closed behavior |
 | [docs/REMOTE_PROFILES.md](docs/REMOTE_PROFILES.md) | Worker endpoints, Ed25519 envelope format, ETag cache, stats, CLI test flags |
 | [docs/BUILD.md](docs/BUILD.md) | Build/sign/install, packaging, CLI modes, device safety checklist |
+| [docs/USB_DEBUG.md](docs/USB_DEBUG.md) | USB debug bridge HTTP/script API, auth/confirmation gates, backups and limits |
+| [docs/RESEARCH_TOOLKIT.md](docs/RESEARCH_TOOLKIT.md) | Bundled script research toolkit (`lara.x`) API reference and examples |
+| [docs/DAEMON_AUTOMATION.md](docs/DAEMON_AUTOMATION.md) | Experimental daemon mode, KeepAlive lifecycle, UI/automation RPC contract and session leases |
+| [docs/HANDOFF_SCREENTIME_API.md](docs/HANDOFF_SCREENTIME_API.md) | Screen Time bridge handoff notes, backup/rollback details and device caveats |
 
 ---
 
@@ -122,8 +126,10 @@ Deep dives:
 
 * English remains the default and source language; all UI strings fall back to English.
 * **Simplified Chinese (`zh-Hans`)** and **Traditional Chinese (`zh-Hant`)** localizations
-  shipped as standard `Localizable.strings` resources (735 entries each; covers main screen,
-  Settings/About/Credits, alerts, status/progress messages, tweak sections, labels, warnings).
+  shipped as standard `Localizable.strings` resources (735 entries each; covers the existing
+  main screen, Settings/About/Credits, alerts, status/progress messages, and tweak
+  sections/labels/warnings; newly added experimental Screen Time and daemon/usb-debug
+  screens are still being localized and fall back to English).
 * **Settings → Language** picker: Follow System (default), English, 简体中文 (Simplified
   Chinese), 繁體中文 (Traditional Chinese). The choice is stored in `AppleLanguages` and
   takes effect after restarting lara; removing it restores system-language selection.
@@ -169,7 +175,7 @@ lara/
   views/                        SwiftUI screens (app, tweaks, file manager, settings)
   PartyUI/                      reusable UI components
   en.lproj / zh-Hans.lproj / zh-Hant.lproj   Localizable.strings (English, Simplified, Traditional)
-docs/                           EXPLOITATION, POST_EXPLOIT_SBX_VFS, LIBKRW_API, REMOTECALL, ...
+docs/                           EXPLOITATION, POST_EXPLOIT_SBX_VFS, LIBKRW_API, REMOTECALL, USB_DEBUG, DAEMON_AUTOMATION, RESEARCH_TOOLKIT, ...
 scripts/, lara.xcodeproj        build files
 ```
 

@@ -26,27 +26,48 @@ the `/script` confirmation gate remains the security boundary.
 JSON.stringify(lara.x.diagnostics())
 ```
 
-For a non-USB/manual context (e.g. quick staging) the mirror can be evaluated
-explicitly when `lara.x` is absent:
+The bundled copy lives at `lara/classes/USBDebugToolkit.js`; the repository
+mirror at `tools/research/lara_research_toolkit.js` is kept byte-identical but
+is not automatically staged onto the device. For a non-USB/manual context (e.g.
+quick staging) the mirror can be evaluated explicitly when `lara.x` is absent:
 
 ```js
 if (!lara.x) eval(lara.readFile(lara.home() + '/Documents/lara_research_toolkit.js'));
 ```
 
-Do not overwrite an already-loaded `lara.x` unless you intend to reload.
+The guarded IIFE only sets `lara.x` on first evaluation; do not overwrite an
+already-loaded `lara.x` unless you intend to reload.
+
+### Prelude/runtime assumptions
+
+* `lara.b64decode`, `lara.rc.readFile`, and `lara.x.mach` string helpers decode
+  UTF-8 correctly. `lara.b64decode` and `lara.rc.readFile` throw on invalid
+  base64 or invalid UTF-8 instead of silently returning an empty string; use
+  `lara.rc.readBase64` / `lara.rc.readBytesFile` / `lara.x.fs.readBytes` for
+  binary target files.
+* Call argument helpers accept BigInt, integer numbers, and signed decimal/hex
+  strings. Negative values are encoded as unsigned two's-complement 64-bit
+  words, so sentinels such as `-1` and `-2n` work with `lara.callAddr`,
+  `lara.callNative`, `lara.rc.call`, `lara.rc.callAddr`, and `kwrite*`.
+* Zero-length reads return `[]`/`''` without issuing an invalid native read;
+  omitted dispatch context pointers default to `0`.
+* C-string helpers no longer decode as Latin-1: they stop at the first NUL and
+  decode UTF-8 (invalid byte sequences become U+FFFD).
 
 ### Conventions and safety
 
 * `X = lara.x`. All addresses are `BigInt` unless noted; use `X.hx(v)` to print.
 * `X.util`/`X.crypto`/`X.mach`/codec helpers are pure JS and can run without the
   exploit or RemoteCall.
-* Filesystem/plist writes require `{ force: true }` when the target already
-  exists. Writes back up existing files first (app-container backups live under
-  `lara.home() + '/Documents/USBDebugBackups/'`; rootfs writes are also backed up
-  by the native bridge). Deleting requires `{ force: true }`; target-process
-  deletes take a best-effort backup up to 16 MiB by default.
+* Toolkit filesystem/plist writes (`fs.write*`, `fs.plist*`, `fs.remove`, and
+  target `rc.file*`) require `{ force: true }` when the target already exists.
+  They back up existing files first under
+  `lara.home() + '/Documents/USBDebugBackups/'` and abort the overwrite if the
+  backup fails (pass `{ ignoreBackup: true }` only if you accept that risk).
+  Target-process deletes take a best-effort backup up to 16 MiB by default.
 * Low-level escape hatches (`fs.raw`, `host`, `kernel`, `rc.callAddr`, etc.) do
-  not add extra policy beyond native caps.
+  not add extra policy beyond native caps; in particular `fs.raw.*` and direct
+  HTTP writes do not perform the toolkit's force/backup guard.
 * Loops are bounded: scan caps (default 64 MiB kernel/host, 16 MiB target
   region scans), item counts, region counts, thread counts, method/class lists,
   and Objective-C recursion depth. Pass explicit options to raise within caps.
@@ -135,9 +156,10 @@ Added:
 * `host.objc`: `getClass/classExists/className/objectClass/objectClassName/
   superclass/classChain/classes(filter)`; `methods/classMethods/properties/
   ivars/methodImp/findMethod`; `ivar`, `getIvar`, `setIvar` (typed via the
-  codec); `makeNSString`, `makeNSData`, `readNSData`, `description`,
-  `makeNSArray`, `responds`; `setMethodImplementation`/`swizzle` (returns a
-  restore handle; host runtime), `exchangeImplementations`.
+  codec); `makeNSData`, `readNSData`, `description`, `makeNSArray`, `responds`;
+  `setMethodImplementation`/`swizzle` (returns a restore handle; host runtime),
+  `exchangeImplementations`. String creation is `host.makeNSString` (also
+  aliased as `host.objc.makeNSString` for convenience).
 * `host.cf`: `string/stringValue/boolean/number/release/typeName/
   description/toJSValue/get/set/remove` and aliases `host.cfprefGet/Set/Remove`
   for `CFPreferencesCopyAppValue` / `CFPreferencesSetAppValue` /
@@ -171,8 +193,11 @@ Added:
   `readArray(addr,count,type,opts)` (`u8/i8/u16/i16/u32/i32/u64/i64/ptr/ptrRaw/
   f32/f64`), `readPtrArray`, `readCStringArray`.
 * Structs/chains: `readStruct(addr, layout)` (`u*`, `i*`, `ptr`, `ptrRaw`,
-  `f32/f64`, `cstr`, `bytes`, `pad`; third item/`count` repeats fields),
-  `ptrChain(base, offsets)` / `readPtrChain`.
+  `f32/f64`, `cstr`, `bytes`, `pad`). Layout entries may be
+  `[name, type, count]`, `{name, type, count, align}`, or a bare type string;
+  scalar/pointer fields are naturally aligned, and `count > 1` reads an array
+  of that many elements (for `bytes`/`raw`/`cstr`/`pad`, `count` is the byte
+  length/max). `ptrChain(base, offsets)` / `readPtrChain`.
 * Scans: `findBytes(start,length,needle,opts)` (now uses generic chunk scanner;
   `opts.count`/`all` return arrays, `opts.maxBytes` cap default 64 MiB,
   `opts.results` preserved), `findBytesAll`, `scan`.
@@ -222,11 +247,15 @@ Added session/attach:
   `writeFloat32/64`, `writePtr`, `readTyped(process,ptr,typeEncoding)`,
   `writeTyped(process,ptr,typeEncoding,value)`, `readU64Array`,
   `readPtrArrayRaw`, `readPtrArray`, `readCString`/`cstring`, `copyOut`.
-* Target files: `fileReadText`, `fileReadBytes`, `fileWriteBase64`,
+* Target files: `fileReadText` (throws on binary/invalid UTF-8; use
+  `fileReadBytes`/`readBase64` for binary), `fileReadBytes`, `fileWriteBase64`,
   `fileWriteText`/`fileWriteBytes` (require `force` if existing; native writes
   back up+verify), `fileDelete` (requires `force`; backs up via
   `fs.rcBackup` unless `{backup:false}`), `fileMkdir`, `fileStat`.
   `rc.readRange` / `rc.readAll` remain the chunked `open/pread` readers.
+  `rc.macho` uses `rc.copyOut` (target `memcpy`) instead of `remote_read` and
+  caps load-command size/count and symbol/string table sizes (overridable with
+  `opts` on `rc.macho(process, match, opts)`).
 * Reference counting: `retain`, `release`, `autorelease` (via
   `objc_retain`/`objc_release`/`objc_autorelease`).
 * Convenience aliases: `rc.invoke`, `invokeInstance`, `invokeClass`,
@@ -240,7 +269,9 @@ Added session/attach:
 * Pure encoding/codec: `parseEncoding`, `sanitizeEncoding`, `parseType`,
   `encode`, `decode` (handles objects, selectors, pointers, primitives, signed
   64-bit, floats/doubles, structs/unions with field layout, arrays, bitfields;
-  opaque/unknown types return raw bytes/8-byte values).
+  opaque/unknown types return raw bytes/8-byte values). `parseEncoding` and
+  `sanitizeEncoding` accept an optional leading `+`/`-` method sign and
+  surrounding whitespace.
 * Introspection: `getClass`/`classIfExists`, `className`, `objectClass`,
   `objectClassName`, `metaClass`, `superclass`, `classChain`,
   `methods`/`instanceMethods`/`classMethods`/`allMethods`,
@@ -293,15 +324,16 @@ Toolkit form:
 
 ```js
 var X = lara.x, rc = X.rc;
-// Attach first (see example 2); then:
-var res = rc.objc.invokeClass('Demo', 'makeDaemon', []);
+var process = 'ScreenTimeAgent'; // attach/init this process first (see example 2)
+// Then, with process already attached:
+var res = rc.objc.invokeClass(process, 'Demo', 'makeDaemon', []);
 // res.kind === 'object', res.raw/res.value is the object pointer, res.isNil
 
-var boolRes = rc.objc.invokeInstance('Demo', daemon, 'writeEyeReliefState:', [true]);
+var boolRes = rc.objc.invokeInstance(process, daemon, 'writeEyeReliefState:', [true]);
 // boolRes.kind === 'bool', boolRes.value === true/false
 
-var strRes = rc.objc.invokeInstance('Demo', obj, 'description', []);
-if (strRes.raw) print(rc.readNSString('Demo', strRes.raw));
+var strRes = rc.objc.invokeInstance(process, obj, 'description', []);
+if (strRes.raw) print(rc.readNSString(process, strRes.raw));
 ```
 
 Equivalent low-level pattern inside the toolkit (use this if you need custom
@@ -452,13 +484,16 @@ if (X.ready().ds) {
   var info = k.procInfo('SpringBoard');
   print(JSON.stringify({ pid: info.pid, task: X.hx(info.task), vm: X.hx(info.vmMap), text: X.hx(info.textBase) }));
 
-  // Read a layout once:
+  // Read a layout once. Fields are naturally aligned:
+  // taskRef (u32[2]) at +0 (8 bytes), threads ptr at +8, map ptr at +16, flag at +24.
   var s = k.readStruct(info.task, [
     ['taskRef', 'u32', 2],
     ['threads', 'ptr'],
     ['map', 'ptr'],
     ['flag', 'u64']
   ]);
+  // Object form with explicit count/alignment is also accepted:
+  // k.readStruct(addr, [{name:'refs', type:'u32', count:2}, {name:'ptr', type:'ptr'}])
 
   // Walk pointer chain: readPtr(cur + off[0]) ...
   var chain = k.ptrChain(info.proc, [0x18, 0x8, 0x28]);
@@ -572,11 +607,17 @@ Offline verification performed in this branch:
 * `node --check lara/classes/USBDebugToolkit.js`
 * `node --check tools/research/lara_research_toolkit.js`
 * `cmp` confirms both copies are identical.
-* Node mock harnesses in `/tmp/opencode/` load the toolkit, run `X.selfTest()`
-  with mocked `lara.*` primitives (all pure checks + host alloc/call/dladdr
-  pass; kernel/RC checks skip when `dsready:false`), exercise `X.fs`/`X.sys`/
-  `X.apps` write guards, backup/restore, plist operations and tree/find, and
-  exercise `rc.objc` `NSInvocation` invocation against a mocked target runtime
+* The prelude JS is extracted from `USBDebugScriptPrelude.swift` and evaluated
+  under Node alongside the toolkit; checks cover two's-complement negative call
+  arguments, UTF-8 C-strings, strict base64/UTF-8 decode errors, zero-length
+  reads, omitted dispatch context pointers, `kernel.readStruct` array counts
+  and natural alignment, `parseEncoding` method signs, `host.readPtrArray(0)`,
+  and `rc.macho` caps/copyOut.
+* Node mock harnesses load the toolkit, run `X.selfTest()` with mocked `lara.*`
+  primitives (all pure checks + host alloc/call/dladdr pass; kernel/RC checks
+  skip when `dsready:false`), exercise `X.fs`/`X.sys`/`X.apps` write guards,
+  backup/restore, plist operations and tree/find, and exercise `rc.objc`
+  `NSInvocation` invocation against a mocked target runtime
   (primitive/bool/void/struct/object/NSString returns).
 
 Needs on-device validation (written against the exported runtime and existing
@@ -606,5 +647,9 @@ research scripts, but not executed against a live device in this change):
 Known caveats from the project notes still apply: use `NSInvocation` for
 object-returning ObjC calls (fake LR `0x401`), use original-thread mode for
 `remotemanagementd`/pinned-port daemons, use delayed PAC-signed notify wakes
-for `ScreenTimeAgent`, keep lara foregrounded (backgrounding tears down RC
-sessions), and preserve rollback backups before any device write.
+for `ScreenTimeAgent`, and preserve rollback backups before any device write.
+Backgrounding normally tears down RC sessions; persistent daemon mode
+suppresses that teardown only while the audio KeepAlive is healthy and fails
+closed when it dies (see `docs/DAEMON_AUTOMATION.md`). Also note that the JS
+execution watchdog cannot preempt a native `lara.sleep()` call or other long
+blocking native call (see `docs/USB_DEBUG.md`).

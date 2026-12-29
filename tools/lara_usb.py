@@ -17,6 +17,11 @@ Mutations are PREVIEW-ONLY unless BOTH --confirm AND --ack DANGER are given:
     python3 tools/lara_usb.py plist-set <path> <key> bool true       # preview (no changes)
     python3 tools/lara_usb.py --confirm --ack DANGER plist-set ...   # executes two-step
 
+For `script`, the HTTP timeout is always at least the server-side JS timeout
+(default 120 s, configurable with --script-timeout 1..600) plus a 15 s grace
+period, so the client never aborts before the server stops a long script.
+Passing --timeout raises the HTTP timeout further if it is larger.
+
 The module is also importable as a small client library:
     from lara_usb import Client
     c = Client(token=os.environ["LARA_USB_TOKEN"])
@@ -29,6 +34,7 @@ Stdlib only; works on Linux, macOS, and Windows.
 import argparse
 import json
 import os
+import re
 import shlex
 import socket
 import sys
@@ -49,7 +55,9 @@ DEFAULT_TREE_MAX = 1000
 DEFAULT_RC_MAX = 16 * 1024 * 1024
 SCRIPT_TIMEOUT_MIN = 1
 SCRIPT_TIMEOUT_MAX = 600
+SCRIPT_DEFAULT_TIMEOUT = 120
 SCRIPT_HTTP_GRACE_SECONDS = 15
+SCRIPT_CONTENT_TYPE = "text/javascript; charset=utf-8"
 RETRY_BACKOFF_SECONDS = 0.25
 RETRYABLE_HTTP_STATUSES = (502, 503, 504)
 
@@ -67,7 +75,7 @@ class Client:
         self.port = int(port)
         self.base = f"http://{self.host}:{self.port}"
         self.token = token if token is not None else os.environ.get("LARA_USB_TOKEN", "")
-        self.timeout = timeout
+        self.timeout = DEFAULT_TIMEOUT if timeout is None else timeout
         self.retries = max(0, int(retries or 0))
         self.user_agent = "lara_usb.py/1"
 
@@ -162,14 +170,20 @@ class Client:
         print(f"  Warning : {preview.get('warning')}", file=sys.stderr)
         print("=" * 72 + "\n", file=sys.stderr)
 
-    def _parse_preview(self, method, path, params, body):
+    @staticmethod
+    def _preview_from_body(body):
+        """Return the preview dict only for the server's confirmation shape."""
         try:
             preview = json.loads(body)
-        except Exception as exc:
-            raise RuntimeError(f"invalid preview response: {text(body)}") from exc
-        if not isinstance(preview, dict) or not preview.get("confirmToken"):
-            raise RuntimeError(f"invalid preview response: {text(body)}")
-        self._show_preview(method, path, params, preview)
+        except Exception:
+            return None
+        if not isinstance(preview, dict):
+            return None
+        token = preview.get("confirmToken")
+        if not isinstance(token, str) or not token:
+            return None
+        if "requiresConfirmation" in preview and preview.get("requiresConfirmation") is not True:
+            return None
         return preview
 
     def _execute_confirmed(self, method, path, *, params=None, data=None, content_type=None,
@@ -201,7 +215,10 @@ class Client:
             raise RuntimeError(f"HTTP 403 (blocked): {text(body).strip()}")
         if status != 409:
             raise RuntimeError(f"unexpected preview status {status}: {text(body).strip()}")
-        preview = self._parse_preview(method, path, params, body)
+        preview = self._preview_from_body(body)
+        if preview is None:
+            raise RuntimeError(f"HTTP 409: {text(body).strip()}")
+        self._show_preview(method, path, params, preview)
         if not confirm:
             print("PREVIEW ONLY — nothing was written. Inspect the target, then re-run with "
                   "--confirm --ack DANGER to execute.", file=sys.stderr)
@@ -217,14 +234,16 @@ class Client:
             method, path, params=params, data=data, content_type=content_type, timeout=timeout)
         warn(headers)
         if status == 409:
-            preview = self._parse_preview(method, path, params, body)
-            if not confirm:
-                print("PREVIEW ONLY — nothing was written. Inspect the target, then re-run with "
-                      "--confirm --ack DANGER to execute.", file=sys.stderr)
-                raise PreviewOnly()
-            return self._execute_confirmed(
-                method, path, params=params, data=data, content_type=content_type,
-                preview=preview, ack=ack, interactive=interactive, timeout=timeout)
+            preview = self._preview_from_body(body)
+            if preview is not None:
+                self._show_preview(method, path, params, preview)
+                if not confirm:
+                    print("PREVIEW ONLY — nothing was written. Inspect the target, then re-run with "
+                          "--confirm --ack DANGER to execute.", file=sys.stderr)
+                    raise PreviewOnly()
+                return self._execute_confirmed(
+                    method, path, params=params, data=data, content_type=content_type,
+                    preview=preview, ack=ack, interactive=interactive, timeout=timeout)
         if status >= 400:
             raise RuntimeError(f"HTTP {status}: {text(body).strip()}")
         return body
@@ -276,6 +295,24 @@ class Client:
         return self.call_json("GET", "/plist", params={"path": path})
 
     def plist_set(self, path, key, value_type, value, *, confirm=False, ack=None, interactive=None):
+        if value_type == "bool":
+            raw = str(value).strip().lower()
+            if raw not in ("true", "false", "1", "0"):
+                raise ValueError(
+                    f"invalid bool value {value!r}: expected true/false/1/0")
+            value = "true" if raw in ("true", "1") else "false"
+        elif value_type == "int":
+            raw = str(value).strip()
+            if not re.fullmatch(r"[+-]?[0-9]+", raw):
+                raise ValueError(f"invalid int value {value!r}")
+            parsed = int(raw, 10)
+            if not -(1 << 63) <= parsed <= (1 << 63) - 1:
+                raise ValueError(f"int value out of 64-bit range: {value!r}")
+            value = str(parsed)
+        elif value_type == "string":
+            value = str(value)
+        else:
+            raise ValueError(f"unsupported plist value type {value_type!r}")
         return text(self.mutate("POST", "/plist", params={
             "path": path, "op": "set", "key": key,
             "type": value_type, "value": value,
@@ -316,13 +353,18 @@ class Client:
     def script(self, code=None, path=None, timeout=None, *, confirm=False, ack=None,
                interactive=None):
         params = {}
-        http_timeout = None
-        if timeout is not None:
+        if timeout is None:
+            server_timeout = SCRIPT_DEFAULT_TIMEOUT
+        else:
             if not (SCRIPT_TIMEOUT_MIN <= timeout <= SCRIPT_TIMEOUT_MAX):
                 raise ValueError(f"--script-timeout must be within "
                                  f"{SCRIPT_TIMEOUT_MIN}..{SCRIPT_TIMEOUT_MAX} seconds")
+            server_timeout = float(timeout)
             params["timeout"] = str(timeout)
-            http_timeout = max(self.timeout, int(timeout) + SCRIPT_HTTP_GRACE_SECONDS)
+        # The HTTP timeout must exceed the server-side JS execution timeout,
+        # otherwise the client aborts while the device may still run/commit the
+        # script. Explicit --timeout / client timeout can only raise it further.
+        http_timeout = max(float(self.timeout), server_timeout + SCRIPT_HTTP_GRACE_SECONDS)
         if code is not None:
             body = code.encode() if isinstance(code, str) else code
         elif path:
@@ -331,7 +373,7 @@ class Client:
         else:
             raise ValueError("script needs source code or an on-device path")
         payload = self.mutate("POST", "/script", params=params or None, data=body,
-                              content_type="text/javascript; charset=utf-8",
+                              content_type=SCRIPT_CONTENT_TYPE,
                               confirm=confirm, ack=ack, interactive=interactive,
                               timeout=http_timeout)
         return json.loads(payload.decode("utf-8", "replace"))
@@ -388,10 +430,26 @@ def warn(headers):
 
 
 def print_json(raw):
+    if raw is None:
+        # Empty body (e.g. HTTP 204 for all-notification JSON-RPC requests).
+        return
     if isinstance(raw, (dict, list)):
         obj = raw
+    elif isinstance(raw, bool):
+        obj = raw
     else:
-        raw_bytes = raw.encode() if isinstance(raw, str) else raw
+        if isinstance(raw, str):
+            raw_bytes = raw.encode()
+        elif isinstance(raw, (bytes, bytearray)):
+            raw_bytes = bytes(raw)
+        elif isinstance(raw, (int, float)):
+            obj = raw
+            print(json.dumps(obj, indent=2))
+            return
+        else:
+            raw_bytes = str(raw).encode()
+        if not raw_bytes.strip():
+            return
         try:
             obj = json.loads(raw_bytes)
         except Exception:
@@ -492,7 +550,9 @@ def build_parser():
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--token", default=None, help="auth token (or LARA_USB_TOKEN env var)")
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
-                    help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT})")
+                    help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT}; "
+                         "script calls use at least script timeout + "
+                         f"{SCRIPT_HTTP_GRACE_SECONDS}s)")
     ap.add_argument("--retries", type=int, default=0,
                     help="retry safe read-only requests on transient transport errors")
     # Global confirm flags so they can precede or follow the subcommand.
@@ -590,7 +650,10 @@ def build_parser():
     p.add_argument("--code", help="JS source string (or - for stdin)")
     p.add_argument("--path", help="run a .js file already on the device")
     p.add_argument("--script-timeout", type=float, default=None,
-                   help="server-side JS execution timeout seconds (1-600, default 120)")
+                   help=f"server-side JS execution timeout seconds "
+                        f"({SCRIPT_TIMEOUT_MIN}-{SCRIPT_TIMEOUT_MAX}, default "
+                        f"{SCRIPT_DEFAULT_TIMEOUT}); HTTP timeout is raised to at "
+                        f"least script timeout + {SCRIPT_HTTP_GRACE_SECONDS}s")
     add_confirm_flags(p, subparser=True)
 
     p = sub.add_parser("rpc", help="JSON-RPC 2.0 call or batch over POST /v1/rpc")

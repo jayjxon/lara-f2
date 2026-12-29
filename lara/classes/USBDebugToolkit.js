@@ -1,12 +1,17 @@
 // lara_research_toolkit.js
-// Script-side research toolkit for the CURRENT lara USB-debug build.
-// It only uses primitives already present in build 47 / commit 4e4962d:
-//   lara.*, lara.rc.*, lara.callNative/alloc/memRead/memWrite, lara.dlsymSigned,
-//   lara.sharedSlideInfo, lara.kread/lara.kwrite, lara.procList, etc.
+// Script-side research toolkit bundled with the lara USB-debug script runtime.
+// The USB debug server auto-loads this file as `lara.x` after the prelude on
+// every /script run, so normal use is simply:
+//   var X = lara.x;
+// This file mirrors lara/classes/USBDebugToolkit.js byte-for-byte for reference;
+// it is not auto-staged onto the device. If you evaluate a copy manually in a
+// context where lara.x is not preloaded, evaluate it once after the prelude
+// (the guarded IIFE below sets lara.x only if it is not already loaded).
 //
-// Load inside any /script body with:
-//   eval(lara.readFile(lara.home() + '/Documents/lara_research_toolkit.js'));
-// Then use X = lara.x.
+// It only calls primitives exported by the prelude/runtime:
+//   lara.*, lara.rc.*, lara.callNative/callAddr/alloc/memRead/memWrite,
+//   lara.dlsymSigned, lara.sharedSlideInfo, lara.kread64/kwrite64 (and the
+//   8/16/32 width variants), lara.kreadBytes/kwriteBytes, lara.procList, etc.
 //
 // WARNING: this is a research library with raw memory and kernel primitives.
 // The /script endpoint's confirmation gate remains the safety boundary.
@@ -79,15 +84,20 @@
         var out = [];
         for (var i = 0; i < str.length; i++) {
             var c = str.charCodeAt(i);
-            if (c >= 0xD800 && c <= 0xDBFF && i + 1 < str.length) {
-                var c2 = str.charCodeAt(i + 1);
-                if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
-                    var cp = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00);
-                    i++;
-                    out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63),
-                             0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
-                    continue;
+            if (c >= 0xD800 && c <= 0xDBFF) {
+                if (i + 1 < str.length) {
+                    var c2 = str.charCodeAt(i + 1);
+                    if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+                        var cp = 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00);
+                        i++;
+                        out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63),
+                                 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+                        continue;
+                    }
                 }
+                c = 0xFFFD;
+            } else if (c >= 0xDC00 && c <= 0xDFFF) {
+                c = 0xFFFD;
             }
             if (c < 0x80) {
                 out.push(c);
@@ -102,32 +112,33 @@
 
     function stringFromBytes(bytes) {
         var out = '';
-        var i = 0;
-        while (i < bytes.length) {
-            var b = bytes[i++] & 255;
-            if (b < 0x80) {
-                out += String.fromCharCode(b);
-            } else if ((b & 0xE0) === 0xC0 && i < bytes.length) {
-                var b2 = bytes[i++] & 255;
-                out += String.fromCharCode(((b & 31) << 6) | (b2 & 63));
-            } else if ((b & 0xF0) === 0xE0 && i + 1 < bytes.length) {
-                var b3 = bytes[i++] & 255;
-                var b4 = bytes[i++] & 255;
-                out += String.fromCharCode(((b & 15) << 12) | ((b3 & 63) << 6) | (b4 & 63));
-            } else if ((b & 0xF8) === 0xF0 && i + 2 < bytes.length) {
-                var b5 = bytes[i++] & 255;
-                var b6 = bytes[i++] & 255;
-                var b7 = bytes[i++] & 255;
-                var cp = ((b & 7) << 18) | ((b5 & 63) << 12) | ((b6 & 63) << 6) | (b7 & 63);
-                if (cp >= 0x10000) {
-                    cp -= 0x10000;
-                    out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 1023));
-                } else {
-                    out += String.fromCharCode(cp);
-                }
-            } else {
-                out += '\uFFFD';
+        var i = 0, n = bytes.length;
+        while (i < n) {
+            var b = bytes[i] & 255;
+            if (b < 0x80) { out += String.fromCharCode(b); i++; continue; }
+            var need, cp, min;
+            if ((b & 0xE0) === 0xC0) { need = 1; cp = b & 0x1F; min = 0x80; }
+            else if ((b & 0xF0) === 0xE0) { need = 2; cp = b & 0x0F; min = 0x800; }
+            else if ((b & 0xF8) === 0xF0) { need = 3; cp = b & 0x07; min = 0x10000; }
+            else { out += '\uFFFD'; i++; continue; }
+            if (i + need >= n) { out += '\uFFFD'; i++; continue; }
+            var ok = true;
+            for (var k = 1; k <= need; k++) {
+                var bk = bytes[i + k] & 255;
+                if ((bk & 0xC0) !== 0x80) { ok = false; break; }
+                cp = (cp << 6) | (bk & 0x3F);
             }
+            if (!ok) { out += '\uFFFD'; i++; continue; }
+            if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                out += '\uFFFD'; i += 1 + need; continue;
+            }
+            if (cp >= 0x10000) {
+                cp -= 0x10000;
+                out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+            } else {
+                out += String.fromCharCode(cp);
+            }
+            i += 1 + need;
         }
         return out;
     }
@@ -625,34 +636,46 @@
         }
     }
 
+    function stripMethodEncodingPrefix(enc) {
+        enc = String(enc || '').replace(/\0+$/g, '');
+        var pos = 0;
+        while (pos < enc.length && /\s/.test(enc.charAt(pos))) pos++;
+        if (enc.charAt(pos) === '+' || enc.charAt(pos) === '-') pos++;
+        while (pos < enc.length && /\s/.test(enc.charAt(pos))) pos++;
+        return enc.slice(pos).replace(/\s+$/, '');
+    }
+
     function parseMethodEncoding(enc) {
         enc = String(enc || '').replace(/\0+$/g, '');
         if (!enc) throw new Error('empty Objective-C method encoding');
-        var ret = parseTypeAt(enc, 0, 0);
-        var pos = skipOffsetDigits(enc, ret.next);
+        var body = stripMethodEncodingPrefix(enc);
+        if (!body) throw new Error('empty Objective-C method encoding');
+        var ret = parseTypeAt(body, 0, 0);
+        var pos = skipOffsetDigits(body, ret.next);
         var args = [];
-        while (pos < enc.length) {
+        while (pos < body.length) {
             var start = pos;
-            pos = skipQualifiers(enc, pos);
-            if (pos < enc.length && (enc.charAt(pos) === '+' || enc.charAt(pos) === '-' || enc.charAt(pos) === ' ')) {
+            pos = skipQualifiers(body, pos);
+            if (pos < body.length && (body.charAt(pos) === '+' || body.charAt(pos) === '-' || body.charAt(pos) === ' ')) {
                 pos++;
                 continue;
             }
-            if (pos >= enc.length) break;
-            var ar = parseTypeAt(enc, pos, 0);
+            if (pos >= body.length) break;
+            var ar = parseTypeAt(body, pos, 0);
             if (ar.next <= start) throw new Error('cannot parse Objective-C method encoding at ' + start + ': ' + enc);
             args.push(ar.desc);
-            pos = skipOffsetDigits(enc, ar.next);
+            pos = skipOffsetDigits(body, ar.next);
             if (args.length > 128) throw new Error('too many Objective-C method arguments');
         }
-        return { encoding: enc, returnType: ret.desc, args: args, explicitArgCount: Math.max(0, args.length - 2) };
+        return { encoding: enc, bodyEncoding: body, returnType: ret.desc, args: args,
+                 explicitArgCount: Math.max(0, args.length - 2) };
     }
 
     function sanitizeMethodEncoding(enc) {
-        enc = String(enc || '').replace(/\0+$/g, '');
+        var body = stripMethodEncodingPrefix(enc);
         var pos = 0;
-        while (pos < enc.length && QUALIFIERS.indexOf(enc.charAt(pos)) >= 0) pos++;
-        return enc.slice(pos);
+        while (pos < body.length && QUALIFIERS.indexOf(body.charAt(pos)) >= 0) pos++;
+        return body.slice(pos);
     }
 
     function ptrValue(v, label) {
@@ -1051,7 +1074,12 @@
         return p;
     };
     host.free = function (p) { lara.free(X.hx(p)); };
-    host.read = function (p, n) { return lara.readBytes(X.hx(p), Number(parseBig(n))); };
+    host.read = function (p, n) {
+        var len = Number(parseBig(n));
+        if (len === 0) return [];
+        if (!(len > 0) || Math.floor(len) !== len) throw new Error('invalid host read length: ' + n);
+        return lara.readBytes(X.hx(p), len);
+    };
     host.write = function (p, bytes) { lara.writeBytes(X.hx(p), toByteArray(bytes)); };
     host.readCString = function (p, max) {
         return lara.readCString(X.hx(p), max === undefined ? 256 : Number(max));
@@ -1122,7 +1150,8 @@
     host.dispatchAfter = function (ms, signedWork, ctxPtr) {
         var q = host.call('dispatch_get_global_queue', [0, 0]);
         var when = host.call('dispatch_time', [0, parseBig(ms) * 1000000n]);
-        lara.callNative('dispatch_after_f', [when, q, ctxPtr, signedWork]);
+        if (ctxPtr === undefined || ctxPtr === null) ctxPtr = 0n;
+        lara.callNative('dispatch_after_f', [when, q, X.u64(ctxPtr), signedWork]);
     };
     host.delayNotify = function (name, opts) {
         opts = opts || {};
@@ -1181,6 +1210,7 @@
     host.readPtrArray = function (ptr, count, opts) {
         opts = opts || {};
         count = capNumber(count, 0, opts.max || 4096, 'count');
+        if (count <= 0) return [];
         var bytes = host.read(ptr, count * 8);
         var out = [];
         for (var i = 0; i < count; i++) out.push(X.rdU64(bytes, i * 8));
@@ -1291,6 +1321,7 @@
         var p = host.call('class_getName', [X.u64(cls)]);
         return p ? host.readCString(p, 512) : null;
     };
+    hobjc.makeNSString = function (s) { return host.makeNSString(s); };
     hobjc.objectClass = function (obj) { return host.call('object_getClass', [X.u64(obj)]); };
     hobjc.objectClassName = function (obj) { return hobjc.className(hobjc.objectClass(obj)); };
     hobjc.superclass = function (cls) { return host.call('class_getSuperclass', [X.u64(cls)]); };
@@ -1805,6 +1836,32 @@
             try { return kernel.readCString(p, max); } catch (e) { return null; }
         });
     };
+    var kernelStructLayouts = {
+        u8: { size: 1, align: 1 }, i8: { size: 1, align: 1 },
+        u16: { size: 2, align: 2 }, i16: { size: 2, align: 2 },
+        u32: { size: 4, align: 4 }, i32: { size: 4, align: 4 },
+        u64: { size: 8, align: 8 }, i64: { size: 8, align: 8 },
+        f32: { size: 4, align: 4 }, f64: { size: 8, align: 8 },
+        ptr: { size: 8, align: 8 }, pointer: { size: 8, align: 8 },
+        ptrRaw: { size: 8, align: 8 }
+    };
+    function kernelReadStructScalar(type, a) {
+        switch (type) {
+        case 'ptr': case 'pointer': return kernel.readPtr(a);
+        case 'ptrRaw': return kernel.read64Raw(a);
+        case 'u8': return Number(kernel.read8(a));
+        case 'i8': return kernel.readI8(a);
+        case 'u16': return Number(kernel.read16(a) & 0xffffn);
+        case 'i16': return kernel.readI16(a);
+        case 'u32': return Number(kernel.read32(a) & 0xffffffffn);
+        case 'i32': return kernel.readI32(a);
+        case 'u64': return kernel.read64Raw(a);
+        case 'i64': return X.i64(kernel.read64Raw(a));
+        case 'f32': return kernel.readFloat32(a);
+        case 'f64': return kernel.readFloat64(a);
+        }
+        throw new Error('unsupported struct field type: ' + type);
+    }
     kernel.readStruct = function (addr, layout) {
         if (!layout || typeof layout.length !== 'number') throw new Error('layout must be an array');
         var cur = X.u64(addr);
@@ -1812,58 +1869,46 @@
         for (var i = 0; i < layout.length; i++) {
             var item = layout[i];
             if (!item) continue;
-            var name, type, count;
+            var name, type, count, alignOverride;
             if (typeof item === 'string') { name = 'f' + i; type = item; }
             else if (Array.isArray(item)) { name = item[0]; type = item[1]; count = item[2]; }
-            else { name = item.name; type = item.type; count = item.count; }
+            else { name = item.name; type = item.type; count = item.count; alignOverride = item.align; }
+            if (!name) throw new Error('struct field missing name at index ' + i);
             var consumed = 0;
             if (type === 'pad') {
-                consumed = Number(count === undefined ? 1 : count);
+                consumed = capNumber(count === undefined ? 1 : count, 0, 16 * 1024 * 1024, 'pad');
             } else if (type === 'bytes' || type === 'raw') {
-                consumed = Number(count === undefined ? 1 : count);
-                out[name] = kernel.read(cur, consumed);
+                consumed = capNumber(count === undefined ? 1 : count, 0, 16 * 1024 * 1024, 'byte count');
+                out[name] = consumed ? kernel.read(cur, consumed) : [];
             } else if (type === 'cstr') {
-                consumed = Number(count === undefined ? 256 : count);
+                consumed = capNumber(count === undefined ? 256 : count, 1, 1048576, 'cstr max');
                 out[name] = kernel.readString(cur, consumed);
-            } else if (type === 'ptr') {
-                out[name] = kernel.readPtr(cur); consumed = 8;
-            } else if (type === 'ptrRaw') {
-                out[name] = kernel.read64Raw(cur); consumed = 8;
-            } else if (type === 'u8') { out[name] = Number(kernel.read8(cur)); consumed = 1; }
-            else if (type === 'i8') { out[name] = kernel.readI8(cur); consumed = 1; }
-            else if (type === 'u16') { out[name] = Number(kernel.read16(cur) & 0xffffn); consumed = 2; }
-            else if (type === 'i16') { out[name] = kernel.readI16(cur); consumed = 2; }
-            else if (type === 'u32') { out[name] = Number(kernel.read32(cur) & 0xffffffffn); consumed = 4; }
-            else if (type === 'i32') { out[name] = kernel.readI32(cur); consumed = 4; }
-            else if (type === 'u64') { out[name] = kernel.read64Raw(cur); consumed = 8; }
-            else if (type === 'i64') { out[name] = X.i64(kernel.read64Raw(cur)); consumed = 8; }
-            else if (type === 'f32') { out[name] = kernel.readFloat32(cur); consumed = 4; }
-            else if (type === 'f64') { out[name] = kernel.readFloat64(cur); consumed = 8; }
-            else if (type === 'ptr' || type === 'pointer') { out[name] = kernel.readPtr(cur); consumed = 8; }
-            else throw new Error('unsupported struct field type: ' + type);
-            if (item && typeof item === 'object' && item.count !== undefined && item.count > 1 &&
-                type !== 'bytes' && type !== 'raw' && type !== 'cstr' && type !== 'pad') {
-                // repeat typed scalar/pointer fields into an array
-                var reps = capNumber(item.count, 1, 4096, 'count');
-                var arr = [out[name]];
-                var step = consumed;
-                for (var r = 1; r < reps; r++) {
-                    var p = X.add(cur, step * r);
-                    if (type === 'ptr') arr.push(kernel.readPtr(p));
-                    else if (type === 'ptrRaw') arr.push(kernel.read64Raw(p));
-                    else if (type === 'u8') arr.push(Number(kernel.read8(p)));
-                    else if (type === 'i8') arr.push(kernel.readI8(p));
-                    else if (type === 'u16') arr.push(Number(kernel.read16(p) & 0xffffn));
-                    else if (type === 'i16') arr.push(kernel.readI16(p));
-                    else if (type === 'u32') arr.push(Number(kernel.read32(p) & 0xffffffffn));
-                    else if (type === 'i32') arr.push(kernel.readI32(p));
-                    else if (type === 'u64') arr.push(kernel.read64Raw(p));
-                    else if (type === 'i64') arr.push(X.i64(kernel.read64Raw(p)));
-                    else if (type === 'f32') arr.push(kernel.readFloat32(p));
-                    else if (type === 'f64') arr.push(kernel.readFloat64(p));
+            } else {
+                var info = kernelStructLayouts[type];
+                if (!info) throw new Error('unsupported struct field type: ' + type);
+                var align = info.align;
+                if (alignOverride !== undefined) {
+                    align = capNumber(alignOverride, 1, 4096, 'align');
                 }
-                out[name] = arr;
-                consumed = step * reps;
+                if (align > 1) {
+                    var rem = Number(cur % BigInt(align));
+                    if (rem !== 0) cur = X.add(cur, align - rem);
+                }
+                var reps = count === undefined ? 1 : capNumber(count, 0, 4096, 'count');
+                if (reps === 0) {
+                    out[name] = [];
+                    consumed = 0;
+                } else if (reps === 1) {
+                    out[name] = kernelReadStructScalar(type, cur);
+                    consumed = info.size;
+                } else {
+                    var arr = [];
+                    for (var r = 0; r < reps; r++) {
+                        arr.push(kernelReadStructScalar(type, X.add(cur, r * info.size)));
+                    }
+                    out[name] = arr;
+                    consumed = info.size * reps;
+                }
             }
             cur = X.add(cur, consumed);
         }
@@ -2247,7 +2292,11 @@
         var fd = null;
         var parts = [];
         try {
-            fd = X.i64(rc.callSymbol(process, 'open', [pstr, 0, 0]));
+            // POSIX open() returns int; sign-extend the low 32 bits explicitly
+            // because arm64 does not guarantee sign extension in the upper bits.
+            var openRet = X.u64(rc.callSymbol(process, 'open', [pstr, 0, 0]));
+            var openLo = openRet & 0xffffffffn;
+            fd = openLo >= 0x80000000n ? openLo - 0x100000000n : openLo;
             if (fd < 0n) throw new Error('target open failed: ' + fd.toString());
             buf = rc.alloc(process, chunk);
             var off = offset, left = length;
@@ -2255,8 +2304,7 @@
                 var want = left < BigInt(chunk) ? Number(left) : chunk;
                 var n = X.i64(rc.callSymbol(process, 'pread', [fd, buf, want, off]));
                 if (n <= 0n) break;
-                var bytes = rc.readBytes(process, buf, Number(n));
-                for (var i = 0; i < bytes.length; i++) parts.push(bytes[i]);
+                parts.push(rc.readBytes(process, buf, Number(n)));
                 off += n;
                 left -= n;
             }
@@ -2819,15 +2867,26 @@
         }
         return null;
     };
-    rc.macho = function (process, match) {
+    rc.macho = function (process, match, opts) {
+        opts = opts || {};
         var img = rc.image(process, match);
         if (!img) throw new Error('image not found in target: ' + match);
-        var hdr = rc.readBytes(process, img.header, 32);
+        var maxCommands = capNumber(opts.maxCommands === undefined ? 65536 : opts.maxCommands,
+                                    1, 65536, 'maxCommands');
+        var maxLoadCommandBytes = capNumber(
+            opts.maxLoadCommandBytes === undefined ? 16 * 1024 * 1024 : opts.maxLoadCommandBytes,
+            32, 64 * 1024 * 1024, 'maxLoadCommandBytes');
+        var hdr = rc.copyOut(process, img.header, 32, { max: 32 });
+        if (hdr.length < 32) throw new Error('short Mach-O header read at ' + X.hx(img.header));
         var magic = X.rdU32(hdr, 0);
         if (magic !== 0xFEEDFACF) throw new Error('not a 64-bit little-endian Mach-O at ' + X.hx(img.header) + ': magic=' + X.hx(magic));
         var ncmds = X.rdU32(hdr, 16);
         var sizeofcmds = X.rdU32(hdr, 20);
-        var cmds = rc.readBytes(process, X.add(img.header, 32), sizeofcmds);
+        if (ncmds > maxCommands) throw new Error('Mach-O has too many load commands: ' + ncmds + ' > ' + maxCommands);
+        if (sizeofcmds > maxLoadCommandBytes) throw new Error('Mach-O load commands too large: ' + sizeofcmds + ' > ' + maxLoadCommandBytes);
+        var cmds = sizeofcmds
+            ? rc.copyOut(process, X.add(img.header, 32), sizeofcmds, { max: maxLoadCommandBytes })
+            : [];
         var segs = []; var sects = []; var symtab = null; var uuid = null;
         var off = 0;
         for (var i = 0; i < ncmds; i++) {
@@ -2897,19 +2956,40 @@
             if (m._symMap) return m._symMap;
             var map = {};
             if (symtab && symtab.nsyms > 0) {
+                var maxSymbols = capNumber(opts.maxSymbols === undefined ? 2000000 : opts.maxSymbols,
+                                           1, 2000000, 'maxSymbols');
+                if (symtab.nsyms > maxSymbols) {
+                    throw new Error('symbol table too large: ' + symtab.nsyms + ' > ' + maxSymbols);
+                }
+                var maxStrTable = capNumber(
+                    opts.maxStringTableBytes === undefined ? 64 * 1024 * 1024 : opts.maxStringTableBytes,
+                    1, 64 * 1024 * 1024, 'maxStringTableBytes');
+                if (symtab.strsize > maxStrTable) {
+                    throw new Error('string table too large: ' + symtab.strsize + ' > ' + maxStrTable);
+                }
+                var maxName = capNumber(
+                    opts.maxSymbolNameBytes === undefined ? 4096 : opts.maxSymbolNameBytes,
+                    1, 65536, 'maxSymbolNameBytes');
+                var tableBytes = symtab.nsyms * 16;
+                if (tableBytes > 64 * 1024 * 1024) {
+                    throw new Error('symbol table bytes too large: ' + tableBytes);
+                }
                 var symAddr = m.fileOffToAddr(symtab.symoff);
                 var strAddr = m.fileOffToAddr(symtab.stroff);
                 if (symAddr !== null && strAddr !== null) {
-                    var table = rc.readBytes(process, symAddr, symtab.nsyms * 16);
-                    var strtab = rc.readBytes(process, strAddr, symtab.strsize);
+                    var table = rc.copyOut(process, symAddr, tableBytes, { max: 64 * 1024 * 1024 });
+                    var strtab = symtab.strsize
+                        ? rc.copyOut(process, strAddr, symtab.strsize, { max: maxStrTable })
+                        : [];
                     for (var j = 0; j < symtab.nsyms; j++) {
                         var o = j * 16;
+                        if (o + 16 > table.length) break;
                         var strx = X.rdU32(table, o);
                         var ntype = table[o + 4] & 255;
                         var nval = X.rdU64(table, o + 8);
                         if (strx >= strtab.length) continue;
                         if ((ntype & 0xE0) !== 0) continue; // skip stab
-                        var name = bytesToCString(strtab.slice(strx, Math.min(strtab.length, strx + 512)));
+                        var name = bytesToCString(strtab.slice(strx, Math.min(strtab.length, strx + maxName)));
                         if (!name) continue;
                         if ((ntype & 0x0E) === 0 && nval === 0n) continue; // undefined
                         map[name] = X.u64(nval + m.slide);
@@ -4201,6 +4281,7 @@
         check('sha256', X.sha256('abc') === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', X.sha256('abc'));
         var rt = X.bytesFromString('hello \u2713 world');
         check('utf8', X.stringFromBytes(rt) === 'hello \u2713 world');
+        check('utf8.invalid', X.stringFromBytes([0xff, 0x61, 0xfe]) === '\uFFFD' + 'a' + '\uFFFD');
         check('base64', X.bytesToHex(X.base64ToBytes(X.bytesToBase64([0, 1, 2, 250, 255]))) === '000102faff');
         check('version', X.__toolkit === '2026-12-28.2', X.__toolkit);
         check('namespaces', !!(X.util && X.crypto && X.fs && X.sys && X.apps && X.mach && X.objc &&
@@ -4220,6 +4301,14 @@
             var enc = X.objc.parseEncoding('@16@0:8q16');
             check('objc.parseEncoding', enc.returnType.kind === 'object' &&
                   enc.explicitArgCount === 1 && enc.args[2].kind === 'longlong', enc);
+            var signEnc = X.objc.parseEncoding('+@16@0:8');
+            check('objc.methodSign', signEnc.returnType.kind === 'object' &&
+                  signEnc.explicitArgCount === 0 &&
+                  X.objc.sanitizeEncoding('+@16@0:8') === '@16@0:8',
+                  { signEnc: signEnc, sanitized: X.objc.sanitizeEncoding('+@16@0:8') });
+            var minusEnc = X.objc.parseEncoding('- i16@0:8');
+            check('objc.methodSignMinus', minusEnc.returnType.kind === 'int' &&
+                  minusEnc.explicitArgCount === 0, minusEnc);
             var st = X.objc.parseType('{CGPoint="x"d"y"d}');
             check('objc.structType', st.kind === 'struct' && st.size === 16 &&
                   st.fields.length === 2 && st.fields[1].offset === 8, st);
@@ -4255,6 +4344,10 @@
             host.free(p);
             check('host.allocString/readCString', s === 'lara-toolkit', s);
         } catch (e) { check('host.allocString/readCString', false, String(e)); }
+        try {
+            check('host.readPtrArray(0)', host.readPtrArray(0, 0).length === 0 &&
+                                          host.readCStringArray(0, 0).length === 0);
+        } catch (e) { check('host.readPtrArray(0)', false, String(e)); }
         try {
             check('host.call(getpid)', host.call('getpid', []) === host.getpid());
         } catch (e) { check('host.call(getpid)', false, String(e)); }
