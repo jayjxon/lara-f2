@@ -102,18 +102,12 @@ private enum ScreenTimeBridge {
     static func abortedError() -> NSError {
         NSError(domain: "LaraScreenTime", code: 2,
                 userInfo: [NSLocalizedDescriptionKey:
-                    "Screen Time operation aborted: RemoteCall session or app lifecycle changed"])
+                    L("Screen Time operation aborted: RemoteCall session or app lifecycle changed")])
     }
 
     static func isSessionFailure(_ err: NSError?) -> Bool {
         guard let err = err else { return false }
-        if err.domain != "LaraScreenTime" { return false }
-        let message = err.localizedDescription.lowercased()
-        let markers = [
-            "remotecall", "screentimeagent", "not alive", "broken", "no longer alive",
-            "session", "kernel read/write", "attach", "springboard", "initialize system"
-        ]
-        return markers.contains { message.contains($0) }
+        return err.domain == "LaraScreenTime"
     }
 }
 
@@ -149,30 +143,30 @@ private func screenTimeTimeRange(startHour: Int, startMinute: Int, endHour: Int,
 
 private func screenTimeWeekdayLabel(_ day: Int) -> String {
     if day >= 0 && day < screenTimeWeekdayNames.count {
-        return screenTimeWeekdayNames[day]
+        return L(screenTimeWeekdayNames[day])
     }
-    return "Day \(day)"
+    return LF("Day %d", day)
 }
 
 private func screenTimeShortWeekdayLabel(_ day: Int) -> String {
     if day >= 0 && day < screenTimeShortWeekdayNames.count {
-        return screenTimeShortWeekdayNames[day]
+        return L(screenTimeShortWeekdayNames[day])
     }
-    return "D\(day)"
+    return LF("D%d", day)
 }
 
 private func screenTimeWeekdaySummary(_ days: [Int]) -> String {
     let sorted = Array(Set(days)).sorted()
-    if sorted.isEmpty { return "none" }
-    if sorted.count == 7 { return "every day" }
+    if sorted.isEmpty { return L("none") }
+    if sorted.count == 7 { return L("every day") }
     return sorted.map { screenTimeWeekdayLabel($0) }.joined(separator: ", ")
 }
 
 private func screenTimeDowntimeBehaviorLabel(_ mode: String) -> String {
     switch mode.lowercased() {
-    case "ask": return "Ask for More Time"
-    case "block": return "Block at Downtime"
-    default: return mode.isEmpty ? "Unknown" : mode
+    case "ask": return L("Ask for More Time")
+    case "block": return L("Block at Downtime")
+    default: return mode.isEmpty ? L("Unknown") : mode
     }
 }
 
@@ -188,7 +182,7 @@ private func screenTimeDowntimeScheduleSummary(_ info: ScreenTimeDowntimeInfo) -
         }
     }
     let active = days.filter { $0.active }
-    if active.isEmpty { return "No active days" }
+    if active.isEmpty { return L("No active days") }
     let first = active[0]
     let allSame = active.allSatisfy {
         $0.startHour == first.startHour && $0.startMinute == first.startMinute &&
@@ -317,24 +311,24 @@ struct ScreenTimeView: View {
         List {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("EXPERIMENTAL", systemImage: "exclamationmark.triangle.fill")
+                    Label(L("EXPERIMENTAL"), systemImage: "exclamationmark.triangle.fill")
                         .font(.headline)
                         .foregroundColor(.red)
-                    Text("This editor modifies private Screen Time blueprint payloads, Always Allowed apps, Downtime schedules, and Eye Relief / Screen Distance settings through ScreenTimeAgent's private API. It can alter ANY restriction key, blueprint configuration, or eye-relief organization setting. Changes may apply asynchronously after CoreData is saved and read back; the old payloads/states are backed up to Documents/ScreenTimeBackups before writing (last 30 kept, save aborts if the backup fails). Incorrect edits can break Screen Time or system behavior.")
+                    Text(L("This editor modifies private Screen Time blueprint payloads, Always Allowed apps, Downtime schedules, and Eye Relief / Screen Distance settings through ScreenTimeAgent's private API. It can alter ANY restriction key, blueprint configuration, or eye-relief organization setting. Changes may apply asynchronously after CoreData is saved and read back; the old payloads/states are backed up to Documents/ScreenTimeBackups before writing (last 30 kept, save aborts if the backup fails). Incorrect edits can break Screen Time or system behavior."))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
             }
 
             if !isAvailable {
-                Section(header: HeaderLabel(text: "Unavailable", icon: "exclamationmark.triangle")) {
-                    Text("Screen Time restriction editing is unavailable. Run Exploit and Initialize System, then initialize a live SpringBoard RemoteCall session first.")
+                Section(header: HeaderLabel(text: L("Unavailable"), icon: "exclamationmark.triangle")) {
+                    Text(L("Screen Time restriction editing is unavailable. Run Exploit and Initialize System, then initialize a live SpringBoard RemoteCall session first."))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
             } else {
-                Section(header: HeaderLabel(text: "Eye Relief / Screen Distance", icon: "eye")) {
-                    Text("Toggles isEyeReliefEnabled on OrganizationSettings rows, verifies the CoreData save, then applies the change through ScreenTimeAgent's Eye Relief state writer (ManagedSettings eyeRelief.forceScreenDistanceOn). If the writer fails, the database value is rolled back to its previous value.")
+                Section(header: HeaderLabel(text: L("Eye Relief / Screen Distance"), icon: "eye")) {
+                    Text(L("Toggles isEyeReliefEnabled on OrganizationSettings rows, verifies the CoreData save, then applies the change through ScreenTimeAgent's Eye Relief state writer (ManagedSettings eyeRelief.forceScreenDistanceOn). If the writer fails, the database value is rolled back to its previous value."))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     if let err = eyeErrorMessage {
@@ -343,7 +337,7 @@ struct ScreenTimeView: View {
                             .foregroundColor(.red)
                     }
                     if eyeItems.isEmpty && !isLoading && eyeErrorMessage == nil {
-                        Text("No Eye Relief / Screen Distance settings rows returned.")
+                        Text(L("No Eye Relief / Screen Distance settings rows returned."))
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
@@ -362,10 +356,10 @@ struct ScreenTimeView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.entity)
                                     .font(.system(.footnote, design: .monospaced))
-                                Text(item.uniqueIdentifier.isEmpty ? "(no uniqueIdentifier)" : item.uniqueIdentifier)
+                                Text(item.uniqueIdentifier.isEmpty ? L("(no uniqueIdentifier)") : item.uniqueIdentifier)
                                     .font(.caption)
                                     .foregroundColor(.secondary)
-                                Text("isEyeReliefEnabled = \(item.isEnabled ? "true" : "false")")
+                                Text(LF("isEyeReliefEnabled = %@", item.isEnabled ? "true" : "false"))
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             }
@@ -375,30 +369,30 @@ struct ScreenTimeView: View {
                     if let busy = eyeBusyKey {
                         HStack(spacing: 8) {
                             ProgressView()
-                            Text("Updating \(busy)…")
+                            Text(LF("Updating %@…", busy))
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                         }
                     }
                 }
-                .confirmationDialog("Change Eye Relief / Screen Distance?",
+                .confirmationDialog(L("Change Eye Relief / Screen Distance?"),
                                     isPresented: $showEyeConfirm,
                                     titleVisibility: .visible) {
-                    Button(pendingEyeValue ? "Enable Eye Relief" : "Disable Eye Relief", role: .destructive) {
+                    Button(pendingEyeValue ? L("Enable Eye Relief") : L("Disable Eye Relief"), role: .destructive) {
                         if let item = self.pendingEyeItem {
                             self.applyEyeRelief(item, enabled: self.pendingEyeValue)
                         }
                         self.pendingEyeItem = nil
                     }
-                    Button("Cancel", role: .cancel) {
+                    Button(L("Cancel"), role: .cancel) {
                         self.pendingEyeItem = nil
                     }
                 } message: {
-                    Text("This immediately changes the Screen Distance setting on this device.")
+                    Text(L("This immediately changes the Screen Distance setting on this device."))
                 }
 
-                Section(header: HeaderLabel(text: "Always Allowed Apps", icon: "checkmark.circle")) {
-                    Text("Edits Payload.Apps on the always_allow_app_configuration_* BlueprintConfiguration row (com.apple.configuration.policy.application). ExemptApps and Mode are preserved, ServerHash is recomputed, older payloads are backed up, and other rows are verified unchanged before the edit is accepted.")
+                Section(header: HeaderLabel(text: L("Always Allowed Apps"), icon: "checkmark.circle")) {
+                    Text(L("Edits Payload.Apps on the always_allow_app_configuration_* BlueprintConfiguration row (com.apple.configuration.policy.application). ExemptApps and Mode are preserved, ServerHash is recomputed, older payloads are backed up, and other rows are verified unchanged before the edit is accepted."))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     if let err = alwaysAllowedErrorMessage {
@@ -409,17 +403,17 @@ struct ScreenTimeView: View {
                     if isLoading && alwaysAllowedItems.isEmpty {
                         HStack(spacing: 8) {
                             ProgressView()
-                            Text("Loading Always Allowed rows from ScreenTimeAgent…")
+                            Text(L("Loading Always Allowed rows from ScreenTimeAgent…"))
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                         }
                     }
                     if alwaysAllowedItems.isEmpty && !isLoading && alwaysAllowedErrorMessage == nil {
-                        Text("No Always Allowed application configuration row returned.")
+                        Text(L("No Always Allowed application configuration row returned."))
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
-                    Text("Common defaults: com.apple.mobilephone, com.apple.MobileSMS, com.apple.facetime, com.apple.Maps, com.roooot.lara")
+                    Text(L("Common defaults: com.apple.mobilephone, com.apple.MobileSMS, com.apple.facetime, com.apple.Maps, com.roooot.lara"))
                         .font(.caption2)
                         .foregroundColor(.secondary)
                     ForEach(alwaysAllowedItems) { item in
@@ -433,8 +427,8 @@ struct ScreenTimeView: View {
                     }
                 }
 
-                Section(header: HeaderLabel(text: "Downtime", icon: "moon")) {
-                    Text("Reads the bedtime_activation_* Blueprint (type downtime), its per-day BlueprintSchedule fields, and the bedtime_configuration_* behavior mode. Saving can toggle Downtime, edit each day's start/end independently, and change Ask/Block behavior; old schedule and policy payload values are backed up before saving.")
+                Section(header: HeaderLabel(text: L("Downtime"), icon: "moon")) {
+                    Text(L("Reads the bedtime_activation_* Blueprint (type downtime), its per-day BlueprintSchedule fields, and the bedtime_configuration_* behavior mode. Saving can toggle Downtime, edit each day's start/end independently, and change Ask/Block behavior; old schedule and policy payload values are backed up before saving."))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     if let err = downtimeErrorMessage {
@@ -445,7 +439,7 @@ struct ScreenTimeView: View {
                     if isLoading && downtimeInfo == nil {
                         HStack(spacing: 8) {
                             ProgressView()
-                            Text("Loading Downtime settings from ScreenTimeAgent…")
+                            Text(L("Loading Downtime settings from ScreenTimeAgent…"))
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                         }
@@ -454,10 +448,10 @@ struct ScreenTimeView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(info.identifier)
                                 .font(.system(.footnote, design: .monospaced))
-                            Text(info.type.isEmpty ? "(unknown type)" : "type: \(info.type)")
+                            Text(info.type.isEmpty ? L("(unknown type)") : LF("type: %@", info.type))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                            Text("enabled = \(info.enabled ? "true" : "false")")
+                            Text(LF("enabled = %@", info.enabled ? "true" : "false"))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                             if info.schedulePresent {
@@ -466,36 +460,36 @@ struct ScreenTimeView: View {
                                         .font(.caption2)
                                         .foregroundColor(.secondary)
                                     if info.mixedSchedule {
-                                        Text("Per-day times differ")
+                                        Text(L("Per-day times differ"))
                                             .font(.caption2)
                                             .foregroundColor(.orange)
                                     }
                                 } else {
-                                    Text("BlueprintSchedule present with no active days")
+                                    Text(L("BlueprintSchedule present with no active days"))
                                         .font(.caption2)
                                         .foregroundColor(.secondary)
                                 }
                             } else {
-                                Text("No BlueprintSchedule attached")
+                                Text(L("No BlueprintSchedule attached"))
                                     .font(.caption2)
                                     .foregroundColor(.orange)
                             }
                             if info.policyAvailable {
                                 let mode = info.behaviorMode.isEmpty ? info.policyMode : info.behaviorMode
-                                Text("Behavior: \(screenTimeDowntimeBehaviorLabel(mode)) (\(mode)) · \(info.policyIdentifier)")
+                                Text(LF("Behavior: %@ (%@) · %@", screenTimeDowntimeBehaviorLabel(mode), mode, info.policyIdentifier))
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                                 if !info.policyWarning.isEmpty {
-                                    Text("Policy warning: \(info.policyWarning)")
+                                    Text(LF("Policy warning: %@", info.policyWarning))
                                         .font(.caption2)
                                         .foregroundColor(.orange)
                                 }
                             } else if !info.policyError.isEmpty {
-                                Text("Behavior mode unavailable: \(info.policyError)")
+                                Text(LF("Behavior mode unavailable: %@", info.policyError))
                                     .font(.caption2)
                                     .foregroundColor(.orange)
                             } else {
-                                Text("Downtime behavior mode unavailable")
+                                Text(L("Downtime behavior mode unavailable"))
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             }
@@ -506,17 +500,17 @@ struct ScreenTimeView: View {
                                 self.downtimeInfo = updated
                             }
                         } label: {
-                            Label("Edit Downtime Settings", systemImage: "slider.horizontal.3")
+                            Label(L("Edit Downtime Settings"), systemImage: "slider.horizontal.3")
                         }
                         .disabled(isGloballyBusy)
                     } else if !isLoading && downtimeErrorMessage == nil {
-                        Text("No downtime blueprint returned.")
+                        Text(L("No downtime blueprint returned."))
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
                 }
 
-                Section(header: HeaderLabel(text: "Blueprint Configurations", icon: "list.bullet.rectangle")) {
+                Section(header: HeaderLabel(text: L("Blueprint Configurations"), icon: "list.bullet.rectangle")) {
                     if let err = errorMessage {
                         Text(err)
                             .font(.footnote)
@@ -525,7 +519,7 @@ struct ScreenTimeView: View {
                     if isLoading {
                         HStack(spacing: 8) {
                             ProgressView()
-                            Text("Loading BlueprintConfiguration rows from ScreenTimeAgent…")
+                            Text(L("Loading BlueprintConfiguration rows from ScreenTimeAgent…"))
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                         }
@@ -533,12 +527,12 @@ struct ScreenTimeView: View {
                     Button {
                         load()
                     } label: {
-                        Label("Reload Rows", systemImage: "arrow.clockwise")
+                        Label(L("Reload Rows"), systemImage: "arrow.clockwise")
                     }
                     .disabled(isGloballyBusy)
 
                     if items.isEmpty && !isLoading && errorMessage == nil {
-                        Text("No BlueprintConfiguration rows returned.")
+                        Text(L("No BlueprintConfiguration rows returned."))
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
@@ -552,7 +546,7 @@ struct ScreenTimeView: View {
                                 Text(item.identifier)
                                     .font(.system(.footnote, design: .monospaced))
                                     .foregroundColor(item.errorText == nil ? .primary : .orange)
-                                Text(item.type.isEmpty ? "(unknown type)" : item.type)
+                                Text(item.type.isEmpty ? L("(unknown type)") : item.type)
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                 if let err = item.errorText {
@@ -560,7 +554,7 @@ struct ScreenTimeView: View {
                                         .font(.caption2)
                                         .foregroundColor(.red)
                                 } else if item.payloadSize > 0 {
-                                    Text("\(item.payloadSize) bytes")
+                                    Text(LF("%d bytes", item.payloadSize))
                                         .font(.caption2)
                                         .foregroundColor(.secondary)
                                 }
@@ -585,7 +579,7 @@ struct ScreenTimeView: View {
 
     private func load() {
         guard let proc = ScreenTimeBridge.usableProc(mgr) else {
-            errorMessage = "Screen Time editing is unavailable. Run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
+            errorMessage = L("Screen Time editing is unavailable. Run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first.")
             return
         }
         let generation = mgr.lifecycleGeneration
@@ -737,7 +731,7 @@ struct ScreenTimeView: View {
 
     private func applyEyeRelief(_ item: ScreenTimeEyeReliefItem, enabled: Bool) {
         guard let proc = ScreenTimeBridge.usableProc(mgr) else {
-            eyeErrorMessage = "Screen Time editing is unavailable. Run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
+            eyeErrorMessage = L("Screen Time editing is unavailable. Run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first.")
             return
         }
         eyeErrorMessage = nil
@@ -769,7 +763,7 @@ struct ScreenTimeView: View {
                         self.eyeItems[idx].isEnabled = enabled
                     }
                 } else {
-                    self.eyeErrorMessage = err?.localizedDescription ?? "Failed to update eye-relief setting"
+                    self.eyeErrorMessage = err?.localizedDescription ?? L("Failed to update eye-relief setting")
                 }
             }
         }
@@ -817,16 +811,16 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
                     .foregroundColor(.secondary)
             }
             if !item.mode.isEmpty {
-                Text("Mode preserved: \(item.mode)")
+                Text(LF("Mode preserved: %@", item.mode))
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
             if item.exemptApps.isEmpty {
-                Text("ExemptApps preserved (empty)")
+                Text(L("ExemptApps preserved (empty)"))
                     .font(.caption2)
                     .foregroundColor(.secondary)
             } else {
-                Text("ExemptApps preserved: \(item.exemptApps.joined(separator: ", "))")
+                Text(LF("ExemptApps preserved: %@", item.exemptApps.joined(separator: ", ")))
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -842,7 +836,7 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
             }
             if item.errorText == nil {
                 if apps.isEmpty {
-                    Text("No Always Allowed apps configured.")
+                    Text(L("No Always Allowed apps configured."))
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -859,22 +853,22 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
                         }
                         .buttonStyle(.borderless)
                         .disabled(isLocked)
-                        .accessibilityLabel("Remove \(app)")
+                        .accessibilityLabel(LF("Remove %@", app))
                     }
                 }
                 HStack(spacing: 8) {
-                    TextField("com.example.app", text: $newBundleID)
+                    TextField(L("com.example.app"), text: $newBundleID)
                         .font(.system(.footnote, design: .monospaced))
                         .autocorrectionDisabled(true)
                         .textInputAutocapitalization(.never)
                         .disabled(isLocked)
-                    Button("Add") {
+                    Button(L("Add")) {
                         addBundleID()
                     }
                     .disabled(isLocked || newBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if apps != originalApps {
-                    Text("Unsaved changes")
+                    Text(L("Unsaved changes"))
                         .font(.caption)
                         .foregroundColor(.orange)
                 }
@@ -884,25 +878,25 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
                     if isSaving {
                         HStack(spacing: 8) {
                             ProgressView()
-                            Text("Saving…")
+                            Text(L("Saving…"))
                         }
                     } else {
-                        Label("Save Always Allowed Apps", systemImage: "square.and.arrow.down")
+                        Label(L("Save Always Allowed Apps"), systemImage: "square.and.arrow.down")
                     }
                 }
                 .disabled(isLocked || apps == originalApps)
             }
         }
         .padding(.vertical, 4)
-        .confirmationDialog("Save Always Allowed apps?",
+        .confirmationDialog(L("Save Always Allowed apps?"),
                             isPresented: $showSaveConfirm,
                             titleVisibility: .visible) {
-            Button("Save Always Allowed Apps", role: .destructive) {
+            Button(L("Save Always Allowed Apps"), role: .destructive) {
                 save()
             }
-            Button("Cancel", role: .cancel) {}
+            Button(L("Cancel"), role: .cancel) {}
         } message: {
-            Text("This immediately updates the Always Allowed app payload for this row.")
+            Text(L("This immediately updates the Always Allowed app payload for this row."))
         }
         .onChange(of: item.apps) { newApps in
             // Only adopt parent reload data when the user has no unsaved edits
@@ -934,12 +928,12 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
         let candidate = newBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !candidate.isEmpty else { return }
         guard isValidBundleID(candidate) else {
-            errorMessage = "Invalid bundle ID syntax: \(candidate)"
+            errorMessage = LF("Invalid bundle ID syntax: %@", candidate)
             successMessage = nil
             return
         }
         if apps.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
-            errorMessage = "Bundle ID is already in the list: \(candidate)"
+            errorMessage = LF("Bundle ID is already in the list: %@", candidate)
             successMessage = nil
             return
         }
@@ -959,7 +953,7 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
         errorMessage = nil
         successMessage = nil
         guard let proc = ScreenTimeBridge.usableProc(mgr) else {
-            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
+            errorMessage = L("Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first.")
             return
         }
         let targetIdentifier = item.identifier
@@ -987,7 +981,7 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
                 if ok {
                     self.originalApps = targetApps
                     self.apps = targetApps
-                    self.successMessage = "Saved and read back from ScreenTime CoreData. Screen Time may apply changes asynchronously."
+                    self.successMessage = L("Saved and read back from ScreenTime CoreData. Screen Time may apply changes asynchronously.")
                     let updated = ScreenTimeAlwaysAllowedItem(identifier: self.item.identifier,
                                                               type: self.item.type,
                                                               dsid: self.item.dsid,
@@ -999,7 +993,7 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
                                                               id: self.item.id)
                     self.onSaved(updated)
                 } else {
-                    self.errorMessage = err?.localizedDescription ?? "Failed to save Always Allowed apps"
+                    self.errorMessage = err?.localizedDescription ?? L("Failed to save Always Allowed apps")
                 }
             }
         }
@@ -1224,67 +1218,67 @@ struct ScreenTimeDowntimeEditorView: View {
                     Text(baseInfo.identifier)
                         .font(.system(.footnote, design: .monospaced))
                     if !baseInfo.type.isEmpty {
-                        Text("type: \(baseInfo.type)")
+                        Text(LF("type: %@", baseInfo.type))
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
-                    Text("Save writes the Downtime blueprint and reads it back from ScreenTime CoreData. Old schedule and behavior payload are backed up as a plist in Documents/ScreenTimeBackups before saving (save aborts if backup fails); Screen Time may apply changes asynchronously.")
+                    Text(L("Save writes the Downtime blueprint and reads it back from ScreenTime CoreData. Old schedule and behavior payload are backed up as a plist in Documents/ScreenTimeBackups before saving (save aborts if backup fails); Screen Time may apply changes asynchronously."))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
             }
 
-            Section(header: HeaderLabel(text: "Downtime Enabled", icon: "moon.fill")) {
-                Toggle("Enable Downtime", isOn: $enabled)
+            Section(header: HeaderLabel(text: L("Downtime Enabled"), icon: "moon.fill")) {
+                Toggle(L("Enable Downtime"), isOn: $enabled)
                     .disabled(isWorking || isGloballyLoading)
                     .onChange(of: enabled) { _ in self.successMessage = nil }
             }
 
-            Section(header: HeaderLabel(text: "Behavior Mode", icon: "hand.raised")) {
+            Section(header: HeaderLabel(text: L("Behavior Mode"), icon: "hand.raised")) {
                 if baseInfo.policyAvailable {
-                    Picker("Behavior Mode", selection: $policyModeSelection) {
-                        Text("Ask for More Time (Ask)").tag("Ask")
-                        Text("Block at Downtime (Block)").tag("Block")
+                    Picker(L("Behavior Mode"), selection: $policyModeSelection) {
+                        Text(L("Ask for More Time (Ask)")).tag("Ask")
+                        Text(L("Block at Downtime (Block)")).tag("Block")
                     }
                     .disabled(isWorking || isGloballyLoading)
                     .onChange(of: policyModeSelection) { _ in self.successMessage = nil }
-                    Text("Current saved mode: \(screenTimeDowntimeBehaviorLabel(currentPolicyMode)) (\(currentPolicyMode)) · \(baseInfo.policyIdentifier)")
+                    Text(LF("Current saved mode: %@ (%@) · %@", screenTimeDowntimeBehaviorLabel(currentPolicyMode), currentPolicyMode, baseInfo.policyIdentifier))
                         .font(.caption)
                         .foregroundColor(.secondary)
                     if !policySelectionValid {
-                        Text("Current mode \"\(policyModeSelection)\" is not Ask or Block; choose a supported mode to change it.")
+                        Text(LF("Current mode \"%@\" is not Ask or Block; choose a supported mode to change it.", policyModeSelection))
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
                     if !baseInfo.policyWarning.isEmpty {
-                        Text("Policy warning: \(baseInfo.policyWarning)")
+                        Text(LF("Policy warning: %@", baseInfo.policyWarning))
                             .font(.caption2)
                             .foregroundColor(.orange)
                     }
                     if !baseInfo.policyCategories.isEmpty || !baseInfo.policyCategoriesVersion2.isEmpty {
-                        Text("Policy categories preserved (\(baseInfo.policyCategories.count) / v2: \(baseInfo.policyCategoriesVersion2.count))")
+                        Text(LF("Policy categories preserved (%d / v2: %d)", baseInfo.policyCategories.count, baseInfo.policyCategoriesVersion2.count))
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
-                    Text("Saving changes only Payload.Mode; Categories, CategoriesVersion2, ExemptApps, and all other keys are preserved and ServerHash is recomputed.")
+                    Text(L("Saving changes only Payload.Mode; Categories, CategoriesVersion2, ExemptApps, and all other keys are preserved and ServerHash is recomputed."))
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 } else {
                     Text(baseInfo.policyError.isEmpty
-                         ? "Downtime policy configuration row unavailable; behavior mode editing is disabled. Enabled/schedule edits can still be saved."
-                         : "Downtime policy mode unavailable: \(baseInfo.policyError). Enabled/schedule edits can still be saved.")
+                         ? L("Downtime policy configuration row unavailable; behavior mode editing is disabled. Enabled/schedule edits can still be saved.")
+                         : LF("Downtime policy mode unavailable: %@. Enabled/schedule edits can still be saved.", baseInfo.policyError))
                         .font(.footnote)
                         .foregroundColor(.orange)
                 }
             }
 
             if baseInfo.schedulePresent {
-                Section(header: HeaderLabel(text: "Schedule (Per Day)", icon: "clock")) {
-                    Text("Screen Time stores these as floating GMT year-1 timestamps. Times below are shown and saved as floating wall-clock values with no local timezone conversion.")
+                Section(header: HeaderLabel(text: L("Schedule (Per Day)"), icon: "clock")) {
+                    Text(L("Screen Time stores these as floating GMT year-1 timestamps. Times below are shown and saved as floating wall-clock values with no local timezone conversion."))
                         .font(.caption)
                         .foregroundColor(.secondary)
                     if schedulesAreMixed(daySchedules) {
-                        Text("Active days currently use different start/end times.")
+                        Text(L("Active days currently use different start/end times."))
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
@@ -1293,46 +1287,46 @@ struct ScreenTimeDowntimeEditorView: View {
                             Toggle(screenTimeWeekdayLabel(day), isOn: activeBinding(day: day))
                                 .disabled(isWorking || isGloballyLoading)
                             if self.daySchedules[self.indexForDay(day)].active {
-                                DatePicker("Start Time", selection: dateBinding(day: day, isStart: true), displayedComponents: .hourAndMinute)
+                                DatePicker(L("Start Time"), selection: dateBinding(day: day, isStart: true), displayedComponents: .hourAndMinute)
                                     .environment(\.timeZone, ScreenTimeDowntimeEditorView.floatingGMTTimeZone)
-                                    .accessibilityLabel("\(screenTimeWeekdayLabel(day)) Start Time")
+                                    .accessibilityLabel(LF("%@ Start Time", screenTimeWeekdayLabel(day)))
                                     .disabled(isWorking || isGloballyLoading)
-                                DatePicker("End Time", selection: dateBinding(day: day, isStart: false), displayedComponents: .hourAndMinute)
+                                DatePicker(L("End Time"), selection: dateBinding(day: day, isStart: false), displayedComponents: .hourAndMinute)
                                     .environment(\.timeZone, ScreenTimeDowntimeEditorView.floatingGMTTimeZone)
-                                    .accessibilityLabel("\(screenTimeWeekdayLabel(day)) End Time")
+                                    .accessibilityLabel(LF("%@ End Time", screenTimeWeekdayLabel(day)))
                                     .disabled(isWorking || isGloballyLoading)
                             }
                         }
                     }
                     if hasEqualStartEnd {
-                        Text("Active days must have different start and end times.")
+                        Text(L("Active days must have different start and end times."))
                             .font(.caption)
                             .foregroundColor(.red)
                     }
                     if activeDayCount == 0 {
-                        Text("No active days selected; saving clears all schedule day fields.")
+                        Text(L("No active days selected; saving clears all schedule day fields."))
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
                 }
 
-                Section(header: HeaderLabel(text: "Apply Common Time", icon: "arrow.triangle.branch")) {
-                    DatePicker("Common Start", selection: $commonStartTime, displayedComponents: .hourAndMinute)
+                Section(header: HeaderLabel(text: L("Apply Common Time"), icon: "arrow.triangle.branch")) {
+                    DatePicker(L("Common Start"), selection: $commonStartTime, displayedComponents: .hourAndMinute)
                         .environment(\.timeZone, ScreenTimeDowntimeEditorView.floatingGMTTimeZone)
                         .disabled(isWorking || isGloballyLoading)
-                    DatePicker("Common End", selection: $commonEndTime, displayedComponents: .hourAndMinute)
+                    DatePicker(L("Common End"), selection: $commonEndTime, displayedComponents: .hourAndMinute)
                         .environment(\.timeZone, ScreenTimeDowntimeEditorView.floatingGMTTimeZone)
                         .disabled(isWorking || isGloballyLoading)
                     Button {
                         applyCommonTimeToActiveDays()
                     } label: {
-                        Label("Apply Times to All Active Days", systemImage: "arrow.down.circle")
+                        Label(L("Apply Times to All Active Days"), systemImage: "arrow.down.circle")
                     }
                     .disabled(isWorking || activeDayCount == 0)
                 }
             } else {
-                Section(header: HeaderLabel(text: "Schedule", icon: "clock")) {
-                    Text("This Downtime blueprint has no BlueprintSchedule attached. Only enabled and behavior mode can be saved until a schedule exists.")
+                Section(header: HeaderLabel(text: L("Schedule"), icon: "clock")) {
+                    Text(L("This Downtime blueprint has no BlueprintSchedule attached. Only enabled and behavior mode can be saved until a schedule exists."))
                         .font(.footnote)
                         .foregroundColor(.orange)
                 }
@@ -1350,7 +1344,7 @@ struct ScreenTimeDowntimeEditorView: View {
                         .foregroundColor(.green)
                 }
                 if hasChanges {
-                    Text("Unsaved changes")
+                    Text(L("Unsaved changes"))
                         .font(.caption)
                         .foregroundColor(.orange)
                 }
@@ -1360,27 +1354,27 @@ struct ScreenTimeDowntimeEditorView: View {
                     if isWorking {
                         HStack(spacing: 8) {
                             ProgressView()
-                            Text("Working…")
+                            Text(L("Working…"))
                         }
                     } else {
-                        Label("Save Downtime Settings", systemImage: "square.and.arrow.down")
+                        Label(L("Save Downtime Settings"), systemImage: "square.and.arrow.down")
                     }
                 }
                 .disabled(isWorking || isGloballyLoading || !hasChanges || hasEqualStartEnd)
             } footer: {
-                Text("Save updates Blueprint.enabled, per-day BlueprintSchedule start/end NSDates via the dayNStart/dayNEnd setters, and optionally bedtime_configuration_* Payload.Mode. Old values are backed up first, the DB is verified after save, and failures trigger automatic rollback from the in-memory snapshot.")
+                Text(L("Save updates Blueprint.enabled, per-day BlueprintSchedule start/end NSDates via the dayNStart/dayNEnd setters, and optionally bedtime_configuration_* Payload.Mode. Old values are backed up first, the DB is verified after save, and failures trigger automatic rollback from the in-memory snapshot."))
             }
         }
         .navigationTitle(L("Edit Downtime"))
-        .confirmationDialog("Apply Downtime changes?",
+        .confirmationDialog(L("Apply Downtime changes?"),
                             isPresented: $showSaveConfirm,
                             titleVisibility: .visible) {
-            Button("Save Downtime Settings", role: .destructive) {
+            Button(L("Save Downtime Settings"), role: .destructive) {
                 save()
             }
-            Button("Cancel", role: .cancel) {}
+            Button(L("Cancel"), role: .cancel) {}
         } message: {
-            Text("This immediately updates the Screen Time Downtime blueprint and optionally its behavior mode.")
+            Text(L("This immediately updates the Screen Time Downtime blueprint and optionally its behavior mode."))
         }
     }
 
@@ -1400,11 +1394,11 @@ struct ScreenTimeDowntimeEditorView: View {
         errorMessage = nil
         successMessage = nil
         guard hasEqualStartEnd == false else {
-            errorMessage = "Active days must have different start and end times."
+            errorMessage = L("Active days must have different start and end times.")
             return
         }
         guard let proc = ScreenTimeBridge.usableProc(mgr) else {
-            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
+            errorMessage = L("Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first.")
             return
         }
         let targetIdentifier = baseInfo.identifier
@@ -1471,7 +1465,7 @@ struct ScreenTimeDowntimeEditorView: View {
                         self.baselinePolicyMode = mode
                         self.savedPolicyMode = mode
                     }
-                    self.successMessage = "Saved and read back from ScreenTime CoreData. Screen Time may apply changes asynchronously."
+                    self.successMessage = L("Saved and read back from ScreenTime CoreData. Screen Time may apply changes asynchronously.")
                     var updated = self.baseInfo
                     updated.enabled = targetEnabled
                     if updateSchedule {
@@ -1500,7 +1494,7 @@ struct ScreenTimeDowntimeEditorView: View {
                     }
                     self.onSaved(updated)
                 } else {
-                    self.errorMessage = err?.localizedDescription ?? "Failed to save downtime settings"
+                    self.errorMessage = err?.localizedDescription ?? L("Failed to save downtime settings")
                 }
             }
         }
@@ -1547,13 +1541,13 @@ struct ScreenTimeRestrictionEditorView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
-                    Text("Editing the Payload plist directly. Any key or value type can be changed; there is no schema validation and changes are applied on Save after confirmation. Payloads are limited to 4 MiB and unsupported/control-character strings are rejected.")
+                    Text(L("Editing the Payload plist directly. Any key or value type can be changed; there is no schema validation and changes are applied on Save after confirmation. Payloads are limited to 4 MiB and unsupported/control-character strings are rejected."))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
             }
 
-            Section(header: HeaderLabel(text: "Payload (XML plist)", icon: "doc.text")) {
+            Section(header: HeaderLabel(text: L("Payload (XML plist)"), icon: "doc.text")) {
                 if let err = errorMessage {
                     Text(err)
                         .font(.footnote)
@@ -1571,7 +1565,7 @@ struct ScreenTimeRestrictionEditorView: View {
                     .frame(minHeight: 360)
                     .disabled(isLocked)
                 if payloadXML != originalXML {
-                    Text("Unsaved changes")
+                    Text(L("Unsaved changes"))
                         .font(.caption)
                         .foregroundColor(.orange)
                 }
@@ -1584,10 +1578,10 @@ struct ScreenTimeRestrictionEditorView: View {
                     if isWorking {
                         HStack(spacing: 8) {
                             ProgressView()
-                            Text("Working…")
+                            Text(L("Working…"))
                         }
                     } else {
-                        Label("Save Payload", systemImage: "square.and.arrow.down")
+                        Label(L("Save Payload"), systemImage: "square.and.arrow.down")
                     }
                 }
                 .disabled(isLocked || payloadXML == originalXML)
@@ -1595,26 +1589,26 @@ struct ScreenTimeRestrictionEditorView: View {
                 Button {
                     reload()
                 } label: {
-                    Label("Reload from ScreenTimeAgent", systemImage: "arrow.clockwise")
+                    Label(L("Reload from ScreenTimeAgent"), systemImage: "arrow.clockwise")
                 }
                 .disabled(isLocked)
             } footer: {
-                Text("Save parses the XML plist, replaces the row's Payload, recomputes ServerHash = SHA-1 of the sorted-key XML plist, backs up the old payload, saves through ScreenTimeAgent, and verifies the refetched bytes. If verification fails, the old payload is restored automatically when possible.")
+                Text(L("Save parses the XML plist, replaces the row's Payload, recomputes ServerHash = SHA-1 of the sorted-key XML plist, backs up the old payload, saves through ScreenTimeAgent, and verifies the refetched bytes. If verification fails, the old payload is restored automatically when possible."))
             }
         }
         .navigationTitle(L("Edit Payload"))
         .onChange(of: payloadXML) { _ in
             self.successMessage = nil
         }
-        .confirmationDialog("Save payload changes?",
+        .confirmationDialog(L("Save payload changes?"),
                             isPresented: $showSaveConfirm,
                             titleVisibility: .visible) {
-            Button("Save Payload", role: .destructive) {
+            Button(L("Save Payload"), role: .destructive) {
                 save()
             }
-            Button("Cancel", role: .cancel) {}
+            Button(L("Cancel"), role: .cancel) {}
         } message: {
-            Text("This replaces the row's Payload and applies immediately through ScreenTimeAgent. Incorrect edits can break Screen Time.")
+            Text(L("This replaces the row's Payload and applies immediately through ScreenTimeAgent. Incorrect edits can break Screen Time."))
         }
     }
 
@@ -1623,7 +1617,7 @@ struct ScreenTimeRestrictionEditorView: View {
         successMessage = nil
         guard payloadXML != originalXML else { return }
         guard let proc = ScreenTimeBridge.usableProc(mgr) else {
-            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
+            errorMessage = L("Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first.")
             return
         }
         let xml = payloadXML
@@ -1650,9 +1644,9 @@ struct ScreenTimeRestrictionEditorView: View {
                 self.isWorking = false
                 if ok {
                     self.originalXML = xml
-                    self.successMessage = "Saved and read back from ScreenTime CoreData. Screen Time may apply changes asynchronously."
+                    self.successMessage = L("Saved and read back from ScreenTime CoreData. Screen Time may apply changes asynchronously.")
                 } else {
-                    self.errorMessage = err?.localizedDescription ?? "Save failed (no error message)"
+                    self.errorMessage = err?.localizedDescription ?? L("Save failed (no error message)")
                 }
             }
         }
@@ -1662,7 +1656,7 @@ struct ScreenTimeRestrictionEditorView: View {
         errorMessage = nil
         successMessage = nil
         guard let proc = ScreenTimeBridge.usableProc(mgr) else {
-            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
+            errorMessage = L("Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first.")
             return
         }
         let targetIdentifier = identifier
@@ -1701,8 +1695,8 @@ struct ScreenTimeRestrictionEditorView: View {
                 }
                 guard matches.count == 1, let row = matches.first else {
                     self.errorMessage = matches.count > 1
-                        ? "Multiple rows match in ScreenTimeAgent: \(targetIdentifier); refusing to guess"
-                        : "Row not found in ScreenTimeAgent: \(targetIdentifier)"
+                        ? LF("Multiple rows match in ScreenTimeAgent: %@; refusing to guess", targetIdentifier)
+                        : LF("Row not found in ScreenTimeAgent: %@", targetIdentifier)
                     return
                 }
                 let xml = (row["payloadXML"] as? String) ?? ""
@@ -1713,7 +1707,7 @@ struct ScreenTimeRestrictionEditorView: View {
                 }
                 self.payloadXML = xml
                 self.originalXML = xml
-                self.successMessage = "Reloaded payload from ScreenTimeAgent."
+                self.successMessage = L("Reloaded payload from ScreenTimeAgent.")
             }
         }
     }
