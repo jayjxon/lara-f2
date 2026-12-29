@@ -28,7 +28,16 @@ jobs:
         run: xcodebuild -version
 
       - name: install ldid
-        run: brew install ldid
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            arm64) asset=ldid_macosx_arm64 ;;
+            x86_64) asset=ldid_macosx_x86_64 ;;
+            *) echo "unsupported runner architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/${asset}" -o "$RUNNER_TEMP/ldid"
+          chmod +x "$RUNNER_TEMP/ldid"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: build
         run: |
