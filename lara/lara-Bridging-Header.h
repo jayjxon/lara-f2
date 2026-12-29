@@ -46,6 +46,8 @@ bool lara_usdbg_safe_mem_write(uint64_t addr, const void *buf, uint64_t len);
 
 // Experimental UI automation primitives (see classes/LaraAutomation.h).
 #import "classes/LaraAutomation.h"
+// Native screenshot capture primitives (see classes/LaraScreenshot.h).
+#import "classes/LaraScreenshot.h"
 
 long findcachedataoff(const char *mgkey);
 void LaraClearIconCache(void);

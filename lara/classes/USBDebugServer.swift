@@ -1879,6 +1879,7 @@ private let usbRPCMethodSpecs: [USBRPCMethodSpec] = [
     USBRPCMethodSpec("ui.setClipboard", mutating: true, ui: true, session: true,
                      params: ["text", "sessionId"]),
     USBRPCMethodSpec("ui.getClipboard", ui: true, session: true, params: ["sessionId"]),
+    USBRPCMethodSpec("ui.screenshot", ui: true, session: true, params: ["format", "quality", "maxWidth", "sessionId"]),
     USBRPCMethodSpec("app.launch", mutating: true, ui: true, session: true,
                      params: ["bundleId", "sessionId"]),
     USBRPCMethodSpec("app.openURL", mutating: true, ui: true, session: true,
@@ -1938,9 +1939,21 @@ extension USBDebugServer {
         return obj
     }
 
+    private func screenshotStatusObject() -> [String: Any] {
+        let raw = lara_screenshot_status_json()
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ["available": false, "supported": false,
+                    "error": "screenshot status unavailable"]
+        }
+        return obj
+    }
+
     private func v1StatusObject() -> [String: Any] {
         let snap = mgrSnapshot()
         let status = automationStatusObject()
+        let shotStatus = screenshotStatusObject()
+        let shotAvailable = shotStatus["available"] as? Bool ?? false
         return [
             "apiVersion": USBDebugDefaults.apiVersion,
             "time": ISO8601DateFormatter().string(from: Date()),
@@ -1969,9 +1982,11 @@ extension USBDebugServer {
                 "appOpenURL": status["openURLSupported"] as? Bool ?? false,
                 "clipboard": true,
                 "clipboardRead": true,
+                "screenshot": shotAvailable,
                 "uiSession": true,
             ],
             "uiAutomation": status,
+            "screenshotStatus": shotStatus,
         ]
     }
 
@@ -1994,7 +2009,7 @@ extension USBDebugServer {
                 "screenAwakeKeys": UIAutomationSessionManager.screenAwakeKeys,
             ],
             "errorCodes": errorCodes,
-            "notes": "Coordinates are screen points in the current orientation and are converted to fixed-portrait digitizer space. UI/app methods require the UI Automation toggle plus an active UI session (ui.session.begin) and sessionId/session on each call. ui.getClipboard also requires a session. daemon.enable/disable require Allow Dangerous Writes. HID injection additionally requires the com.apple.private.hid.client.event-dispatch entitlement; check ui.capabilities/uiAutomationStatus for actual availability.",
+            "notes": "Coordinates are screen points in the current orientation and are converted to fixed-portrait digitizer space. UI/app methods require the UI Automation toggle plus an active UI session (ui.session.begin) and sessionId/session on each call. ui.getClipboard and ui.screenshot also require a session (screenshots are privacy-sensitive); ui.screenshot returns base64 PNG/JPEG with width/height/bytes/sha256 and may fail honestly when locked, in the background, or when private capture symbols are unavailable (check ui.capabilities.screenshot). daemon.enable/disable require Allow Dangerous Writes. HID injection additionally requires the com.apple.private.hid.client.event-dispatch entitlement; check ui.capabilities/uiAutomationStatus for actual availability.",
         ]
     }
 
@@ -2304,9 +2319,12 @@ extension USBDebugServer {
             return rpcSuccessObject(id: id, result: deviceStateObject())
         case "ui.capabilities":
             var out = automationStatusObject()
+            let shotStatus = screenshotStatusObject()
             out["enabled"] = automationAllowed()
             out["sessionRequired"] = true
             out["coordinateSpace"] = "screenPointsConvertedToFixedPortrait"
+            out["screenshotAvailable"] = shotStatus["available"] as? Bool ?? false
+            out["screenshot"] = shotStatus
             out["session"] = UIAutomationSessionManager.shared.statusObject()
             return rpcSuccessObject(id: id, result: out)
         case "ui.session.begin":
@@ -2378,7 +2396,7 @@ extension USBDebugServer {
         case "ui.session.status":
             return rpcSuccessObject(id: id, result: UIAutomationSessionManager.shared.statusObject())
         case "ui.tap", "ui.longPress", "ui.swipe", "ui.typeText", "ui.pressHome",
-             "ui.setClipboard", "ui.getClipboard", "app.launch", "app.openURL":
+             "ui.setClipboard", "ui.getClipboard", "ui.screenshot", "app.launch", "app.openURL":
             guard automationAllowed() else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.permissionDenied,
                     message: "UI automation is disabled; enable Daemon UI Automation in lara settings")
@@ -2541,6 +2559,73 @@ extension USBDebugServer {
         case "ui.getClipboard":
             guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
             return rpcSuccessObject(id: id, result: ["text": lara_automation_get_clipboard() ?? ""])
+        case "ui.screenshot":
+            var shotFormat = "png"
+            switch rpcOptionalStringParam(params, "format", maxBytes: 16) {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                if let value {
+                    let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !normalized.isEmpty else {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "format must be 'png' or 'jpeg'")
+                    }
+                    if normalized == "png" || normalized == "jpeg" {
+                        shotFormat = normalized
+                    } else if normalized == "jpg" {
+                        shotFormat = "jpeg"
+                    } else {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "format must be 'png' or 'jpeg'")
+                    }
+                }
+            }
+            var shotQuality = 0.8
+            switch rpcNumberParam(params, "quality") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                if let value {
+                    guard value >= 0.0 && value <= 1.0 else {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "quality must be between 0 and 1")
+                    }
+                    shotQuality = value
+                }
+            }
+            var shotMaxWidth = 0.0
+            switch rpcNumberParam(params, "maxWidth") {
+            case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
+            case .success(let value):
+                if let value {
+                    guard value >= 16.0 && value <= 8192.0,
+                          value.rounded(.towardZero) == value else {
+                        return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams,
+                                              message: "maxWidth must be an integer between 16 and 8192")
+                    }
+                    shotMaxWidth = value
+                }
+            }
+            let shotStatus = screenshotStatusObject()
+            guard (shotStatus["available"] as? Bool) == true else {
+                return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
+                    message: "Screenshot capture unavailable: no supported capture API found",
+                    data: ["screenshot": shotStatus])
+            }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            var shotError: NSError?
+            guard let shot = lara_screenshot_capture(shotFormat, shotQuality, shotMaxWidth, &shotError) else {
+                let message = shotError?.localizedDescription ?? "Screenshot capture failed"
+                var data: [String: Any] = ["screenshot": screenshotStatusObject()]
+                if let attempts = shotError?.userInfo["attempts"] {
+                    data["attempts"] = attempts
+                }
+                return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: message, data: data)
+            }
+            var result = shot
+            guard let payload = result.removeValue(forKey: "data") as? Data else {
+                return rpcErrorObject(id: id, code: RPCErrorCode.internalError, message: "Screenshot capture returned no data")
+            }
+            result["bytes"] = payload.count
+            result["sha256"] = sha256Hex(payload)
+            result["base64"] = payload.base64EncodedString()
+            return rpcSuccessObject(id: id, result: result)
         case "app.launch":
             let bundle: String
             switch rpcStringParam(params, "bundleId", maxBytes: USBDebugLimits.maxBundleIdBytes) {

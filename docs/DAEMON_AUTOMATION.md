@@ -47,9 +47,11 @@ Limits: `/v1/rpc` bodies are capped at **1 MiB** (HTTP 413 before JSON parse),
 other HTTP bodies at 64 MiB, headers at 64 KiB, `GET /logs`/`system.logs lines`
 at `0...10000`, `ui.typeText` text at 65,536 UTF-8 bytes, `ui.setClipboard` text
 at 262,144 UTF-8 bytes, `app.openURL` URL at 4,096 bytes, and `app.launch`
-bundle IDs at 256 bytes (ASCII letters/digits/`.`/`_`/`-`). `Transfer-Encoding`,
-duplicate headers, invalid/negative `Content-Length`, and malformed headers are
-rejected.
+bundle IDs at 256 bytes (ASCII letters/digits/`.`/`_`/`-`). `ui.screenshot`
+accepts `format` `png`/`jpeg`, `quality` `0...1`, and integer `maxWidth`
+`16...8192`; successful responses embed base64 bytes and are not subject to the
+1 MiB request cap. `Transfer-Encoding`, duplicate headers,
+invalid/negative `Content-Length`, and malformed headers are rejected.
 
 JSON-RPC semantics:
 
@@ -79,10 +81,11 @@ Error codes:
   Writes** (otherwise `-32001`). A token alone cannot flip daemon mode, start the
   keepalive audio loop, or start the listener.
 - `ui.session.begin` requires **Allow UI Automation RPC** (`-32001` otherwise).
-- `ui.*` (including `ui.getClipboard`) and `app.*` methods require both **Allow
-  UI Automation RPC** and a valid active UI session; they accept a `sessionId`
-  param (or alias `session`) and return `-32003` when it is missing, expired, or
-  invalid. Each accepted call refreshes the lease to now + TTL.
+- `ui.*` (including `ui.getClipboard` and `ui.screenshot`) and `app.*` methods
+  require both **Allow UI Automation RPC** and a valid active UI session; they
+  accept a `sessionId` param (or alias `session`) and return `-32003` when it is
+  missing, expired, or invalid. Each accepted call refreshes the lease to
+  now + TTL.
 - `ui.session.end` is idempotent, accepts an optional `sessionId` (omitted ends
   any active session), and `ui.session.status` is readable without a session.
 
@@ -138,6 +141,9 @@ Read-only (no session needed unless noted):
 - `ui.session.status`
 - `ui.getClipboard` — **requires Allow UI Automation RPC + active session**
   (clipboard contents are privacy-sensitive)
+- `ui.screenshot {format?, quality?, maxWidth?, sessionId}` — **requires Allow
+  UI Automation RPC + active session** (screen contents are privacy-sensitive;
+  works over the HTTP/Tailscale listener without USB)
 
 Mutating / lifecycle:
 
@@ -152,6 +158,8 @@ Mutating / lifecycle:
 - `ui.pressHome {sessionId}`
 - `ui.setClipboard {text, sessionId}` (text cap 262,144 bytes)
 - `ui.getClipboard {sessionId}`
+- `ui.screenshot {format?, quality?, maxWidth?, sessionId}` (`format` `png`
+  default or `jpeg`, `quality` 0...1 default 0.8, `maxWidth` 16...8192 pixels)
 - `app.launch {bundleId, sessionId}`
 - `app.openURL {url, sessionId}` (valid non-file URL with scheme)
 
@@ -165,7 +173,12 @@ Example flow:
 {"jsonrpc":"2.0","id":2,"method":"ui.tap",
  "params":{"x":196,"y":420,"sessionId":"<id>"}}
 
-{"jsonrpc":"2.0","id":3,"method":"ui.session.end","params":{"sessionId":"<id>"}}
+{"jsonrpc":"2.0","id":3,"method":"ui.screenshot",
+ "params":{"format":"png","maxWidth":1170,"sessionId":"<id>"}}
+# -> result: {format, mimeType, width, height, bytes, sha256, base64,
+#              strategy, orientation}
+
+{"jsonrpc":"2.0","id":4,"method":"ui.session.end","params":{"sessionId":"<id>"}}
 ```
 
 ### Coordinates and geometry
@@ -211,6 +224,51 @@ background reads may return empty; `ui.typeText` relies on pasteboard + Cmd+V,
 so it may not work reliably in the background. This is an iOS limitation, not a
 reported success guarantee.
 
+### Screenshots
+
+`ui.screenshot` captures the current display in lara's own process, so it works
+over the HTTP/Tailscale listener with no USB connection. It does not use HID
+injection and does not require the HID entitlement. It is gated like
+`ui.getClipboard`: Allow UI Automation RPC plus an active UI session, and it
+refreshes the session lease.
+
+Optional parameters:
+
+- `format`: `png` (default) or `jpeg` (`jpg` accepted as an alias).
+- `quality`: JPEG quality `0...1` (default `0.8`; ignored for PNG).
+- `maxWidth`: integer `16...8192` maximum output pixel width; wider captures are
+  downscaled proportionally. Omitted keeps native resolution.
+
+The result is
+`{format, mimeType, width, height, bytes, sha256, base64, strategy, orientation}`
+where `width`/`height` are the encoded pixel dimensions and `strategy` names the
+capture path used (for example `uikit_screen_image`,
+`render_server_capture_display`, `screen_iosurface`, or
+`render_server_display`). `orientation` is the interface orientation applied
+while redrawing the capture. Captures are redrawn to 8-bit sRGB before
+encoding (avoiding 16-bit/wide-gamut encoding failures) and serialized so
+concurrent requests do not stack full-screen bitmap memory.
+
+Private symbols are resolved at runtime with `dlsym`; `ui.capabilities.screenshot`
+reports which strategies are present (`uikitScreenImageAvailable`,
+`uikitScreenImageWithRotationAvailable`,
+`renderServerCaptureDisplayAvailable`, `screenIOSurfaceAvailable`,
+`renderServerDisplayAvailable`, `strategies`, plus `lastError`/`lastStrategy`).
+If capture or encoding fails, the RPC returns `-32002` with the attempted
+strategies in `error.data` rather than fake success.
+
+Caveats:
+
+- These are private system APIs; symbol availability or behavior may change
+  across iOS versions (for example `UIGetScreenImage` is not used and is not
+  present on newer iOS). A missing symbol reports unavailable.
+- A locked/off screen can yield a locked-screen image or a capture failure;
+  background execution or another foreground app may deny or blank the capture
+  depending on iOS. Failures are surfaced as `-32002` with details.
+- `ui.screenshot` captures the screen as the system sees it, including
+  notifications or sensitive content on screen. Treat it as a sensitive read and
+  keep the listener tailnet/trusted-only.
+
 ### App launch / URL opening
 
 `app.launch` uses `LSApplicationWorkspace` `openApplicationWithBundleID:`
@@ -226,9 +284,12 @@ timeout instead of reading uninitialized state. `ui.capabilities` reports
 
 `GET /v1/status` `capabilities` reports raw booleans from the runtime check:
 `touchInjection`, `keyboardInjection`, `hidLoaded`, `hidAuthorized`,
-`appControl`, `appOpenURL`, `clipboard`, `clipboardRead`, `uiSession`, plus the
-full `uiAutomation` status object. `ui.capabilities` remains the detailed
-source for symbol/entitlement/client/geometry fields and session policy.
+`appControl`, `appOpenURL`, `clipboard`, `clipboardRead`, `screenshot`,
+`uiSession`, plus the full `uiAutomation` and `screenshotStatus` objects.
+`screenshot` is independent of HID/touch availability and only reflects whether
+a native capture strategy is present. `ui.capabilities` remains the detailed
+source for symbol/entitlement/client/geometry fields and session policy, and
+includes `screenshotAvailable` plus the `screenshot` capability object.
 
 ## Security
 
@@ -237,4 +298,7 @@ endpoints still require Allow Dangerous Writes plus the preview/digest/token
 two-step flow; that flow does not apply to `/v1/rpc`, which instead enforces the
 RPC-specific gates above. Sensitive confirmation previews log redacted query
 values (names only) plus the digest. UI/app automation is intended for trusted
-USB/local access only; do not expose the listener publicly.
+USB/local or tailnet access only; do not expose the listener publicly.
+`ui.screenshot` and `ui.getClipboard` return privacy-sensitive screen/clipboard
+contents and therefore require both Allow UI Automation RPC and a valid active
+UI session, alongside the API token.
