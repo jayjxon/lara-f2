@@ -128,7 +128,7 @@ enum InstallerCatalog {
             ("SystemColor Patcher", "Patch system colors", "paintpalette.fill", "User Interface", .systemColor),
             ("RemoteCall Customizer", "SpringBoard RemoteCall tweaks", "syringe", "SpringBoard", .remoteCall),
             ("OTA Updates", "Disable or enable OTA update daemons", "antenna.radiowaves.left.and.right", "System", .ota),
-            ("Screen Time", "Disable or enable Screen Time daemons", "hourglass", "System", .screenTime),
+            ("Screen Time", "Experimental Screen Time restrictions, Always Allowed apps, Downtime and Eye Relief editor", "hourglass", "System", .screenTime),
             ("Custom Overwrite", "Overwrite any file from a local source", "arrow.up.doc", "System", .customOverwrite)
         ]
         for (name, desc, symbol, _, dest) in shortcuts {
