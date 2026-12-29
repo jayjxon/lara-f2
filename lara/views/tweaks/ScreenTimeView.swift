@@ -159,10 +159,11 @@ private func screenTimeDowntimeScheduleSummary(_ info: ScreenTimeDowntimeInfo) -
         return "\(timeRange) · \(screenTimeWeekdaySummary(active.map { $0.day }))"
     }
     return active.map { day in
-        "\(screenTimeShortWeekdayLabel(day.day)) \(screenTimeTimeRange(startHour: day.startHour,
-                                                                       startMinute: day.startMinute,
-                                                                       endHour: day.endHour,
-                                                                       endMinute: day.endMinute))"
+        let range = screenTimeTimeRange(startHour: day.startHour,
+                                        startMinute: day.startMinute,
+                                        endHour: day.endHour,
+                                        endMinute: day.endMinute)
+        return "\(screenTimeShortWeekdayLabel(day.day)) \(range)"
     }.joined(separator: ", ")
 }
 

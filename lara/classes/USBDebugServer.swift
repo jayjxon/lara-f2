@@ -2443,7 +2443,7 @@ extension USBDebugServer {
             case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
             case .success(let value): y = value
             }
-            guard let providerError = touchProviderError(status, id: id, requireKeyboard: false) {
+            guard let providerError = touchProviderError(status, id: id, requireKeyboard: false) else {
                 return providerError
             }
             guard geo.valid else {
@@ -2452,7 +2452,7 @@ extension USBDebugServer {
             guard pointInBounds(x, y, geo) else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Coordinates out of screen bounds")
             }
-            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) else { return err }
             let ok = lara_automation_tap(x, y)
             return ok ? rpcSuccessObject(id: id, result: ["performed": true])
                       : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
@@ -2474,7 +2474,7 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "duration must be between \(USBDebugLimits.minLongPressDuration) and \(USBDebugLimits.maxLongPressDuration) seconds")
                 }
             }
-            guard let providerError = touchProviderError(status, id: id, requireKeyboard: false) {
+            guard let providerError = touchProviderError(status, id: id, requireKeyboard: false) else {
                 return providerError
             }
             guard geo.valid else {
@@ -2483,7 +2483,7 @@ extension USBDebugServer {
             guard pointInBounds(x, y, geo) else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Coordinates out of screen bounds")
             }
-            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) else { return err }
             let ok = lara_automation_long_press(x, y, duration)
             return ok ? rpcSuccessObject(id: id, result: ["performed": true])
                       : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
@@ -2513,7 +2513,7 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "duration must be between \(USBDebugLimits.minSwipeDuration) and \(USBDebugLimits.maxSwipeDuration) seconds")
                 }
             }
-            guard let providerError = touchProviderError(status, id: id, requireKeyboard: false) {
+            guard let providerError = touchProviderError(status, id: id, requireKeyboard: false) else {
                 return providerError
             }
             guard geo.valid else {
@@ -2522,7 +2522,7 @@ extension USBDebugServer {
             guard pointInBounds(x1, y1, geo) && pointInBounds(x2, y2, geo) else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "Coordinates out of screen bounds")
             }
-            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) else { return err }
             let ok = lara_automation_swipe(x1, y1, x2, y2, duration)
             return ok ? rpcSuccessObject(id: id, result: ["performed": true])
                       : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
@@ -2532,19 +2532,19 @@ extension USBDebugServer {
             case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
             case .success(let value): text = value
             }
-            guard let providerError = touchProviderError(status, id: id, requireKeyboard: true) {
+            guard let providerError = touchProviderError(status, id: id, requireKeyboard: true) else {
                 return providerError
             }
-            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) else { return err }
             let ok = text.withCString { lara_automation_type_text($0) }
             return ok ? rpcSuccessObject(id: id, result: ["performed": true])
                       : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable,
                                        message: "UI keyboard provider unavailable or text is not valid UTF-8")
         case "ui.pressHome":
-            guard let providerError = touchProviderError(status, id: id, requireKeyboard: true) {
+            guard let providerError = touchProviderError(status, id: id, requireKeyboard: true) else {
                 return providerError
             }
-            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) else { return err }
             let ok = lara_automation_press_home()
             return ok ? rpcSuccessObject(id: id, result: ["performed": true])
                       : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "UI input provider unavailable")
@@ -2554,12 +2554,12 @@ extension USBDebugServer {
             case .failure(let message): return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: message)
             case .success(let value): text = value
             }
-            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) else { return err }
             let ok = text.withCString { lara_automation_set_clipboard($0) }
             return ok ? rpcSuccessObject(id: id, result: ["ok": true])
                       : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Could not set clipboard")
         case "ui.getClipboard":
-            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) else { return err }
             return rpcSuccessObject(id: id, result: ["text": lara_automation_get_clipboard() ?? ""])
         case "ui.screenshot":
             var shotFormat = "png"
@@ -2610,7 +2610,7 @@ extension USBDebugServer {
                     message: "Screenshot capture unavailable: no supported capture API found",
                     data: ["screenshot": shotStatus])
             }
-            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) else { return err }
             var shotError: NSError?
             guard let shot = lara_screenshot_capture(shotFormat, shotQuality, shotMaxWidth, &shotError) else {
                 let message = shotError?.localizedDescription ?? "Screenshot capture failed"
@@ -2641,7 +2641,7 @@ extension USBDebugServer {
             guard (status["appControlAvailable"] as? Bool) == true else {
                 return rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "App launch provider unavailable (LSApplicationWorkspace missing)")
             }
-            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) else { return err }
             let ok = bundle.withCString { lara_automation_open_app($0) }
             return ok ? rpcSuccessObject(id: id, result: ["launched": true])
                       : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Could not launch app")
@@ -2662,7 +2662,7 @@ extension USBDebugServer {
                     return rpcErrorObject(id: id, code: RPCErrorCode.invalidParams, message: "url must be a valid non-file URL with a scheme")
                 }
             }
-            guard let err = touchSessionError(sessionId: sessionId, id: id) { return err }
+            guard let err = touchSessionError(sessionId: sessionId, id: id) else { return err }
             let ok = url.withCString { lara_automation_open_url($0) }
             return ok ? rpcSuccessObject(id: id, result: ["opened": true])
                       : rpcErrorObject(id: id, code: RPCErrorCode.providerUnavailable, message: "Could not open URL")
