@@ -258,7 +258,7 @@ static LaraAutomationGeometry lara_geometry_on_main(void) {
         sceneBounds = screen.bounds;
     }
     if (!(sceneBounds.size.width > 0 && sceneBounds.size.height > 0)) { return geometry; }
-    UICoordinateSpace *fixedSpace = screen.fixedCoordinateSpace;
+    id<UICoordinateSpace> fixedSpace = screen.fixedCoordinateSpace;
     if (!fixedSpace) { return geometry; }
     CGRect fixedBounds = fixedSpace.bounds;
     if (!(fixedBounds.size.width > 0 && fixedBounds.size.height > 0)) { return geometry; }
@@ -295,10 +295,10 @@ static BOOL lara_automation_transform_points(const CGPoint *points, CGPoint *nor
             if (!scene) { return; }
             UIScreen *screen = scene.screen ?: UIScreen.mainScreen;
             if (!screen) { return; }
-            UICoordinateSpace *sceneSpace = scene.coordinateSpace;
+            id<UICoordinateSpace> sceneSpace = scene.coordinateSpace;
             CGRect bounds = sceneSpace.bounds;
             if (!(bounds.size.width > 0 && bounds.size.height > 0)) { return; }
-            UICoordinateSpace *fixedSpace = screen.fixedCoordinateSpace;
+            id<UICoordinateSpace> fixedSpace = screen.fixedCoordinateSpace;
             if (!fixedSpace) { return; }
             CGRect fixedBounds = fixedSpace.bounds;
             if (!(fixedBounds.size.width > 0 && fixedBounds.size.height > 0)) { return; }
