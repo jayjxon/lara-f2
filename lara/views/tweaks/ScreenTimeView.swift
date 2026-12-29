@@ -6,16 +6,16 @@ struct ScreenTimeRestrictionItem: Identifiable {
     let payloadXML: String
     let payloadSize: Int
     let errorText: String?
-
-    var id: String { "\(identifier)|\(type)" }
+    let rowToken: String
+    let id: String
 }
 
 struct ScreenTimeEyeReliefItem: Identifiable {
     let entity: String
     let uniqueIdentifier: String
+    let rowToken: String
     var isEnabled: Bool
-
-    var id: String { "\(entity)|\(uniqueIdentifier)" }
+    let id: String
 }
 
 struct ScreenTimeAlwaysAllowedItem: Identifiable {
@@ -26,11 +26,11 @@ struct ScreenTimeAlwaysAllowedItem: Identifiable {
     let exemptApps: [String]
     let mode: String
     let errorText: String?
-
-    var id: String { identifier }
+    let rowToken: String
+    let id: String
 }
 
-struct ScreenTimeDowntimeDay: Identifiable {
+struct ScreenTimeDowntimeDay: Identifiable, Equatable {
     let day: Int
     var active: Bool
     var startHour: Int
@@ -62,6 +62,7 @@ struct ScreenTimeDowntimeInfo {
     var askForMoreTime: Bool
     var policyAvailable: Bool
     var policyError: String
+    var policyWarning: String
     var policyCategories: [String]
     var policyCategoriesVersion2: [String]
 }
@@ -74,7 +75,47 @@ private let screenTimeShortWeekdayNames = [
     "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
 ]
 
-private let screenTimeSupportedDowntimeModes = ["Ask", "Block"]
+private func screenTimeCanonicalDowntimeMode(_ mode: String) -> String? {
+    if mode.caseInsensitiveCompare("Ask") == .orderedSame { return "Ask" }
+    if mode.caseInsensitiveCompare("Block") == .orderedSame { return "Block" }
+    return nil
+}
+
+private enum ScreenTimeBridge {
+    // Every ScreenTime RemoteCall/controller operation goes through this single
+    // serial queue so parent reloads, child saves, and Eye Relief toggles cannot
+    // overlap on RemoteCall/SpringBoard or ScreenTimeAgent's CoreData context.
+    static let queue = DispatchQueue(label: "com.roooot.lara.screentime.bridge", qos: .userInitiated)
+
+    static func usableProc(_ mgr: laramgr) -> RemoteCall? {
+        guard mgr.dsready, mgr.rcready, !mgr.appInBackground,
+              !mgr.lifecycleTeardownInFlight, !mgr.backgroundSuspendInFlight,
+              let proc = mgr.sbProc else { return nil }
+        if proc.isBroken || !proc.isTargetAlive { return nil }
+        return proc
+    }
+
+    static func isStale(_ mgr: laramgr, generation: UInt64, proc: RemoteCall) -> Bool {
+        mgr.lifecycleGeneration != generation || proc.isBroken || !proc.isTargetAlive
+    }
+
+    static func abortedError() -> NSError {
+        NSError(domain: "LaraScreenTime", code: 2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "Screen Time operation aborted: RemoteCall session or app lifecycle changed"])
+    }
+
+    static func isSessionFailure(_ err: NSError?) -> Bool {
+        guard let err = err else { return false }
+        if err.domain != "LaraScreenTime" { return false }
+        let message = err.localizedDescription.lowercased()
+        let markers = [
+            "remotecall", "screentimeagent", "not alive", "broken", "no longer alive",
+            "session", "kernel read/write", "attach", "springboard", "initialize system"
+        ]
+        return markers.contains { message.contains($0) }
+    }
+}
 
 private func screenTimeString(_ value: Any?) -> String {
     (value as? String) ?? ""
@@ -167,17 +208,22 @@ private func screenTimeDowntimeScheduleSummary(_ info: ScreenTimeDowntimeInfo) -
     }.joined(separator: ", ")
 }
 
-private func parseAlwaysAllowedItem(_ dict: [String: Any]) -> ScreenTimeAlwaysAllowedItem? {
+private func parseAlwaysAllowedItem(_ dict: [String: Any], index: Int) -> ScreenTimeAlwaysAllowedItem? {
     let identifier = screenTimeString(dict["identifier"])
     if identifier.isEmpty { return nil }
+    let type = screenTimeString(dict["type"])
+    let rowToken = screenTimeString(dict["rowToken"])
+    let composite = rowToken.isEmpty ? "\(identifier)|\(type)|#\(index)" : rowToken
     return ScreenTimeAlwaysAllowedItem(
         identifier: identifier,
-        type: screenTimeString(dict["type"]),
+        type: type,
         dsid: screenTimeString(dict["dsid"]),
         apps: screenTimeStringArray(dict["apps"]),
         exemptApps: screenTimeStringArray(dict["exemptApps"]),
         mode: screenTimeString(dict["mode"]),
-        errorText: dict["error"] as? String
+        errorText: dict["error"] as? String,
+        rowToken: rowToken,
+        id: composite
     )
 }
 
@@ -235,6 +281,7 @@ private func parseDowntimeInfo(_ dict: [String: Any]) -> ScreenTimeDowntimeInfo?
         askForMoreTime: askForMoreTime,
         policyAvailable: screenTimeBool(dict["policyAvailable"]),
         policyError: screenTimeString(dict["policyError"]),
+        policyWarning: screenTimeString(dict["policyWarning"]),
         policyCategories: screenTimeStringArray(dict["policyCategories"]),
         policyCategoriesVersion2: screenTimeStringArray(dict["policyCategoriesVersion2"])
     )
@@ -252,10 +299,18 @@ struct ScreenTimeView: View {
     @State private var alwaysAllowedErrorMessage: String?
     @State private var downtimeInfo: ScreenTimeDowntimeInfo?
     @State private var downtimeErrorMessage: String?
-    @State private var hasLoaded = false
+    @State private var loadToken = 0
+    @State private var eyeOperationToken = 0
+    @State private var showEyeConfirm = false
+    @State private var pendingEyeItem: ScreenTimeEyeReliefItem?
+    @State private var pendingEyeValue = false
 
     private var isAvailable: Bool {
-        mgr.dsready && mgr.sbProc != nil
+        ScreenTimeBridge.usableProc(mgr) != nil
+    }
+
+    private var isGloballyBusy: Bool {
+        isLoading || eyeBusyKey != nil
     }
 
     var body: some View {
@@ -265,7 +320,7 @@ struct ScreenTimeView: View {
                     Label("EXPERIMENTAL", systemImage: "exclamationmark.triangle.fill")
                         .font(.headline)
                         .foregroundColor(.red)
-                    Text("This editor modifies private Screen Time blueprint payloads, Always Allowed apps, Downtime schedules, and Eye Relief / Screen Distance settings through ScreenTimeAgent's private API. It can alter ANY restriction key, blueprint configuration, or eye-relief organization setting. Changes apply immediately; old payloads/states are backed up in Documents/ScreenTimeBackups before saving. Incorrect edits can break Screen Time or system behavior.")
+                    Text("This editor modifies private Screen Time blueprint payloads, Always Allowed apps, Downtime schedules, and Eye Relief / Screen Distance settings through ScreenTimeAgent's private API. It can alter ANY restriction key, blueprint configuration, or eye-relief organization setting. Changes may apply asynchronously after CoreData is saved and read back; the old payloads/states are backed up to Documents/ScreenTimeBackups before writing (last 30 kept, save aborts if the backup fails). Incorrect edits can break Screen Time or system behavior.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -273,13 +328,13 @@ struct ScreenTimeView: View {
 
             if !isAvailable {
                 Section(header: HeaderLabel(text: "Unavailable", icon: "exclamationmark.triangle")) {
-                    Text("Screen Time restriction editing is unavailable. Run Exploit and Initialize System, then initialize the SpringBoard RemoteCall session first.")
+                    Text("Screen Time restriction editing is unavailable. Run Exploit and Initialize System, then initialize a live SpringBoard RemoteCall session first.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
             } else {
                 Section(header: HeaderLabel(text: "Eye Relief / Screen Distance", icon: "eye")) {
-                    Text("Toggles isEyeReliefEnabled on OrganizationSettings rows and applies the change through ScreenTimeAgent's Eye Relief state writer (ManagedSettings eyeRelief.forceScreenDistanceOn).")
+                    Text("Toggles isEyeReliefEnabled on OrganizationSettings rows, verifies the CoreData save, then applies the change through ScreenTimeAgent's Eye Relief state writer (ManagedSettings eyeRelief.forceScreenDistanceOn). If the writer fails, the database value is rolled back to its previous value.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     if let err = eyeErrorMessage {
@@ -295,10 +350,13 @@ struct ScreenTimeView: View {
                     ForEach(eyeItems) { item in
                         Toggle(isOn: Binding(
                             get: {
-                                self.eyeItems.first(where: { $0.id == item.id })?.isEnabled ?? false
+                                self.eyeItems.first(where: { $0.id == item.id })?.isEnabled ?? item.isEnabled
                             },
                             set: { newValue in
-                                self.setEyeRelief(item, enabled: newValue)
+                                guard newValue != item.isEnabled else { return }
+                                self.pendingEyeItem = item
+                                self.pendingEyeValue = newValue
+                                self.showEyeConfirm = true
                             }
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -312,7 +370,7 @@ struct ScreenTimeView: View {
                                     .foregroundColor(.secondary)
                             }
                         }
-                        .disabled(isLoading || eyeBusyKey != nil)
+                        .disabled(isGloballyBusy)
                     }
                     if let busy = eyeBusyKey {
                         HStack(spacing: 8) {
@@ -323,9 +381,24 @@ struct ScreenTimeView: View {
                         }
                     }
                 }
+                .confirmationDialog("Change Eye Relief / Screen Distance?",
+                                    isPresented: $showEyeConfirm,
+                                    titleVisibility: .visible) {
+                    Button(pendingEyeValue ? "Enable Eye Relief" : "Disable Eye Relief", role: .destructive) {
+                        if let item = self.pendingEyeItem {
+                            self.applyEyeRelief(item, enabled: self.pendingEyeValue)
+                        }
+                        self.pendingEyeItem = nil
+                    }
+                    Button("Cancel", role: .cancel) {
+                        self.pendingEyeItem = nil
+                    }
+                } message: {
+                    Text("This immediately changes the Screen Distance setting on this device.")
+                }
 
                 Section(header: HeaderLabel(text: "Always Allowed Apps", icon: "checkmark.circle")) {
-                    Text("Edits Payload.Apps on the always_allow_app_configuration_* BlueprintConfiguration row (com.apple.configuration.policy.application). ExemptApps and Mode are preserved, ServerHash is recomputed, and other rows are verified unchanged before the edit is accepted.")
+                    Text("Edits Payload.Apps on the always_allow_app_configuration_* BlueprintConfiguration row (com.apple.configuration.policy.application). ExemptApps and Mode are preserved, ServerHash is recomputed, older payloads are backed up, and other rows are verified unchanged before the edit is accepted.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     if let err = alwaysAllowedErrorMessage {
@@ -352,7 +425,7 @@ struct ScreenTimeView: View {
                     ForEach(alwaysAllowedItems) { item in
                         ScreenTimeAlwaysAllowedEditorView(mgr: mgr,
                                                           item: item,
-                                                          isGloballyLoading: isLoading) { updated in
+                                                          isGloballyLoading: isGloballyBusy) { updated in
                             if let idx = self.alwaysAllowedItems.firstIndex(where: { $0.id == updated.id }) {
                                 self.alwaysAllowedItems[idx] = updated
                             }
@@ -412,6 +485,11 @@ struct ScreenTimeView: View {
                                 Text("Behavior: \(screenTimeDowntimeBehaviorLabel(mode)) (\(mode)) · \(info.policyIdentifier)")
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
+                                if !info.policyWarning.isEmpty {
+                                    Text("Policy warning: \(info.policyWarning)")
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                }
                             } else if !info.policyError.isEmpty {
                                 Text("Behavior mode unavailable: \(info.policyError)")
                                     .font(.caption2)
@@ -423,12 +501,14 @@ struct ScreenTimeView: View {
                             }
                         }
                         NavigationLink {
-                            ScreenTimeDowntimeEditorView(mgr: mgr, info: info) { updated in
+                            ScreenTimeDowntimeEditorView(mgr: mgr, info: info,
+                                                         isGloballyLoading: isGloballyBusy) { updated in
                                 self.downtimeInfo = updated
                             }
                         } label: {
                             Label("Edit Downtime Settings", systemImage: "slider.horizontal.3")
                         }
+                        .disabled(isGloballyBusy)
                     } else if !isLoading && downtimeErrorMessage == nil {
                         Text("No downtime blueprint returned.")
                             .font(.footnote)
@@ -455,7 +535,7 @@ struct ScreenTimeView: View {
                     } label: {
                         Label("Reload Rows", systemImage: "arrow.clockwise")
                     }
-                    .disabled(isLoading)
+                    .disabled(isGloballyBusy)
 
                     if items.isEmpty && !isLoading && errorMessage == nil {
                         Text("No BlueprintConfiguration rows returned.")
@@ -465,7 +545,8 @@ struct ScreenTimeView: View {
 
                     ForEach(items) { item in
                         NavigationLink {
-                            ScreenTimeRestrictionEditorView(mgr: mgr, item: item)
+                            ScreenTimeRestrictionEditorView(mgr: mgr, item: item,
+                                                            isGloballyLoading: isGloballyBusy)
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(item.identifier)
@@ -491,117 +572,197 @@ struct ScreenTimeView: View {
         }
         .navigationTitle(L("Screen Time (Experimental)"))
         .onAppear {
-            if isAvailable && !hasLoaded {
+            if isAvailable && !isGloballyBusy {
                 load()
             }
         }
         .onChange(of: isAvailable) { available in
-            if available && !hasLoaded {
+            if available && !isGloballyBusy {
                 load()
             }
         }
     }
 
     private func load() {
-        guard isAvailable, let proc = mgr.sbProc else {
-            errorMessage = "Screen Time editing is unavailable. Run Exploit, Initialize System, and initialize SpringBoard RemoteCall first."
+        guard let proc = ScreenTimeBridge.usableProc(mgr) else {
+            errorMessage = "Screen Time editing is unavailable. Run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
             return
         }
+        let generation = mgr.lifecycleGeneration
+        let mgrSnapshot = mgr
+        loadToken += 1
+        let token = loadToken
         isLoading = true
         errorMessage = nil
         eyeErrorMessage = nil
         alwaysAllowedErrorMessage = nil
         downtimeErrorMessage = nil
-        hasLoaded = true
-        DispatchQueue.global(qos: .userInitiated).async {
-            var err: NSError?
-            let raw = screentime_restrictions_list(proc, &err)
+        ScreenTimeBridge.queue.async {
+            var err: NSError? = nil
+            var raw: Any? = nil
+            var fatalError: NSError? = nil
+            if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                fatalError = ScreenTimeBridge.abortedError()
+                err = fatalError
+            } else {
+                raw = screentime_restrictions_list(proc, &err)
+                if ScreenTimeBridge.isSessionFailure(err) { fatalError = err }
+            }
             let rows = (raw as? [[String: Any]]) ?? []
-            let mapped: [ScreenTimeRestrictionItem] = rows.compactMap { dict in
+            let mapped: [ScreenTimeRestrictionItem] = rows.enumerated().compactMap { entry -> ScreenTimeRestrictionItem? in
+                let index = entry.offset
+                let dict = entry.element
                 let identifier = (dict["identifier"] as? String) ?? ""
                 if identifier.isEmpty { return nil }
                 let type = (dict["type"] as? String) ?? ""
                 let xml = (dict["payloadXML"] as? String) ?? ""
                 let size = (dict["payloadSize"] as? NSNumber)?.intValue ?? (dict["payloadSize"] as? Int) ?? 0
                 let rowError = dict["error"] as? String
+                let rowToken = (dict["rowToken"] as? String) ?? ""
+                let composite = rowToken.isEmpty ? "\(identifier)|\(type)|#\(index)" : rowToken
                 return ScreenTimeRestrictionItem(identifier: identifier,
                                                  type: type,
                                                  payloadXML: xml,
                                                  payloadSize: size,
-                                                 errorText: rowError)
+                                                 errorText: rowError,
+                                                 rowToken: rowToken,
+                                                 id: composite)
             }.sorted {
                 if $0.identifier == $1.identifier {
+                    if $0.type == $1.type { return $0.id < $1.id }
                     return $0.type < $1.type
                 }
                 return $0.identifier.localizedCaseInsensitiveCompare($1.identifier) == .orderedAscending
             }
 
-            var eyeErr: NSError?
-            let eyeRaw = screentime_eye_relief_list(proc, &eyeErr)
+            var eyeErr: NSError? = nil
+            var eyeRaw: Any? = nil
+            var alwaysErr: NSError? = nil
+            var alwaysRaw: Any? = nil
+            var downtimeErr: NSError? = nil
+            var downtimeRaw: Any? = nil
+
+            if fatalError == nil {
+                if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                    fatalError = ScreenTimeBridge.abortedError()
+                } else {
+                    eyeRaw = screentime_eye_relief_list(proc, &eyeErr)
+                    if ScreenTimeBridge.isSessionFailure(eyeErr) { fatalError = eyeErr }
+                }
+            }
+            if fatalError == nil {
+                if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                    fatalError = ScreenTimeBridge.abortedError()
+                } else {
+                    alwaysRaw = screentime_always_allowed_list(proc, &alwaysErr)
+                    if ScreenTimeBridge.isSessionFailure(alwaysErr) { fatalError = alwaysErr }
+                }
+            }
+            if fatalError == nil {
+                if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                    fatalError = ScreenTimeBridge.abortedError()
+                } else {
+                    downtimeRaw = screentime_downtime_get(proc, &downtimeErr)
+                    if ScreenTimeBridge.isSessionFailure(downtimeErr) { fatalError = downtimeErr }
+                }
+            }
+            if let fatal = fatalError {
+                if err == nil { err = fatal }
+                if eyeErr == nil { eyeErr = fatal }
+                if alwaysErr == nil { alwaysErr = fatal }
+                if downtimeErr == nil { downtimeErr = fatal }
+            }
+
             let eyeRows = (eyeRaw as? [[String: Any]]) ?? []
-            let mappedEye: [ScreenTimeEyeReliefItem] = eyeRows.compactMap { dict in
+            let mappedEye: [ScreenTimeEyeReliefItem] = eyeRows.enumerated().compactMap { entry -> ScreenTimeEyeReliefItem? in
+                let index = entry.offset
+                let dict = entry.element
                 let entity = (dict["entity"] as? String) ?? ""
                 if entity.isEmpty { return nil }
                 let uid = (dict["uniqueIdentifier"] as? String) ?? ""
+                let rowToken = (dict["rowToken"] as? String) ?? ""
                 let enabled = (dict["isEyeReliefEnabled"] as? NSNumber)?.boolValue ?? (dict["isEyeReliefEnabled"] as? Bool) ?? false
+                let composite = rowToken.isEmpty ? "\(entity)|\(uid)|#\(index)" : rowToken
                 return ScreenTimeEyeReliefItem(entity: entity,
                                                uniqueIdentifier: uid,
-                                               isEnabled: enabled)
+                                               rowToken: rowToken,
+                                               isEnabled: enabled,
+                                               id: composite)
             }.sorted {
                 if $0.entity == $1.entity {
+                    if $0.uniqueIdentifier == $1.uniqueIdentifier { return $0.id < $1.id }
                     return $0.uniqueIdentifier < $1.uniqueIdentifier
                 }
                 return $0.entity < $1.entity
             }
 
-            var alwaysErr: NSError?
-            let alwaysRaw = screentime_always_allowed_list(proc, &alwaysErr)
             let alwaysRows = (alwaysRaw as? [[String: Any]]) ?? []
-            let mappedAlways = alwaysRows.compactMap(parseAlwaysAllowedItem).sorted {
-                $0.identifier.localizedCaseInsensitiveCompare($1.identifier) == .orderedAscending
+            let mappedAlways = alwaysRows.enumerated().compactMap { entry -> ScreenTimeAlwaysAllowedItem? in
+                parseAlwaysAllowedItem(entry.element, index: entry.offset)
+            }.sorted {
+                if $0.identifier == $1.identifier { return $0.id < $1.id }
+                return $0.identifier.localizedCaseInsensitiveCompare($1.identifier) == .orderedAscending
             }
 
-            var downtimeErr: NSError?
-            let downtimeRaw = screentime_downtime_get(proc, &downtimeErr)
             let mappedDowntime: ScreenTimeDowntimeInfo? = (downtimeRaw as? [String: Any]).flatMap { dict in
                 parseDowntimeInfo(dict)
             }
 
             DispatchQueue.main.async {
-                self.items = mapped
-                self.eyeItems = mappedEye
-                self.alwaysAllowedItems = mappedAlways
-                self.downtimeInfo = mappedDowntime
+                guard token == self.loadToken else { return }
                 self.isLoading = false
                 if let e = err {
                     self.errorMessage = e.localizedDescription
+                } else {
+                    self.items = mapped
                 }
                 if let e = eyeErr {
                     self.eyeErrorMessage = e.localizedDescription
+                } else {
+                    self.eyeItems = mappedEye
                 }
                 if let e = alwaysErr {
                     self.alwaysAllowedErrorMessage = e.localizedDescription
+                } else {
+                    self.alwaysAllowedItems = mappedAlways
                 }
                 if let e = downtimeErr {
                     self.downtimeErrorMessage = e.localizedDescription
+                } else {
+                    self.downtimeInfo = mappedDowntime
                 }
             }
         }
     }
 
-    private func setEyeRelief(_ item: ScreenTimeEyeReliefItem, enabled: Bool) {
-        guard isAvailable, let proc = mgr.sbProc else {
-            eyeErrorMessage = "Screen Time editing is unavailable. Run Exploit, Initialize System, and initialize SpringBoard RemoteCall first."
+    private func applyEyeRelief(_ item: ScreenTimeEyeReliefItem, enabled: Bool) {
+        guard let proc = ScreenTimeBridge.usableProc(mgr) else {
+            eyeErrorMessage = "Screen Time editing is unavailable. Run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
             return
         }
         eyeErrorMessage = nil
+        let generation = mgr.lifecycleGeneration
+        let mgrSnapshot = mgr
         eyeBusyKey = item.id
+        eyeOperationToken += 1
+        let token = eyeOperationToken
         let entity = item.entity
+        let rowToken = item.rowToken
         let uid = item.uniqueIdentifier
-        DispatchQueue.global(qos: .userInitiated).async {
+        ScreenTimeBridge.queue.async {
+            if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                let aborted = ScreenTimeBridge.abortedError()
+                DispatchQueue.main.async {
+                    guard token == self.eyeOperationToken else { return }
+                    self.eyeBusyKey = nil
+                    self.eyeErrorMessage = aborted.localizedDescription
+                }
+                return
+            }
             var err: NSError?
-            let ok = screentime_eye_relief_set(proc, entity, uid, enabled, &err)
+            let ok = screentime_eye_relief_set(proc, entity, rowToken, uid, enabled, &err)
             DispatchQueue.main.async {
+                guard token == self.eyeOperationToken else { return }
                 self.eyeBusyKey = nil
                 if ok {
                     if let idx = self.eyeItems.firstIndex(where: { $0.id == item.id }) {
@@ -626,6 +787,8 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
     @State private var isSaving = false
     @State private var errorMessage: String?
     @State private var successMessage: String?
+    @State private var saveToken = 0
+    @State private var showSaveConfirm = false
 
     init(mgr: laramgr,
          item: ScreenTimeAlwaysAllowedItem,
@@ -696,6 +859,7 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
                         }
                         .buttonStyle(.borderless)
                         .disabled(isLocked)
+                        .accessibilityLabel("Remove \(app)")
                     }
                 }
                 HStack(spacing: 8) {
@@ -715,7 +879,7 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
                         .foregroundColor(.orange)
                 }
                 Button {
-                    save()
+                    showSaveConfirm = true
                 } label: {
                     if isSaving {
                         HStack(spacing: 8) {
@@ -730,11 +894,25 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
             }
         }
         .padding(.vertical, 4)
+        .confirmationDialog("Save Always Allowed apps?",
+                            isPresented: $showSaveConfirm,
+                            titleVisibility: .visible) {
+            Button("Save Always Allowed Apps", role: .destructive) {
+                save()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This immediately updates the Always Allowed app payload for this row.")
+        }
         .onChange(of: item.apps) { newApps in
+            // Only adopt parent reload data when the user has no unsaved edits
+            // and no save is in flight; never clobber an active draft or clear a
+            // just-set success message for the same saved value.
+            guard !self.isSaving, self.apps == self.originalApps else { return }
+            guard newApps != self.apps else { return }
             self.apps = newApps
             self.originalApps = newApps
             self.errorMessage = self.item.errorText
-            self.successMessage = nil
         }
     }
 
@@ -780,28 +958,45 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
     private func save() {
         errorMessage = nil
         successMessage = nil
-        guard mgr.dsready, let proc = mgr.sbProc else {
-            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize SpringBoard RemoteCall first."
+        guard let proc = ScreenTimeBridge.usableProc(mgr) else {
+            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
             return
         }
         let targetIdentifier = item.identifier
         let targetApps = apps
+        let generation = mgr.lifecycleGeneration
+        let mgrSnapshot = mgr
         isSaving = true
-        DispatchQueue.global(qos: .userInitiated).async {
+        saveToken += 1
+        let token = saveToken
+        ScreenTimeBridge.queue.async {
+            if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                let aborted = ScreenTimeBridge.abortedError()
+                DispatchQueue.main.async {
+                    guard token == self.saveToken else { return }
+                    self.isSaving = false
+                    self.errorMessage = aborted.localizedDescription
+                }
+                return
+            }
             var err: NSError?
             let ok = screentime_always_allowed_save(proc, targetIdentifier, targetApps, &err)
             DispatchQueue.main.async {
+                guard token == self.saveToken else { return }
                 self.isSaving = false
                 if ok {
                     self.originalApps = targetApps
-                    self.successMessage = "Saved and verified. Changes are already active."
+                    self.apps = targetApps
+                    self.successMessage = "Saved and read back from ScreenTime CoreData. Screen Time may apply changes asynchronously."
                     let updated = ScreenTimeAlwaysAllowedItem(identifier: self.item.identifier,
                                                               type: self.item.type,
                                                               dsid: self.item.dsid,
                                                               apps: targetApps,
                                                               exemptApps: self.item.exemptApps,
                                                               mode: self.item.mode,
-                                                              errorText: nil)
+                                                              errorText: nil,
+                                                              rowToken: self.item.rowToken,
+                                                              id: self.item.id)
                     self.onSaved(updated)
                 } else {
                     self.errorMessage = err?.localizedDescription ?? "Failed to save Always Allowed apps"
@@ -814,6 +1009,7 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
 struct ScreenTimeDowntimeEditorView: View {
     @ObservedObject var mgr: laramgr
     let baseInfo: ScreenTimeDowntimeInfo
+    let isGloballyLoading: Bool
     let onSaved: (ScreenTimeDowntimeInfo) -> Void
     @State private var enabled: Bool
     @State private var policyModeSelection: String
@@ -826,12 +1022,17 @@ struct ScreenTimeDowntimeEditorView: View {
     @State private var baselineEnabled: Bool
     @State private var baselinePolicyMode: String
     @State private var baselineDaySchedules: [ScreenTimeDowntimeDay]
+    @State private var savedPolicyMode: String
+    @State private var showSaveConfirm = false
+    @State private var saveToken = 0
 
     init(mgr: laramgr,
          info: ScreenTimeDowntimeInfo,
+         isGloballyLoading: Bool = false,
          onSaved: @escaping (ScreenTimeDowntimeInfo) -> Void) {
         self.mgr = mgr
         self.baseInfo = info
+        self.isGloballyLoading = isGloballyLoading
         self.onSaved = onSaved
         let defaultSH = info.hasScheduleTimes ? info.startHour : 22
         let defaultSM = info.hasScheduleTimes ? info.startMinute : 0
@@ -860,23 +1061,42 @@ struct ScreenTimeDowntimeEditorView: View {
             }
         }
         let initialMode = !info.behaviorMode.isEmpty ? info.behaviorMode : info.policyMode
-        let policySelection = initialMode.isEmpty ? "Ask" : initialMode
+        let canonicalInitial = screenTimeCanonicalDowntimeMode(initialMode)
+        let policySelection = canonicalInitial ?? (initialMode.isEmpty ? "Ask" : initialMode)
         _enabled = State(initialValue: info.enabled)
         _policyModeSelection = State(initialValue: policySelection)
         _daySchedules = State(initialValue: normalizedDays)
         _commonStartTime = State(initialValue: ScreenTimeDowntimeEditorView.dateForTime(hour: defaultSH, minute: defaultSM))
         _commonEndTime = State(initialValue: ScreenTimeDowntimeEditorView.dateForTime(hour: defaultEH, minute: defaultEM))
         _baselineEnabled = State(initialValue: info.enabled)
-        _baselinePolicyMode = State(initialValue: initialMode)
+        _baselinePolicyMode = State(initialValue: canonicalInitial ?? initialMode)
         _baselineDaySchedules = State(initialValue: normalizedDays)
+        _savedPolicyMode = State(initialValue: initialMode)
     }
 
+    private static let floatingGMTTimeZone = TimeZone(secondsFromGMT: 0) ?? TimeZone(identifier: "UTC") ?? .current
+    private static let floatingGMTCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = floatingGMTTimeZone
+        return calendar
+    }()
+
     private static func dateForTime(hour: Int, minute: Int) -> Date {
-        var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
-        comps.hour = hour
-        comps.minute = minute
+        var comps = DateComponents()
+        comps.calendar = floatingGMTCalendar
+        comps.timeZone = floatingGMTTimeZone
+        comps.year = 2001
+        comps.month = 1
+        comps.day = 1
+        comps.hour = max(0, min(23, hour))
+        comps.minute = max(0, min(59, minute))
         comps.second = 0
-        return Calendar.current.date(from: comps) ?? Date()
+        return floatingGMTCalendar.date(from: comps) ?? Date(timeIntervalSince1970: 978307200)
+    }
+
+    private static func hourMinute(from date: Date) -> (Int, Int) {
+        let comps = floatingGMTCalendar.dateComponents([.hour, .minute], from: date)
+        return (comps.hour ?? 0, comps.minute ?? 0)
     }
 
     private func indexForDay(_ day: Int) -> Int {
@@ -896,6 +1116,7 @@ struct ScreenTimeDowntimeEditorView: View {
             set: { isOn in
                 if idx < self.daySchedules.count {
                     self.daySchedules[idx].active = isOn
+                    self.successMessage = nil
                 }
             }
         )
@@ -916,14 +1137,15 @@ struct ScreenTimeDowntimeEditorView: View {
             },
             set: { newDate in
                 guard idx < self.daySchedules.count else { return }
-                let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
+                let (hour, minute) = ScreenTimeDowntimeEditorView.hourMinute(from: newDate)
                 if isStart {
-                    self.daySchedules[idx].startHour = comps.hour ?? 0
-                    self.daySchedules[idx].startMinute = comps.minute ?? 0
+                    self.daySchedules[idx].startHour = hour
+                    self.daySchedules[idx].startMinute = minute
                 } else {
-                    self.daySchedules[idx].endHour = comps.hour ?? 0
-                    self.daySchedules[idx].endMinute = comps.minute ?? 0
+                    self.daySchedules[idx].endHour = hour
+                    self.daySchedules[idx].endMinute = minute
                 }
+                self.successMessage = nil
             }
         )
     }
@@ -959,25 +1181,36 @@ struct ScreenTimeDowntimeEditorView: View {
     }
 
     private var currentPolicyMode: String {
-        baseInfo.behaviorMode.isEmpty ? baseInfo.policyMode : baseInfo.behaviorMode
+        savedPolicyMode
     }
 
     private var policySelectionValid: Bool {
-        screenTimeSupportedDowntimeModes.contains(policyModeSelection)
+        screenTimeCanonicalDowntimeMode(policyModeSelection) != nil
+    }
+
+    private var canonicalPolicySelection: String? {
+        screenTimeCanonicalDowntimeMode(policyModeSelection)
     }
 
     private var policyModeForSave: String? {
-        guard baseInfo.policyAvailable, policySelectionValid else { return nil }
-        return policyModeSelection
+        guard baseInfo.policyAvailable, policyDirty, let mode = canonicalPolicySelection else { return nil }
+        return mode
     }
 
     private var policyDirty: Bool {
-        guard baseInfo.policyAvailable, policySelectionValid else { return false }
-        return policyModeSelection.caseInsensitiveCompare(baselinePolicyMode) != .orderedSame
+        guard baseInfo.policyAvailable, let canonical = canonicalPolicySelection else { return false }
+        let baseline = screenTimeCanonicalDowntimeMode(baselinePolicyMode) ?? baselinePolicyMode
+        return canonical.caseInsensitiveCompare(baseline) != .orderedSame
     }
 
     private var scheduleChanged: Bool {
         baseInfo.schedulePresent && !schedulesEquivalent(daySchedules, baselineDaySchedules)
+    }
+
+    private var hasEqualStartEnd: Bool {
+        daySchedules.contains { day in
+            day.active && day.startHour == day.endHour && day.startMinute == day.endMinute
+        }
     }
 
     private var hasChanges: Bool {
@@ -995,12 +1228,7 @@ struct ScreenTimeDowntimeEditorView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
-                    if !baseInfo.dsid.isEmpty {
-                        Text("DSID: \(baseInfo.dsid)")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-                    Text("Changes apply immediately on Save. Old schedule and behavior payload are backed up as a plist in Documents/ScreenTimeBackups before saving, and the saved state is read back and verified.")
+                    Text("Save writes the Downtime blueprint and reads it back from ScreenTime CoreData. Old schedule and behavior payload are backed up as a plist in Documents/ScreenTimeBackups before saving (save aborts if backup fails); Screen Time may apply changes asynchronously.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -1008,7 +1236,8 @@ struct ScreenTimeDowntimeEditorView: View {
 
             Section(header: HeaderLabel(text: "Downtime Enabled", icon: "moon.fill")) {
                 Toggle("Enable Downtime", isOn: $enabled)
-                    .disabled(isWorking)
+                    .disabled(isWorking || isGloballyLoading)
+                    .onChange(of: enabled) { _ in self.successMessage = nil }
             }
 
             Section(header: HeaderLabel(text: "Behavior Mode", icon: "hand.raised")) {
@@ -1017,13 +1246,19 @@ struct ScreenTimeDowntimeEditorView: View {
                         Text("Ask for More Time (Ask)").tag("Ask")
                         Text("Block at Downtime (Block)").tag("Block")
                     }
-                    .disabled(isWorking)
+                    .disabled(isWorking || isGloballyLoading)
+                    .onChange(of: policyModeSelection) { _ in self.successMessage = nil }
                     Text("Current saved mode: \(screenTimeDowntimeBehaviorLabel(currentPolicyMode)) (\(currentPolicyMode)) · \(baseInfo.policyIdentifier)")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     if !policySelectionValid {
                         Text("Current mode \"\(policyModeSelection)\" is not Ask or Block; choose a supported mode to change it.")
                             .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+                    if !baseInfo.policyWarning.isEmpty {
+                        Text("Policy warning: \(baseInfo.policyWarning)")
+                            .font(.caption2)
                             .foregroundColor(.orange)
                     }
                     if !baseInfo.policyCategories.isEmpty || !baseInfo.policyCategoriesVersion2.isEmpty {
@@ -1056,14 +1291,23 @@ struct ScreenTimeDowntimeEditorView: View {
                     ForEach(0..<7, id: \.self) { day in
                         VStack(alignment: .leading, spacing: 4) {
                             Toggle(screenTimeWeekdayLabel(day), isOn: activeBinding(day: day))
-                                .disabled(isWorking)
+                                .disabled(isWorking || isGloballyLoading)
                             if self.daySchedules[self.indexForDay(day)].active {
                                 DatePicker("Start Time", selection: dateBinding(day: day, isStart: true), displayedComponents: .hourAndMinute)
-                                    .disabled(isWorking)
+                                    .environment(\.timeZone, ScreenTimeDowntimeEditorView.floatingGMTTimeZone)
+                                    .accessibilityLabel("\(screenTimeWeekdayLabel(day)) Start Time")
+                                    .disabled(isWorking || isGloballyLoading)
                                 DatePicker("End Time", selection: dateBinding(day: day, isStart: false), displayedComponents: .hourAndMinute)
-                                    .disabled(isWorking)
+                                    .environment(\.timeZone, ScreenTimeDowntimeEditorView.floatingGMTTimeZone)
+                                    .accessibilityLabel("\(screenTimeWeekdayLabel(day)) End Time")
+                                    .disabled(isWorking || isGloballyLoading)
                             }
                         }
+                    }
+                    if hasEqualStartEnd {
+                        Text("Active days must have different start and end times.")
+                            .font(.caption)
+                            .foregroundColor(.red)
                     }
                     if activeDayCount == 0 {
                         Text("No active days selected; saving clears all schedule day fields.")
@@ -1074,9 +1318,11 @@ struct ScreenTimeDowntimeEditorView: View {
 
                 Section(header: HeaderLabel(text: "Apply Common Time", icon: "arrow.triangle.branch")) {
                     DatePicker("Common Start", selection: $commonStartTime, displayedComponents: .hourAndMinute)
-                        .disabled(isWorking)
+                        .environment(\.timeZone, ScreenTimeDowntimeEditorView.floatingGMTTimeZone)
+                        .disabled(isWorking || isGloballyLoading)
                     DatePicker("Common End", selection: $commonEndTime, displayedComponents: .hourAndMinute)
-                        .disabled(isWorking)
+                        .environment(\.timeZone, ScreenTimeDowntimeEditorView.floatingGMTTimeZone)
+                        .disabled(isWorking || isGloballyLoading)
                     Button {
                         applyCommonTimeToActiveDays()
                     } label: {
@@ -1109,7 +1355,7 @@ struct ScreenTimeDowntimeEditorView: View {
                         .foregroundColor(.orange)
                 }
                 Button {
-                    save()
+                    showSaveConfirm = true
                 } label: {
                     if isWorking {
                         HStack(spacing: 8) {
@@ -1120,34 +1366,45 @@ struct ScreenTimeDowntimeEditorView: View {
                         Label("Save Downtime Settings", systemImage: "square.and.arrow.down")
                     }
                 }
-                .disabled(isWorking || !hasChanges)
+                .disabled(isWorking || isGloballyLoading || !hasChanges || hasEqualStartEnd)
             } footer: {
-                Text("Save updates Blueprint.enabled, per-day BlueprintSchedule start/end NSDates via the dayNStart/dayNEnd setters, and optionally bedtime_configuration_* Payload.Mode. Old values are backed up first and read-back is verified.")
+                Text("Save updates Blueprint.enabled, per-day BlueprintSchedule start/end NSDates via the dayNStart/dayNEnd setters, and optionally bedtime_configuration_* Payload.Mode. Old values are backed up first, the DB is verified after save, and failures trigger automatic rollback from the in-memory snapshot.")
             }
         }
         .navigationTitle(L("Edit Downtime"))
+        .confirmationDialog("Apply Downtime changes?",
+                            isPresented: $showSaveConfirm,
+                            titleVisibility: .visible) {
+            Button("Save Downtime Settings", role: .destructive) {
+                save()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This immediately updates the Screen Time Downtime blueprint and optionally its behavior mode.")
+        }
     }
 
     private func applyCommonTimeToActiveDays() {
-        let startComps = Calendar.current.dateComponents([.hour, .minute], from: commonStartTime)
-        let endComps = Calendar.current.dateComponents([.hour, .minute], from: commonEndTime)
-        let sh = startComps.hour ?? 0
-        let sm = startComps.minute ?? 0
-        let eh = endComps.hour ?? 0
-        let em = endComps.minute ?? 0
+        let (sh, sm) = ScreenTimeDowntimeEditorView.hourMinute(from: commonStartTime)
+        let (eh, em) = ScreenTimeDowntimeEditorView.hourMinute(from: commonEndTime)
         for idx in daySchedules.indices where daySchedules[idx].active {
             daySchedules[idx].startHour = sh
             daySchedules[idx].startMinute = sm
             daySchedules[idx].endHour = eh
             daySchedules[idx].endMinute = em
         }
+        successMessage = nil
     }
 
     private func save() {
         errorMessage = nil
         successMessage = nil
-        guard mgr.dsready, let proc = mgr.sbProc else {
-            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize SpringBoard RemoteCall first."
+        guard hasEqualStartEnd == false else {
+            errorMessage = "Active days must have different start and end times."
+            return
+        }
+        guard let proc = ScreenTimeBridge.usableProc(mgr) else {
+            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
             return
         }
         let targetIdentifier = baseInfo.identifier
@@ -1166,8 +1423,21 @@ struct ScreenTimeDowntimeEditorView: View {
             ]
         }
         let targetPolicyMode = policyModeForSave
+        let generation = mgr.lifecycleGeneration
+        let mgrSnapshot = mgr
         isWorking = true
-        DispatchQueue.global(qos: .userInitiated).async {
+        saveToken += 1
+        let token = saveToken
+        ScreenTimeBridge.queue.async {
+            if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                let aborted = ScreenTimeBridge.abortedError()
+                DispatchQueue.main.async {
+                    guard token == self.saveToken else { return }
+                    self.isWorking = false
+                    self.errorMessage = aborted.localizedDescription
+                }
+                return
+            }
             var err: NSError?
             let ok = screentime_downtime_save(proc,
                                               targetIdentifier,
@@ -1177,20 +1447,13 @@ struct ScreenTimeDowntimeEditorView: View {
                                               targetPolicyMode,
                                               &err)
             DispatchQueue.main.async {
+                guard token == self.saveToken else { return }
                 self.isWorking = false
                 if ok {
                     self.baselineEnabled = targetEnabled
+                    let normalized: [ScreenTimeDowntimeDay]
                     if updateSchedule {
-                        self.baselineDaySchedules = targetDays
-                    }
-                    if let mode = targetPolicyMode {
-                        self.baselinePolicyMode = mode
-                    }
-                    self.successMessage = "Saved and verified. Changes are already active."
-                    var updated = self.baseInfo
-                    updated.enabled = targetEnabled
-                    if updateSchedule {
-                        let normalized = targetDays.map { day -> ScreenTimeDowntimeDay in
+                        normalized = targetDays.map { day -> ScreenTimeDowntimeDay in
                             var copy = day
                             if !copy.active {
                                 copy.startHour = 0
@@ -1200,6 +1463,18 @@ struct ScreenTimeDowntimeEditorView: View {
                             }
                             return copy
                         }
+                        self.baselineDaySchedules = normalized
+                    } else {
+                        normalized = targetDays
+                    }
+                    if let mode = targetPolicyMode {
+                        self.baselinePolicyMode = mode
+                        self.savedPolicyMode = mode
+                    }
+                    self.successMessage = "Saved and read back from ScreenTime CoreData. Screen Time may apply changes asynchronously."
+                    var updated = self.baseInfo
+                    updated.enabled = targetEnabled
+                    if updateSchedule {
                         updated.days = normalized
                         updated.activeDays = normalized.filter { $0.active }.map { $0.day }
                         updated.hasScheduleTimes = !updated.activeDays.isEmpty
@@ -1236,19 +1511,29 @@ struct ScreenTimeRestrictionEditorView: View {
     @ObservedObject var mgr: laramgr
     let identifier: String
     let type: String
+    let rowToken: String
+    let isGloballyLoading: Bool
     @State private var payloadXML: String
     @State private var originalXML: String
     @State private var isWorking = false
     @State private var errorMessage: String?
     @State private var successMessage: String?
+    @State private var operationToken = 0
+    @State private var showSaveConfirm = false
 
-    init(mgr: laramgr, item: ScreenTimeRestrictionItem) {
+    init(mgr: laramgr, item: ScreenTimeRestrictionItem, isGloballyLoading: Bool = false) {
         self.mgr = mgr
         self.identifier = item.identifier
         self.type = item.type
+        self.rowToken = item.rowToken
+        self.isGloballyLoading = isGloballyLoading
         _payloadXML = State(initialValue: item.payloadXML)
         _originalXML = State(initialValue: item.payloadXML)
         _errorMessage = State(initialValue: item.errorText)
+    }
+
+    private var isLocked: Bool {
+        isWorking || isGloballyLoading
     }
 
     var body: some View {
@@ -1262,7 +1547,7 @@ struct ScreenTimeRestrictionEditorView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
-                    Text("Editing the Payload plist directly. Any key or value type can be changed; there is no validation and the change applies immediately on Save.")
+                    Text("Editing the Payload plist directly. Any key or value type can be changed; there is no schema validation and changes are applied on Save after confirmation. Payloads are limited to 4 MiB and unsupported/control-character strings are rejected.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -1284,7 +1569,7 @@ struct ScreenTimeRestrictionEditorView: View {
                     .autocorrectionDisabled(true)
                     .textInputAutocapitalization(.never)
                     .frame(minHeight: 360)
-                    .disabled(isWorking)
+                    .disabled(isLocked)
                 if payloadXML != originalXML {
                     Text("Unsaved changes")
                         .font(.caption)
@@ -1294,7 +1579,7 @@ struct ScreenTimeRestrictionEditorView: View {
 
             Section {
                 Button {
-                    save()
+                    showSaveConfirm = true
                 } label: {
                     if isWorking {
                         HStack(spacing: 8) {
@@ -1305,39 +1590,67 @@ struct ScreenTimeRestrictionEditorView: View {
                         Label("Save Payload", systemImage: "square.and.arrow.down")
                     }
                 }
-                .disabled(isWorking)
+                .disabled(isLocked || payloadXML == originalXML)
 
                 Button {
                     reload()
                 } label: {
                     Label("Reload from ScreenTimeAgent", systemImage: "arrow.clockwise")
                 }
-                .disabled(isWorking)
+                .disabled(isLocked)
             } footer: {
-                Text("Save parses the XML plist, replaces the row's Payload, recomputes ServerHash = SHA-1 of the sorted-key XML plist, saves through ScreenTimeAgent, and verifies the refetched bytes.")
+                Text("Save parses the XML plist, replaces the row's Payload, recomputes ServerHash = SHA-1 of the sorted-key XML plist, backs up the old payload, saves through ScreenTimeAgent, and verifies the refetched bytes. If verification fails, the old payload is restored automatically when possible.")
             }
         }
         .navigationTitle(L("Edit Payload"))
+        .onChange(of: payloadXML) { _ in
+            self.successMessage = nil
+        }
+        .confirmationDialog("Save payload changes?",
+                            isPresented: $showSaveConfirm,
+                            titleVisibility: .visible) {
+            Button("Save Payload", role: .destructive) {
+                save()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This replaces the row's Payload and applies immediately through ScreenTimeAgent. Incorrect edits can break Screen Time.")
+        }
     }
 
     private func save() {
         errorMessage = nil
         successMessage = nil
-        guard mgr.dsready, let proc = mgr.sbProc else {
-            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize SpringBoard RemoteCall first."
+        guard payloadXML != originalXML else { return }
+        guard let proc = ScreenTimeBridge.usableProc(mgr) else {
+            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
             return
         }
         let xml = payloadXML
         let targetIdentifier = identifier
+        let generation = mgr.lifecycleGeneration
+        let mgrSnapshot = mgr
         isWorking = true
-        DispatchQueue.global(qos: .userInitiated).async {
+        operationToken += 1
+        let token = operationToken
+        ScreenTimeBridge.queue.async {
+            if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                let aborted = ScreenTimeBridge.abortedError()
+                DispatchQueue.main.async {
+                    guard token == self.operationToken else { return }
+                    self.isWorking = false
+                    self.errorMessage = aborted.localizedDescription
+                }
+                return
+            }
             var err: NSError?
             let ok = screentime_restrictions_save(proc, targetIdentifier, xml, &err)
             DispatchQueue.main.async {
+                guard token == self.operationToken else { return }
                 self.isWorking = false
                 if ok {
                     self.originalXML = xml
-                    self.successMessage = "Saved and verified. Changes are already active."
+                    self.successMessage = "Saved and read back from ScreenTime CoreData. Screen Time may apply changes asynchronously."
                 } else {
                     self.errorMessage = err?.localizedDescription ?? "Save failed (no error message)"
                 }
@@ -1348,24 +1661,48 @@ struct ScreenTimeRestrictionEditorView: View {
     private func reload() {
         errorMessage = nil
         successMessage = nil
-        guard mgr.dsready, let proc = mgr.sbProc else {
-            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize SpringBoard RemoteCall first."
+        guard let proc = ScreenTimeBridge.usableProc(mgr) else {
+            errorMessage = "Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first."
             return
         }
         let targetIdentifier = identifier
+        let targetRowToken = rowToken
+        let generation = mgr.lifecycleGeneration
+        let mgrSnapshot = mgr
         isWorking = true
-        DispatchQueue.global(qos: .userInitiated).async {
+        operationToken += 1
+        let token = operationToken
+        ScreenTimeBridge.queue.async {
+            if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                let aborted = ScreenTimeBridge.abortedError()
+                DispatchQueue.main.async {
+                    guard token == self.operationToken else { return }
+                    self.isWorking = false
+                    self.errorMessage = aborted.localizedDescription
+                }
+                return
+            }
             var err: NSError?
             let raw = screentime_restrictions_list(proc, &err)
             let rows = (raw as? [[String: Any]]) ?? []
             DispatchQueue.main.async {
+                guard token == self.operationToken else { return }
                 self.isWorking = false
                 if let e = err {
                     self.errorMessage = e.localizedDescription
                     return
                 }
-                guard let row = rows.first(where: { ($0["identifier"] as? String) == targetIdentifier }) else {
-                    self.errorMessage = "Row not found in ScreenTimeAgent: \(targetIdentifier)"
+                let matches = rows.filter { dict in
+                    let rowToken = (dict["rowToken"] as? String) ?? ""
+                    if !targetRowToken.isEmpty && !rowToken.isEmpty {
+                        return rowToken == targetRowToken
+                    }
+                    return (dict["identifier"] as? String) == targetIdentifier
+                }
+                guard matches.count == 1, let row = matches.first else {
+                    self.errorMessage = matches.count > 1
+                        ? "Multiple rows match in ScreenTimeAgent: \(targetIdentifier); refusing to guess"
+                        : "Row not found in ScreenTimeAgent: \(targetIdentifier)"
                     return
                 }
                 let xml = (row["payloadXML"] as? String) ?? ""

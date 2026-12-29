@@ -1,389 +1,450 @@
 # Handoff — Screen Time restrictions: API route
 
-Last updated: 2026-12-28 (after device reboot). **No RMAdminStore / Screen Time
-writes have been made.** Scope approved for the next write: **only**
-`allowAppRemoval` → true (config PK 3). `allowAccountModification` stays false.
+Last updated: 2026-12-29 (post-audit hardening, offline implementation).
 
-See also `docs/RMADMINSTORE_SCREENTIME.md` for the full restriction inventory,
-Store paths, `remotemanagementd` access details, and ServerHash notes.
+**Status:** The earlier approved one-off write (`allowAppRemoval` → true) was
+completed via the Screen Time API route; its details and rollback payload hashes
+are recorded below. The in-app experimental editor and bridge have since been
+hardened with serialization, rollback, backups, and validation. This document
+separates **live-validated facts** from **implemented but not yet device-tested**
+behavior. Personal device identifiers, DSIDs, tailnet addresses, and host-local
+paths from the original investigation are omitted/genericized.
 
-## Current device / lara state
+See also `docs/RMADMINSTORE_SCREENTIME.md` for the restriction inventory, Store
+paths, `remotemanagementd` access details, and ServerHash notes.
 
-- iPhone14,7, iOS 27.0.1 (24A446); lara-f2 USB debug build (`4e4962d`).
-- Device is on Tailscale: phone node `100.64.0.4` (`localhost`, iOS); host
-  `jj-desktop` is `100.64.0.3`. `tailscale ping 100.64.0.4` works.
-- Last USB `/status` (through `127.0.0.1:4712`):
-  - `lan: true`, `dangerMode: true`, `mutationsAllowed: true`
-  - `dsready: false`, `vfsready: false`, `sbxready: false`, `rcready: false`
-  - So after the last reboot lara is running but **Run Exploit + Initialize
-    System have not been run yet**.
-- Token is the existing per-app token (kept out of the repo; read it from lara
-  Settings or the current session environment).
-- Tailscale pairing: lara currently reports `lan: true` but the listener may
-  have been started before the pref (`lara.usbdebug.lan` / `USBDebugServer.allowLAN()`)
-  was set (startup binds 127.0.0.1 when false, and toggling the pref alone does
-  not recreate the NWListener). To pair:
-  1. In lara → Settings → USB / Remote Debug, make sure
-     **Allow LAN binding (0.0.0.0)** is ON.
-  2. Toggle **Enable Debug Server** OFF then ON (or relaunch lara) so the
-     listener is created after the pref is true.
-  3. From the host: `python3 tools/lara_usb.py --host 100.64.0.4 --port 4712 status`
-     (no `iproxy`/USB needed). If this fails, verify the iPhone Tailscale app is
-     connected and test `curl http://100.64.0.4:4712/status` with the token.
-- lara must stay in the foreground for RemoteCall work; backgrounding triggers
-  the lifecycle handler which destroys daemon RC sessions and clears `rcready`.
-  A foregrounded lara with the screen locked can also suspend.
+## Completed write — 2026-12-28
 
-## What was added this session
+- Target row: `BlueprintConfiguration` identifier
+  `digital_health_restrictions.<family-dsid>.application.store`
+  (`type = application.store`; the family DSID is intentionally redacted here).
+- Old payload: 314 bytes, `Payload = { allowAppRemoval: false,
+  forceITunesStorePasswordEntry: true }`,
+  `ServerHash = eef0f53a4a94616af5dedf8c7c84db3c6a61c255`.
+- New payload: same 314 bytes; byte 211 (`0xd3`) `0x08` → `0x09`;
+  `Payload = { allowAppRemoval: true, forceITunesStorePasswordEntry: true }`;
+  recomputed `ServerHash = 8d2b6f92348ae237e9be9a821f78191de363f79d`
+  (SHA-1 of the XML plist of `Payload`).
+- Rollback/new payload blobs were kept in local (uncommitted) workspace
+  artifacts under `.jj-opencode/artifacts/`:
+  `allowAppRemoval-old-payload.bin` and `allowAppRemoval-new-payload.bin`.
+- All other restriction rows were verified unchanged (26 rows before/after).
 
-- `RemoteCall` shared-cache slide detection + target symbol adjustment
-  (`4e4962d`): `remotemanagementd`/`RemoteManagementAgent` use a private
-  dyld shared-region submap. Previous boot delta `-0x44c0000`; last boot delta
-  `+0x1079c000`. Normal processes have delta `0`.
-- Script helpers: `lara.sharedSlideInfo/Delta(process)`,
-  `lara.rc.slideDelta`, `lara.rc.dlsymStripped`, `lara.processInfo`,
-  `lara.kreadBytes/kwriteBytes/readKernelCString`,
-  `lara.rc.readBytesFile/writeFileBytes`.
-- Documentation of the restriction inventory and `remotemanagementd` access
-  path in `docs/RMADMINSTORE_SCREENTIME.md` (`d537547`).
-- Research scripts copied into `tools/research/`:
-  - `wake_st3.js` — delayed PAC-signed notification wake + `ScreenTimeAgent`
-    RC init (attach works, attempts=1).
-  - `st_introspect.js`, `st_introspect2.js`, `st_introspect3.js` — ObjC runtime
-    method/property enumeration inside ScreenTimeAgent.
-  - `st_coredata_read.js`, `st_xpcdesc.js` — initial (caution: partial/broken;
-    see pitfalls below).
-  - `rm_dump_full.js`, `rm_read_origthread.js`, `rmd_api_probe.js` —
-    original-thread RC + chunked RMAdminStore copy and REM class probing.
+How it was done (all inside ScreenTimeAgent via lara RemoteCall):
+
+1. The live ScreenTimeAgent process had no `Daemon`/`STDaemonPersistenceController`
+   instance. Created one with `+[ScreenTimeAgent.DaemonFactory makeDaemon]`,
+   called `-[Daemon start]`, then read the `ConcreteDependencyFactory`
+   `$__lazy_storage_$_persistenceController` ivar (`STDaemonPersistenceController`)
+   and called `-viewContext`.
+2. Fetched `BlueprintConfiguration` (note: actual CoreData entity name is
+   **`BlueprintConfiguration`**, *not* `STBlueprintConfiguration`; `Blueprint`
+   is likewise unprefixed in CoreData, while the SQLite tables are
+   `ZBLUEPRINTCONFIGURATION`/`ZBLUEPRINT`).
+3. Built an `NSData` from the patched 314-byte bplist and called
+   `-[row setPayloadPlist:]`.
+4. Saved via `-[STDaemonPersistenceController saveContext:error:]`
+   (signature `B32@0:8@16^@24`); returned YES with `error = NULL`.
+5. Called `-[NSManagedObjectContext refreshAllObjects]`, fetched again:
+   target row read back the new payload byte-for-byte (`314` bytes), and all 25
+   other rows' payloads were identical. 26 rows before/after.
+
+Important implementation notes (historical investigation, still relevant):
+
+- Direct new `NSPersistentStoreCoordinator` + `addPersistentStoreWithType:`
+  against `RMAdminStore-Local.sqlite` throws an uncaught CoreData NSException
+  and aborts ScreenTimeAgent. Do **not** do that.
+- NSXPCStore client route (`com.apple.ScreenTimeAgent.persistence`) fails with
+  `NSCocoaErrorDomain 134070` `insufficient permission`.
+- Never instantiate a second `STDaemonPersistenceController` inside
+  ScreenTimeAgent; it aborted with `SIGABRT`. Use the existing
+  `DaemonFactory`/`ConcreteDependencyFactory` path above.
+- `NSInvocation` path validated; method type encodings can begin with
+  qualifiers (`r*`) — strip `[rnoONRVA]+`.
+- `mach_vm_region` can return a zero-size submap entry; skip it by advancing
+  `+0x1000` when enumerating memory regions.
+
+## RemoteCall object-return fault — root cause (historical research notes)
+
+The earlier `objc_msgSend` return fault was **not CoreData-specific**. It was
+`objc_autoreleaseReturnValue` (libobjc, `0x19a413ef0`) inspecting the caller's
+instruction at the return address. lara's RemoteCall sets `LR = 0x401` for every
+call; page 0 is unmapped, so any ObjC method returning an object through ARC's
+`objc_autoreleaseReturnValue` faults reading address `0x401`
+(`pc≈0x19a413f7c`, `lr≈0x19a413f24`, `EXC_BAD_ACCESS 0x1/0x401`).
+
+- Confirmed with `-[NSPersistentStoreDescription type]` after
+  `+[STPersistenceConfiguration localPersistentXPCStoreDescription]` succeeded.
+  `localPersistentXPCStoreDescription` and `description` work because they do
+  not go through that return path.
+- The fault kills/restarts `ScreenTimeAgent` (observed pid change on the next
+  attach). It did not reboot the phone.
+- `localPersistentXPCStoreDescription` returned
+  `<NSPersistentStoreDescription: ...> (type: NSXPCStore, url: file:///dev/null)`.
+- A target-side `NSMethodSignature`/`NSInvocation` trampoline (remote invocation
+  through `invoke`/`getReturnValue:`) avoids this fault and is what the current
+  `screentime.m` bridge uses. Validated with `-[NSMutableString description]`.
+- Target trampoline/anonymous-memory details from the investigation: `callAddr`
+  applies `nativestrip()` to the function address; with the 39-bit VA profile,
+  anonymous `mmap` addresses above `0x4000000000` were sign-extended to an
+  invalid high address, so low-address target allocation is required if adding
+  trampolines. Code-page patching of `__TEXT` via remote write faults on
+  instruction fetch; `mprotect` adding write on `__TEXT` is rejected. These are
+  historical constraints; the current bridge does not inject trampolines.
+
+### Local store facts
+
+- `STPersistenceConfiguration` `localPersistentXPCStoreDescription`:
+  - `type` = `NSXPCStore`
+  - `URL` = `file:///dev/null`
+  - `configuration` = `Local`
+  - options: `NSXPCStoreServiceName = "com.apple.ScreenTimeAgent.persistence"`,
+    `NSXPCStoreDaemonize = 1`, history tracking + remote-change options on.
+- `persistentStoreURLForConfigurationName:@"Local"` =
+  `file:///var/mobile/Library/Application%20Support/com.apple.remotemanagementd/RMAdminStore-Local.sqlite`
+- Building a **client** `NSPersistentStoreCoordinator` in ScreenTimeAgent with
+  the NSXPCStore description fails with `NSCocoaErrorDomain` code `134070`
+  (`insufficient permission`).
+
+## Device / lara lifecycle notes (genericized)
+
+- Reference device: iPhone on iOS 27.0.1; lara USB debug build. Device/network
+  identifiers from the original session are intentionally not recorded here.
+- lara must be able to run RemoteCall work. Historically lara stayed in the
+  foreground for RemoteCall work; backgrounding entered the lifecycle handler
+  which destroys daemon RemoteCall sessions and clears `rcready`. With the
+  persistent daemon feature (`docs/DAEMON_AUTOMATION.md`), background teardown
+  is conditional on KeepAlive health, so the old absolute "backgrounding always
+  tears down" wording is no longer accurate. Long-running Screen Time RemoteCall
+  operations still race lifecycle teardown; the UI serializes bridge work and
+  checks `sbProc`/target liveness before and after each call, but a background
+  transition during an active remote call is still not atomic.
+- After a device reboot re-run lara exploit + Initialize System to restore
+  `dsready/vfs/sbx`.
 
 ## API route findings
 
-### ScreenTime stack / which process owns what
+### Screen Time stack / which process owns what
 
-- The SQLite DB schema matches `ScreenTime.momd` (entities `STBlueprint`,
-  `STBlueprintConfiguration`, `STCoreUser`, ...), not `RemoteManagement.momd`.
-  The store is at
+- The SQLite DB schema matches `ScreenTime.momd`, with CoreData entity names
+  `Blueprint`, `BlueprintConfiguration`, `CoreUser`, etc. (not `STBlueprint` /
+  `STBlueprintConfiguration`). The store is at
   `/private/var/mobile/Library/Application Support/com.apple.remotemanagementd/RMAdminStore-Local.sqlite`.
 - `ScreenTimeAgent` (`/System/Library/PrivateFrameworks/ScreenTimeCore.framework/ScreenTimeAgent`)
   is the CoreData owner/applier. `ScreenTimeSettingsAgent`
   (`.../ScreenTimeSettingsFoundation.framework/ScreenTimeSettingsAgent`) is the
   Settings-side XPC backend. Persistent history writers include
   `ScreenTimeAgent` and `Preferences`.
-- `remotemanagementd` only loads RemoteManagement framework classes
-  (`RMConfiguration`, `RMModel*`, `RMStoreXPCConnection`, ...), not
+- `remotemanagementd` only loads RemoteManagement framework classes, not
   ScreenTimeCore (`STPersistenceController` is not present there).
 
 ### Safe wake for ScreenTimeAgent RC attach
 
-A normal `lara.rc.initProcess("ScreenTimeAgent", ...)` fails because its threads
-are idle and the injected guard AST never gets a chance to run. lara's built-in
-wake-timer XPC wake also fails:
+A normal RC attach to `ScreenTimeAgent` fails when its threads are idle and the
+injected guard AST never runs; lara's built-in wake-timer XPC wake also failed.
+The working approach is to pulse the
+`com.apple.ScreenTimeSettingsAgent.StartAppMonitorNotification` Darwin
+notification during RC init (implemented in `stx_attach_agent`) and use
+`RemoteCall` with target-side `NSInvocation` for object-returning calls.
 
-```
-failed lookup: name = com.apple.ScreenTimeAgent, requestor = lara, error = 3: No such process
-System session daemon must not initiate XPC to the User session
-```
+Historical pitfalls (still valid):
 
-Working approach (read-only; tested successfully, attempts=1):
-
-1. `lara.rc.initSpringboard()`.
-2. Schedule repeated delayed notifications from lara using GCD:
-   - `work = lara.dlsymSigned("notify_post")` — MUST be the PAC-signed pointer.
-   - `ctx = lara.allocString("com.apple.ScreenTimeSettingsAgent.StartAppMonitorNotification")`
-   - `q = lara.callNative("dispatch_get_global_queue", [0, 0])`
-   - `when = lara.callNative("dispatch_time", [0, delayMs * 1000000])`
-   - `lara.callNative("dispatch_after_f", [when, q, ctx, work])`
-   - repeat every 800 ms (e.g. 30–65 s) to cover the RC init attempts.
-3. Call `lara.rc.initProcess("ScreenTimeAgent", "com.apple.ScreenTimeAgent", "")`.
-
-Why the notification works: ScreenTimeAgent registers for
-`com.apple.ScreenTimeSettingsAgent.StartAppMonitorNotification` (also listed in
-its LaunchEvents; other observed notify names include
-`...MigrationStateDidChangeNotification`, `...UserNeedsMigrationNotification`,
-`com.apple.family.family_updated`, `com.apple.dmd.iCloudAccount.didChange`).
-The notification wakes the main/worker thread so the injected `AST_MACH_EXCEPTION`
-guard fires.
-
-Pitfalls:
-
-- **Never** pass a raw/stripped lara function pointer (e.g.
-  `textBase + lara_usdbg_notify_post offset`) as the `dispatch_after_f` work:
-  arm64e PAC rejects it when GCD calls it, crashing lara and (in practice)
-  rebooting the phone. Always use `lara.dlsymSigned("notify_post")` (verified
-  safe with a harmless probe notification).
+- Never pass a raw/stripped lara function pointer as a `dispatch_after_f` work
+  function: arm64e PAC rejects it when GCD calls it, crashing lara and possibly
+  rebooting the device. Use a signed symbol pointer when scheduling callbacks.
 - Do not schedule callbacks before `initSpringboard` succeeds; if lara is in the
-  background, `initSpringboard` returns `ok:false, rcready:false` and the script
-  aborts.
+  background, `initSpringboard` returns `ok:false, rcready:false`.
 
 ### ScreenTimeAgent class/API surface discovered
 
-Runtime introspection (`tools/research/st_introspect*.js`) shows these classes:
+Runtime introspection shows these classes/methods:
 
-- `STPersistenceConfiguration` class methods:
-  - `managedObjectModel`
-  - `managedObjectModelURL`
-  - `getLocalPersistentXPCStoreDescription`
-  - `localPersistentXPCStoreDescription`
-  - `persistentStoreDescriptionForConfigurationName:type:`
-  - `persistentStoreURLForConfigurationName:`
-- `STPersistenceController` instance methods include:
-  - `initWithPersistentContainer:persistentStoreChangeHandler:notificationDebouncer:`
-  - `newBackgroundContext`, `performBackgroundTask:`, `performBackgroundTaskAndWait:`,
-    `viewContext`, `saveContext:error:`, `persistentContainer`, `localStore`, `cloudStore`
-- `STDaemonPersistenceController` (subclass of `STPersistenceController`) has
-  `init`, `viewContext`, `newBackgroundContext`, `resume`, `_loadLocalPersistentStore`,
+- `STPersistenceConfiguration`: `managedObjectModel`,
+  `managedObjectModelURL`, `getLocalPersistentXPCStoreDescription`,
+  `localPersistentXPCStoreDescription`,
+  `persistentStoreDescriptionForConfigurationName:type:`,
+  `persistentStoreURLForConfigurationName:`.
+- `STPersistenceController`: `initWithPersistentContainer:persistentStoreChangeHandler:notificationDebouncer:`,
+  `newBackgroundContext`, `performBackgroundTask:`,
+  `performBackgroundTaskAndWait:`, `viewContext`, `saveContext:error:`,
+  `persistentContainer`, `localStore`, `cloudStore`.
+- `STDaemonPersistenceController` (subclass): `init`, `viewContext`,
+  `newBackgroundContext`, `resume`, `_loadLocalPersistentStore`,
   `hasStoreLoaded`, etc.
-- `STBlueprint` class methods include:
-  - `fetchRequestForBlueprintsOfType:`
-  - `fetchRequestMatchingBlueprintsForUserWithDSID:ofType:fromOrganization:`
-  - `fetchRequestMatchingBlueprintsForUserWithDSID:ofType:withIdentifier:fromOrganization:`
-  - `saveRestrictionsBlueprintWithValuesForPresetRestrictions:forUser:error:`
-  - `disableRestrictionsBlueprintForUser:error:`
-  - `createBlueprintWithType:user:`
-  - `_updateConfiguration:withDeclaration:context:error:`
-- `STBlueprintConfiguration`:
-  - properties: `identifier`, `type`, `payloadPlist`, `blueprint`,
-    `syncableRootObject`, `hash`
-  - class methods: `fetchOrCreateWithDictionaryRepresentation:inContext:error:`,
-    `fetchRequestMatchingBlueprintsConfigurationForBlueprint:ofType:includeTombstones:`,
-    `blueprintConfigurationTypeForDeclaration:`
-  - instance methods: `dictionaryRepresentation`,
-    `updateWithDictionaryRepresentation:`, `cemConfiguration`,
-    `setCemConfiguration:`
-- `STRestrictions` (model/DTO, 20 props): `isEnabled`, `allowDeletingApps`,
-  `allowInstallingApps`, `allowInAppPurchases`, `allowMusicVideos`,
-  `allowMusicProfiles`, `tvShowsRating`, `moviesRating`, `appsRating`,
-  `allowExplicitBooks`, `allowExplicitMediaContent`, `webFilterState`,
-  `allowAvatarAndNicknameChanges`, `allowPrivateMessaging`,
-  `allowProfilePrivacyChanges`, `allowWebContentSearchInSiri`,
-  `allowExplicitLanguageInSiri`, `allowExternalIntelligenceIntegrations`,
-  `allowWritingTools`, `allowImageCreation`. Note: `allowDeletingApps` is the
-  ScreenTime-legacy name for app removal; payload-level key is
-  `allowAppRemoval`. `setPayloadAllowAppRemoval:` /
-  `setPayloadAllowAccountModification:` selector strings exist in the
-  ScreenTimeAgent binary but were not on the `STBlueprintConfiguration` or
-  `STRestrictions` method lists (owner class still to identify at runtime).
-- `STScreenTimeAgentConnection` class methods: `newConnection`, `newInterface`
-  (XPC client to ScreenTimeAgent; `STScreenTimeAgentPrivateConnection` adds
-  contacts methods).
-- `STRestrictionsFetcher` class methods include
-  `fetchRestrictionsForUserDSID:persistenceController:organizationSettingsRestrictionUtility:completionHandler:`.
-- `STScreenTimeOrganizationController` has persistence/blueprint observation
-  methods (`startObservingBlueprints`, `processBlueprintChanges`,
-  `_applyManagedSettingsIfNeeded`) and restrictions-fetching helpers.
+- `Blueprint`/`STBlueprint` class methods:
+  `fetchRequestForBlueprintsOfType:`,
+  `fetchRequestMatchingBlueprintsForUserWithDSID:ofType:fromOrganization:`,
+  `fetchRequestMatchingBlueprintsForUserWithDSID:ofType:withIdentifier:fromOrganization:`,
+  `saveRestrictionsBlueprintWithValuesForPresetRestrictions:forUser:error:`,
+  `disableRestrictionsBlueprintForUser:error:`,
+  `createBlueprintWithType:user:`, `_updateConfiguration:withDeclaration:context:error:`.
+- `BlueprintConfiguration`/`STBlueprintConfiguration`:
+  `identifier`, `type`, `payloadPlist`, `blueprint`, `syncableRootObject`,
+  `hash`; class methods `fetchOrCreateWithDictionaryRepresentation:inContext:error:`,
+  `fetchRequestMatchingBlueprintsConfigurationForBlueprint:ofType:includeTombstones:`,
+  `blueprintConfigurationTypeForDeclaration:`; instance methods
+  `dictionaryRepresentation`, `updateWithDictionaryRepresentation:`,
+  `cemConfiguration`, `setCemConfiguration:`.
+- `STRestrictions` model/DTO properties include `isEnabled`,
+  `allowDeletingApps` (ScreenTime-legacy name for app removal; payload key is
+  `allowAppRemoval`), and the other restriction flags listed in
+  `docs/RMADMINSTORE_SCREENTIME.md`.
+- `STRestrictionsFetcher`,
+  `STScreenTimeOrganizationController`,
+  `STScreenTimeAgentConnection` as described in the original investigation.
 
 ### What did NOT work / hazards
 
-- Creating a **new `STDaemonPersistenceController`** inside ScreenTimeAgent and
-  calling `resume` caused ScreenTimeAgent to abort with `SIGABRT` (launchd log:
-  `exited due to SIGABRT | sent by ScreenTimeAgent[...]`, then respawn). Do not
-  instantiate a second daemon persistence controller inside ScreenTimeAgent.
-- Calling `STPersistenceConfiguration managedObjectModel`/related class methods
-  in ScreenTimeAgent produced a RemoteCall return fault
-  (`EXC_BAD_ACCESS code=0x1/0x401`, fault address `0x401` = fake LR marker) inside
-  an `objc_msgSend` call (`fn=callAddr_19a89c800`, `pc=0x192caa948`,
-  `lr=0x192caa8f0`) on one run. The RC session was marked broken; ScreenTimeAgent
-  stayed alive that run, but the phone later rebooted/disconnected. Root cause
-  unresolved (possibly nil/invalid object argument, missing autorelease pool, or
-  wrong selector/args; verify with `dladdr` for those addresses after next boot).
-  Be cautious constructing CoreData containers/client stacks inside ScreenTimeAgent.
-- `ScreenTimeSettingsAgent` normal synthetic worker hit the same **pinned
-  thread-port guard** as `remotemanagementd`: `thread_resume` returned `0x35`
-  (`KERN_DENIED`), synthetic guard never arrived, and `thread_terminate` raised
-  `EXC_GUARD` (`0x2000000200001f4b`), causing launchd to log
-  `OS_REASON_GUARD` and exit. If attaching to ScreenTimeSettingsAgent, use the
-  original-thread mode (`g_rc_disable_synthetic_next = 1` at
-  `__TEXT + 0x805140`, verified runtime via lara's own first vm_map entry) plus a
-  delayed notification wake (`com.apple.managedconfiguration.effectivesettingschanged`
-  is in its LaunchEvents). This path has not yet been tested.
-- Backgrounding lara destroys daemon RC sessions; the phone rebooting resets
-  `dsready/vfs/sbx`. Re-run lara exploit + Initialize System afterward.
-- Host-side `GET /file` and scripts stop responding when lara is backgrounded
-  (or a script is blocked in a native call); don't assume the bridge is dead
-  until checking device presence and lara lifecycle.
+- Creating a new `STDaemonPersistenceController` inside ScreenTimeAgent caused
+  `SIGABRT`; do not do it.
+- Direct `STPersistenceConfiguration` calls that return objects through
+  `objc_autoreleaseReturnValue` originally faulted because of the `LR=0x401`
+  issue above; resolved by the `NSInvocation` path.
+- `ScreenTimeSettingsAgent` synthetic worker attach hit a pinned thread-port
+  guard (`KERN_DENIED`, `EXC_GUARD`); original-thread mode was investigated but
+  is not used by the current bridge.
+- Backgrounding/reboot resets; re-run exploit + Initialize System afterward.
+- Broken RemoteCall sessions skip target autorelease-pool pop/arena free as a
+  safety tradeoff; that leaves memory in ScreenTimeAgent until it restarts
+  (documented in code).
+- CoreData `viewContext` is a main-queue context in standard CoreData, while
+  this bridge executes RemoteCall-injected code on the target thread parked by
+  RemoteCall (not guaranteed to be the main queue). Executing fetches/mutations
+  directly on it is a confinement risk; all lara bridge calls are serialized and
+  failures roll back/refresh, but the bridge cannot marshal a block to the
+  context queue without target code injection. This remains an unproven device
+  assumption (live writes succeeded; CoreData concurrency-debug has not been
+  validated). See "Current implementation" for the mitigation.
 
-## Recommended next steps (API write, only after user confirms)
+## Historical next steps (SUPERSEDED — do not execute)
 
-1. Bring lara foreground; **Run Exploit + Initialize System**; verify status
-   `dsready/vfsready/sbxready: true`; enable Dangerous Writes. For wireless use,
-   restart the debug server after `lan: true` (see Tailscale section) and use
-   `--host 100.64.0.4 --port 4712`.
-2. Avoid new `STDaemonPersistenceController`. Preferred read-only test:
-   - Inside ScreenTimeAgent, call
-     `[STPersistenceConfiguration localPersistentXPCStoreDescription]` (and
-     `managedObjectModel`), inspect its `type`, `URL`, `configuration`, `options`,
-     and build a **client** `NSPersistentContainer` / `NSPersistentStoreCoordinator`
-     (or reuse an existing controller/context if one can be obtained safely).
-   - Alternatively attach to `ScreenTimeSettingsAgent` via original-thread mode +
-     delayed notify wake and use its Settings client stack.
-   - Verify read-only fetch of `STBlueprintConfiguration` identifier
-     `digital_health_restrictions.18610590672.application.store` and read
-     `payloadPlist` (314 bytes; expected byte at offset `0xd3` = `0x08`).
-3. Prepare the new payload offline/host-side before touching device:
-   - Copy current payload bytes from DB backup (or read via API).
-   - Set byte `211` (`0xd3`) from `0x08` to `0x09`.
-   - Recompute `ServerHash` = SHA-1 hex of XML plist of the `Payload` dict
-     (unchanged hash currently `eef0f53a4a94616af5dedf8c7c84db3c6a61c255`; new
-     hash must be computed after the flip).
-   - Only modify `allowAppRemoval`; leave `forceITunesStorePasswordEntry`,
-     `allowAccountModification`, and every other restriction untouched.
-4. **Show the user the exact API call, old/new payload, and hashes before
-   writing.** After approval, perform the write through the API, save context,
-   verify read-back, and verify ScreenTime/ManagedSettings effect. Keep rollback
-   (original binary payload blob + hash).
-5. If CoreData API path remains blocked, the documented fallback is direct
-   SQLite/CoreData-store editing using the backed-up DB copy in
-   `/tmp/opencode/rmdb/` (and app-container `Documents/rmdump/`), but user
-   prefers the API route.
+The original handoff contained raw-byte/SQLite fallback instructions for the
+`allowAppRemoval` experiment, including editing byte `211` (`0xd3`) from `0x08`
+to `0x09` and recomputing `ServerHash`. **Those are historical notes only and
+are superseded by the API route above.** Do not patch store bytes or the SQLite
+file directly; use the in-app Screen Time editor / bridge (`screentime.h`),
+which performs backups, save-context transactions, read-back verification, and
+automatic rollback. Local host artifacts from the original investigation
+(extracted binaries, DB copies) are not part of the repository and should not be
+assumed to exist.
 
-## Useful artifacts
-
-- Restrictions & DB backup inventory: `docs/RMADMINSTORE_SCREENTIME.md`
-- Host DB copy: `/tmp/opencode/rmdb/RMAdminStore-Local.sqlite{,-wal,-shm}`
-- Extracted binaries on host:
-  - `/tmp/opencode/st/ScreenTimeAgent`
-  - `/tmp/opencode/st/ScreenTimeSettingsAgent`
-  - `/tmp/opencode/st/RemoteManagementAgent`
-  - `/tmp/opencode/st/ManagedSettingsSubscriber`
-  - `/tmp/opencode/st/RemoteManagement.momd` model files
-  - `/tmp/opencode/st/st_otool.txt` (private copy of otool -ov output)
-- lara binary for symbol offsets:
-  `/tmp/opencode/lara_bin_extract/Payload/lara.app/lara`
-- Token/credentials are intentionally omitted from this document.
-
-## Experimental in-app Screen Time restrictions editor (2026-12-28)
+## Current implementation — experimental in-app Screen Time editors
 
 The old Tweaks → Screen Time UI (daemon disable/enable via `screentime_disable` /
-`screentime_enable`) was replaced by an **experimental** restriction editor. The old C
-functions still exist for USB debug and autorun compatibility; they are no longer wired
-to the Screen Time tweak screen.
+`screentime_enable`) was replaced by an **experimental** editor in
+`lara/views/tweaks/ScreenTimeView.swift`; the old C functions still exist for
+USB debug / autorun compatibility.
 
-The editor (`lara/views/tweaks/ScreenTimeView.swift`) lists every live
-`BlueprintConfiguration` row from `ScreenTimeAgent` and lets the user edit the row's
-`Payload` as XML plist text. It can change any payload key/type, warns clearly that the
-feature is experimental with no validation and immediate application, saves via
-`screentime_restrictions_save` in `lara/kexploit/screentime.m`, recomputes `ServerHash`
-as SHA-1 hex of the sorted-key XML plist of `Payload`, preserves the root
-`Identifier`/`Type` fields, and verifies the refetched bytes (and that other rows are
-unchanged). Before saving, the old binary payload is copied to
-`Documents/ScreenTimeBackups/`.
+### Bridge architecture and serialization
 
-The editor also exposes **Eye Relief / Screen Distance** (`isEyeReliefEnabled`) on the
-concrete OrganizationSettings CoreData entities (`LocalOrganizationSettings`,
-`FamilyOrganizationSettings`, `CloudOrganizationSettings`). That setting is not a
-`BlueprintConfiguration` row. Toggling it sets the row's `isEyeReliefEnabled`, saves the
-daemon view context, verifies the refetched value, and calls
-`STConcreteEyeReliefStateWriter writeEyeReliefState:` so ScreenTimeAgent writes/clears
-ManagedSettings `eyeRelief.forceScreenDistanceOn` (through `MOLocalSettingsStore` named
-`EyeRelief`). Note `CoreOrganizationSettings` is the parent entity, so querying it alone
-duplicates Local/Family rows; the bridge queries the concrete subentities.
+Implemented in `lara/kexploit/screentime.{h,m}` and `ScreenTimeView.swift`:
 
-Bridge functions exposed through `lara/kexploit/screentime.h`:
+- Swift routes **every** Screen Time bridge/RemoteCall call (parent reload, Eye
+  Relief toggle, Always Allowed save, Downtime get/save, restriction editor
+  save/reload) through one shared serial `DispatchQueue`
+  (`com.roooot.lara.screentime.bridge`). UI mutations still happen on the main
+  queue; per-view operation tokens guard against stale async completions
+  overwriting newer state. Child editors are disabled while a global reload or
+  any Screen Time mutation is in flight, and parent reload preserves the last
+  good data on per-section failure instead of clearing lists. Attach/session
+  failures short-circuit the remaining section calls.
+- The Objective-C public bridge entry points also take a process-wide recursive
+  lock, so concurrent callers (UI or other code) are serialized around
+  `stx_attach_agent`, controller creation/cache, and session lifetime.
+- `sbProc` is validated (`isBroken`/`isTargetAlive`) before each wake/call; a
+  broken/not-alive session or broken background lifecycle fails with a clear
+  error instead of proceeding. `stx_attach_agent` checks liveness before/after
+  wakes and retries.
+- Target symbol calls resolve through `rc_target_address_for_symbol(proc, sym)`
+  (shared-cache slide adjusted) instead of raw host `dlsym` addresses. This
+  preserves the delta-0 ScreenTimeAgent behavior and handles nonzero slides.
+- Controller acquisition resolves `STDaemonPersistenceController` /
+  `DaemonFactory`, creates a daemon via `makeDaemon` + `start` (cached per
+  ScreenTimeAgent pid; cache is cleared when a session breaks), then polls the
+  `$__lazy_storage_$_persistenceController` ivar with a bounded timeout instead
+  of a single fixed sleep. The raw-memory isa scan path was removed.
+- Object-returning ObjC methods are invoked through target-side
+  `NSMethodSignature`/`NSInvocation`; void invocations also check session
+  health after `invoke`; target errors are decoded and propagated. Input
+  property reads abort on failure instead of producing false-empty lists.
+  Target-side `NSData`/`NSString` allocations are balanced/released on success
+  and failure.
+- Read properties invoke selectors via `NSInvocation` without a strict
+  `respondsToSelector` pre-check, so dynamic CoreData accessors are handled and
+  missing selectors return a clean error rather than a KVC exception.
 
-- `screentime_restrictions_list(RemoteCall *sbProc, NSError **err)`
-- `screentime_restrictions_save(RemoteCall *sbProc, NSString *identifier, NSString *payloadXML, NSError **err)`
-- `screentime_eye_relief_list(RemoteCall *sbProc, NSError **err)`
-- `screentime_eye_relief_set(RemoteCall *sbProc, NSString *entity, NSString *uniqueIdentifier, bool enabled, NSError **err)`
+### Backups and rollback guarantees
 
-The bridge attaches a short-lived `RemoteCall` session to `ScreenTimeAgent` (waking it if
-needed and pulsing `com.apple.ScreenTimeSettingsAgent.StartAppMonitorNotification` during
-init), caches the controller for the same ScreenTimeAgent pid, and otherwise creates one
-via `DaemonFactory makeDaemon`/`start` (the previous writable-memory isa scan was removed
-because false candidate hits were unsafe and broke the RC session; repeated direct
-`makeDaemon`/`start` calls were verified on-device), invokes all object-returning methods
-through target-side `NSMethodSignature`/`NSInvocation`, and destroys the RC session on
-return. This code intentionally does not depend on `USBDebugServer.swift` or any USB debug
-files.
+- Backups live in `Documents/ScreenTimeBackups/`.
+  - Restrictions / Always Allowed: raw old payloadPlist (`.bin`).
+  - Downtime: XML plist with old enabled state, all 7 schedule day fields, old
+    policy mode/payload/identifier (`downtime-*.plist`).
+  - Eye Relief: XML plist with entity, row identity, and old
+    `isEyeReliefEnabled` value (`eyerelief-*.plist`).
+- Filenames use a SHA-1 prefix of the identifier instead of raw
+  identifiers/DSIDs; logs avoid printing identifiers/DSIDs. Files and directory
+  get `NSFileProtectionCompleteUntilFirstUserAuthentication`. Only the newest
+  30 backup files are retained; older files are pruned.
+- A backup write failure **aborts the mutation before any CoreData change**.
+- On failures after the initial mutation (save error, invocation failure,
+  post-save verification mismatch, Eye Relief writer failure), the bridge rolls
+  back/restores the affected row(s) in memory and re-saves/verifies where
+  possible (for restrictions/Always Allowed: restore old payload; for Downtime:
+  restore old enabled/schedule/policy; for Eye Relief: restore old DB flag).
+  Error messages state whether automatic rollback succeeded; if rollback itself
+  fails, the message explicitly warns that device state may still contain the
+  new value. CoreData `rollback` is called on pre-save failures.
+- Limits of the guarantee: if the RemoteCall session itself is broken/dead,
+  rollback cannot run (reported clearly); backups are durable manual snapshots
+  for inspection/recovery, **there is no in-app restore-from-backup UI/API**.
+  The old advisory wording that "failure paths roll back" is only true within
+  these stated limits.
 
-## Always Allowed apps + Downtime editors (2026-12-28, updated offline implementation)
+### Restrictions editor (`ScreenTimeRestrictionEditorView`)
 
-Added to `lara/views/tweaks/ScreenTimeView.swift` and `lara/kexploit/screentime.{h,m}`:
+Lists live `BlueprintConfiguration` rows, edits `Payload` as XML plist text,
+recomputes `ServerHash` as SHA-1 of sorted-key canonical XML, preserves root
+`Identifier`/`Type`, saves via `saveContext:error:`, and verifies refetched bytes
+plus other rows unchanged. Enhancements:
 
-- **Always Allowed Apps**: lists `BlueprintConfiguration` rows for
-  `com.apple.configuration.policy.application` (`always_allow_app_configuration_*`)
-  and edits the `Payload.Apps` array. `ExemptApps`, `Mode`, and any other payload
-  keys are preserved; bundle IDs are validated in both Swift and the bridge;
-  `ServerHash` is recomputed as SHA-1 of the sorted-key XML plist of `Payload`;
-  the payload is encoded as a binary plist; the existing `BlueprintConfiguration`
-  save path backs up the old payload to `Documents/ScreenTimeBackups`, saves via
-  `saveContext:error:`, refreshes the view context, and verifies the target bytes
-  plus every other row unchanged. The row identifier can be omitted to discover
-  the first matching row dynamically.
-- **Downtime**: reads the `Blueprint` rows dynamically and selects the
-  `bedtime_activation_*` blueprint of type `downtime` (never hardcodes a DSID).
-  It reads `Blueprint.enabled` and the `Blueprint.schedule` (`STBlueprintSchedule`)
-  `day0Start`/`day0End` ... `day6Start`/`day6End` date fields, exposing each day's
-  active flag and floating hour/minute. Live probing confirmed day 0..6 maps
-  Sunday..Saturday (`day0` = Sunday).
-  It also reads the `bedtime_configuration_*` policy category row: `Payload.Mode`
-  as both `policyMode` and `behaviorMode`, boolean `askForMoreTime` (`true` for
-  `"Ask"`), and the `Categories`/`CategoriesVersion2` arrays. Supported editable
-  behavior modes are `"Ask"` and `"Block"` (both live validated; normalized
-  case-insensitively). Any other mode is returned/displayed as-is but is not
-  overwritten unless explicitly changed.
-- **Floating GMT schedule times (live validated)**: `dayNStart` / `dayNEnd` are
-  NSDate values representing floating GMT year-1 dates (e.g.
-  `0001-01-01 23:00:00 +0000`), not local dates and not `NSDateComponents`.
-  The verified base epoch is **`-62135769600.0`** for `0001-01-01 00:00:00 UTC`
-  (`dateWithTimeIntervalSince1970:-62135769600 + 23*3600` gives the expected
-  `0001-01-01 23:00:00 +0000`; an existing `day0Start` read at
-  `-62135686800`). `stx_epoch_to_hm` and writes use a fixed GMT/Gregorian
-  calendar/epoch, ignoring the device timezone.
-  **Do not call `STBlueprintSchedule setStartTime:endTime:forDay:`**: on-device it
-  caused a RemoteCall return fault/session break when passed NSDate objects.
-  Updates use the dynamic CoreData setters `setDayNStart:`/`setDayNEnd:` (with
-  KVC `setValue:forKey:` fallback) and NSDate values built from the corrected
-  epoch. Live test changed day0 Sunday 23:00–05:00 to 23:15–05:15 while day1
-  stayed 23:00–05:00, observed `downtimeScheduleText` become
-  `Sun 23:15 to 05:15, Mon–Sat 23:00 to 05:00`, saved via
-  `saveContext:error:`, then restored exact original values. Inactive days clear
-  `dayNStart`/`dayNEnd` via the same setters.
-- **Saving**: the editor sends all 7 per-day entries (active + start/end) plus
-  optional policy mode. The bridge strictly validates day indices/times/duplicates,
-  updates each day independently, updates `Blueprint.enabled`, and if requested
-  changes only `Payload.Mode` on the `bedtime_configuration_*` row (preserving
-  `Categories`, `CategoriesVersion2`, `ExemptApps`, and all other keys, recomputing
-  `ServerHash` as sorted-key XML SHA-1 and writing a binary plist). Live validation
-  changed `bedtime_configuration_family_18610590672` Mode from `"Ask"` (421-byte
-  payload, hash `7e7b90dc4640d249f3769254d3fc419e4caf4626`) to `"Block"` (423-byte
-  payload, hash `ce63fad7e76164f790e9cf0505a43374d428497c`), read it back
-  correctly, and restored the exact original Ask payload/hash.
-  Before any write the bridge backs up the full old schedule state plus the old
-  policy payload/mode to `Documents/ScreenTimeBackups/downtime-*.plist`. It stages
-  all changes in one `saveContext:error:` transaction, pre-verifies in memory, then
-  refreshes and refetches to verify `Blueprint.enabled`, every active day's exact
-  times, inactive days cleared, policy `Mode`/`ServerHash`/payload bytes, and all
-  other `BlueprintConfiguration` rows unchanged. Failure paths roll back the view
-  context.
-- **Controller acquisition**: removed the raw-memory isa scan path that could return
-  false candidates; controller discovery now always resolves
-  `STDaemonPersistenceController` / `DaemonFactory`, creates a daemon via
-  `makeDaemon` + `start` (cached per ScreenTimeAgent pid; repeated direct creates
-  verified on-device without crash), then reads
-  `ConcreteDependencyFactory.$__lazy_storage_$_persistenceController`.
+- Duplicate `BlueprintConfiguration` identifiers are rejected in save/verify
+  paths; target lookup requires exactly one matching row. Row identity in
+  SwiftUI uses the CoreData objectID token when available, falling back to an
+  index-composite so duplicate rows cannot collapse in `ForEach`.
+- Save is disabled when XML is unchanged; saving a changed payload requires a
+  confirmation dialog warning that edits apply immediately and may break Screen
+  Time. XML/payload size is capped at 4 MiB.
+- Canonical XML serializer rejects non-string dictionary keys, non-finite
+  numbers, unsupported plist classes, XML-invalid control characters, and
+  escapes CR as `&#13;`; bool/int/real/data/date/string/array/dict are emitted
+  in sorted-key Apple-style XML. This preserves the live-validated hashes for
+  simple string/array/bool payloads, but byte-for-byte parity with Apple's own
+  serializer for Data/Date/real/Unicode/control-character payloads is **not
+  device-validated**; unsupported/invalid values are rejected rather than
+  silently hashed wrong.
 
-Bridge functions declared in `screentime.h`:
+### Eye Relief / Screen Distance
 
-- `screentime_always_allowed_list(sbProc, &err)` -> array of dictionaries
-  (`identifier`, `type`, `dsid`, `apps`, `exemptApps`, `mode`, optional `error`).
+Lists concrete entities `LocalOrganizationSettings`,
+`FamilyOrganizationSettings`, `CloudOrganizationSettings` (skipping entities or
+rows missing the expected property with a diagnostic rather than failing the
+whole list). Each row returns a stable `rowToken` (CoreData
+`objectID.URIRepresentation`) plus display `uniqueIdentifier`. Toggling targets
+the exact row by `rowToken`; duplicate identity matches are rejected instead of
+editing the first row.
+
+The toggle asks for confirmation (destructive action), writes the old value to
+a hashed/protected backup, resolves `STConcreteEyeReliefStateWriter` with
+retry/Swift-aware class lookup, validates its method signatures, and creates
+the writer **before** mutating CoreData. It then sets
+`isEyeReliefEnabled`, saves/verifies the CoreData value, and invokes
+`writeEyeReliefState:`. The writer's return value is checked when its method
+encoding is non-void; if invocation fails or returns failure, the DB value is
+rolled back to the old boolean and reported. If the writer method returns void,
+its ManagedSettings update is asynchronous and cannot be read back by this
+bridge; a bounded settle wait is kept for that case and the system effect is
+**best-effort**. `initWithMigrationProvider:nil` and the exact async timing /
+ManagedSettings `eyeRelief.forceScreenDistanceOn` effect are still unproven on
+device. UI success is not shown for Eye Relief beyond the checked DB update;
+errors include rollback status.
+
+### Always Allowed Apps
+
+Lists rows matching `always_allow_app_configuration_*` /
+`com.apple.configuration.policy.application`, edits `Payload.Apps` while
+preserving `ExemptApps`, `Mode`, and all other keys, validates bundle IDs in
+Swift and ObjC (ASCII alnum/hyphen components, dot required, ≤63 per component,
+≤255 total, case-insensitive duplicate rejection), and recomputes `ServerHash`.
+Save changes:
+
+- Requires exactly one candidate row and validates both the
+  `always_allow_app_configuration_*` identifier prefix and
+  `com.apple.configuration.policy.application` type; refuses to rewrite an
+  arbitrary BlueprintConfiguration row.
+- Rejects duplicate identifiers, duplicate app IDs, malformed existing
+  `ExemptApps`/`Apps`/`Mode` values, and >1024 apps; the encoded payload size is
+  capped at 4 MiB.
+- Uses the shared backup + transaction + verification + automatic rollback
+  path. The success message now says the row was saved/read back and Screen Time
+  may apply asynchronously (it does not claim system enforcement already took
+  effect).
+
+### Downtime
+
+Reads `bedtime_activation_*` Blueprint rows of type `downtime`; selection is
+deterministic and rejects ambiguity if multiple candidates match. Policy row
+selection prefers the exact `bedtime_configuration_family_<dsid>` match,
+ignores fallback rows carrying a different extracted DSID, and rejects ambiguity
+instead of picking the first row.
+Saving validates target type/prefix and rejects duplicate Blueprint/
+BlueprintConfiguration identifiers.
+
+Schedule semantics (live-validated on reference device):
+
+- `day0Start`/`day0End` ... `day6Start`/`day6End` are NSDate values in floating
+  GMT year-1 coordinates; verified base epoch is **`-62135769600.0`**
+  (`0001-01-01 00:00:00 UTC`). Day 0..6 maps Sunday..Saturday.
+- Updates use direct dynamic setters `setDayNStart:`/`setDayNEnd:` with KVC
+  `setValue:forKey:` fallback; never call
+  `STBlueprintSchedule setStartTime:endTime:forDay:` (caused a RemoteCall
+  return fault/session break on device).
+- The Swift DatePickers now use a fixed Gregorian GMT calendar/timezone so
+  wall-clock components do not shift across local DST changes.
+- Validation rejects equal start/end per active day, hours outside 0–23, minutes
+  outside 0–59, duplicate/extra days, boolean/fractional numeric fields, and
+  invalid day indices. Inactive days clear fields via the same setters (passing
+  nil for the date attribute). The exact on-device semantic of nil/cleared day
+  fields versus a sentinel and whether the KVC nil fallback is always safe are
+  still unproven.
+- Policy mode is normalized case-insensitively to canonical `"Ask"`/`"Block"` in
+  both Swift and ObjC (matching lowercase stored values). Only `Payload.Mode` is
+  changed; `Categories`, `CategoriesVersion2`, `ExemptApps`, and all other keys
+  are preserved and `ServerHash` is recomputed. Malformed category arrays are
+  reported as `policyWarning` rather than silently hidden.
+- Swift sends `policyMode` only when the user actually changed it. Downtime
+  verification checks policy mode/hash **only when the policy row was written**;
+  schedule-only/enabled-only saves compare the untouched policy payload bytes
+  and do not fail on an unrelated stored hash formatting difference.
+- Backup abort, staging/pre-save read-back, single `saveContext:error:`, refresh
+  + refetch verification of enabled/days/policy/other rows, and automatic
+  restore from the in-memory old state on post-save verification failure are
+  implemented. As with restrictions, if the session dies before restore, the
+  error states that rollback failed.
+
+### Bridge functions in `lara/kexploit/screentime.h`
+
+- `screentime_restrictions_list(sbProc, &err)` -> rows with `identifier`,
+  `type`, `payloadXML`, `payloadSize`, optional `error`, `rowToken`.
+- `screentime_restrictions_save(sbProc, identifier, payloadXML, &err)`.
+- `screentime_eye_relief_list(sbProc, &err)` -> rows with `entity`,
+  `uniqueIdentifier`, `rowToken`, `isEyeReliefEnabled`.
+- `screentime_eye_relief_set(sbProc, entity, rowToken, uniqueIdentifier,
+  enabled, &err)`.
+- `screentime_always_allowed_list(sbProc, &err)`.
 - `screentime_always_allowed_save(sbProc, identifierOrNil, apps, &err)`.
-- `screentime_downtime_get(sbProc, &err)` -> dictionary with `identifier`, `type`,
-  `dsid`, `enabled`, `schedulePresent`, `calendarIdentifier`, `days[7]`,
-  `activeDays`, representative `startHour/startMinute/endHour/endMinute`,
-  `hasScheduleTimes`, `mixedSchedule`, `policyIdentifier`, `policyMode`,
+- `screentime_downtime_get(sbProc, &err)` -> dictionary with `identifier`,
+  `type`, `dsid`, `enabled`, `schedulePresent`, `calendarIdentifier`, `days[7]`,
+  `activeDays`, representative times, `policyIdentifier`, `policyMode`,
   `behaviorMode`, `askForMoreTime`, `policyAvailable`, `policyError`,
-  `policyCategories`, `policyCategoriesVersion2`, `policyServerHash`.
-- `screentime_downtime_save(sbProc, identifierOrNil, enabled, updateSchedule, days, policyMode, &err)`
-  where `days` is `NSArray<NSDictionary<NSString *, NSNumber *> *> *` containing
-  entries with `day` (0..6), optional `active` (default YES), and for active days
-  `startHour`/`startMinute`/`endHour`/`endMinute` (unknown days are cleared).
-  `policyMode` is `nil`/empty to preserve the current policy mode, or `"Ask"`/`"Block"`
-  to update it.
+  `policyWarning`, `policyCategories`, `policyCategoriesVersion2`,
+  `policyServerHash`.
+- `screentime_downtime_save(sbProc, identifierOrNil, enabled, updateSchedule,
+  days, policyMode, &err)`.
 
-**Live-validation status**: the corrected epoch (`-62135769600`), Sunday=day0
-mapping, direct dynamic `setDayNStart:`/`setDayNEnd:` writes with read-back, Mode
-`"Ask"`/`"Block"` payload/hash behavior, and repeated direct `DaemonFactory
-makeDaemon`+`start` were all verified on-device (ScreenTimeAgent pid 600, iPhone
-iOS 27.0.1) and the test changes were restored to their exact original values.
-The tweak UI itself still needs a normal build/device run after this offline code
-update.
+## Live-validation status matrix
+
+| Area | Status |
+|---|---|
+| Year-1 GMT base epoch `-62135769600`, Sunday=day0 mapping, direct `setDayNStart:`/`setDayNEnd:` writes with read-back | Live-validated on reference device, original values restored |
+| Mode `"Ask"`/`"Block"` payload edit preserving Categories/ExemptApps and `ServerHash` recompute | Live-validated; original payload/hash restored |
+| Repeated direct `DaemonFactory makeDaemon` + `start` | Live-validated |
+| Always Allowed bundle ID update (`com.roooot.lara.FTTWJ8T8FY`) | Live-validated per task context; enforcement unverified beyond stored payload |
+| `allowAppRemoval` → true via API route | Completed on device (see above) |
+| Current hardened bridge/UI (serial queue, rowToken, rollback, backups, confirmation dialogs, validation) | Implemented offline; **not yet built/run on device** |
+| CoreData `viewContext` main-queue confinement under RemoteCall thread | Unproven; mitigated by serialization/rollback/refresh only |
+| Inactive-day clearing semantics / KVC nil behavior | Unproven on device |
+| Eye Relief `STConcreteEyeReliefStateWriter` init with nil migration provider, return type, async timing, actual ManagedSettings effect | Unproven; writer return checked if observable, DB rollback implemented |
+| ServerHash parity for Data/Date/real/Unicode/CR/control payloads | Unproven; invalid/unsupported values rejected, simple types preserved |
+| Immediate Screen Time/Settings/ManagedSettings enforcement after CoreData save | Unproven; UI wording now says saved/read back with possible async application |
+| Backup restore from file / backup file protection / 30-file pruning | Implemented in code, not device-tested |
+| UI localization/accessibility | Accessibility labels added for some controls; new UI strings remain largely literal English and locale files were not updated (out of scope for this change) |
