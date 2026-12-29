@@ -120,23 +120,37 @@ final class LaraDaemon: ObservableObject {
 
     func stop() {
         var needBackgroundTeardown = false
+        var teardownTask = UIBackgroundTaskIdentifier.invalid
         syncMain {
             let wasEnabled = enabled || KeepAliveManager.shared.isHeld(by: Self.keepAliveOwner)
             UserDefaults.standard.set(false, forKey: Self.enabledKey)
             enabled = false
+            let background = UIApplication.shared.applicationState != .active
+            if wasEnabled && background {
+                teardownTask = UIApplication.shared.beginBackgroundTask(
+                    withName: "lara-daemon-stop-teardown",
+                    expirationHandler: {
+                        if teardownTask != .invalid {
+                            UIApplication.shared.endBackgroundTask(teardownTask)
+                            teardownTask = .invalid
+                        }
+                    })
+            }
             KeepAliveManager.shared.release(owner: Self.keepAliveOwner)
             USBDebugServer.shared.stop(owner: Self.serverOwner)
-            UIAutomationSessionManager.shared.endAll(reason: "daemon stopped")
+            if wasEnabled {
+                UIAutomationSessionManager.shared.endAll(reason: "daemon stopped")
+            }
             running = false
             startedAt = nil
             lastError = nil
             failClosedTeardownInFlight = false
-            needBackgroundTeardown = wasEnabled && UIApplication.shared.applicationState != .active
+            needBackgroundTeardown = wasEnabled && background
             print("[daemon] stopped backgroundTeardown=\(needBackgroundTeardown)")
             fflush(stdout)
         }
         if needBackgroundTeardown {
-            runBackgroundTeardown()
+            runBackgroundTeardown(existingTask: teardownTask)
         }
     }
 
@@ -165,17 +179,20 @@ final class LaraDaemon: ObservableObject {
         }
     }
 
-    private func runBackgroundTeardown(completion: (() -> Void)? = nil) {
+    private func runBackgroundTeardown(existingTask: UIBackgroundTaskIdentifier = .invalid,
+                                       completion: (() -> Void)? = nil) {
         let work = {
-            var bgTask = UIBackgroundTaskIdentifier.invalid
-            bgTask = UIApplication.shared.beginBackgroundTask(
-                withName: "lara-daemon-stop-teardown",
-                expirationHandler: {
-                    if bgTask != .invalid {
-                        UIApplication.shared.endBackgroundTask(bgTask)
-                        bgTask = .invalid
-                    }
-                })
+            var bgTask = existingTask
+            if bgTask == .invalid {
+                bgTask = UIApplication.shared.beginBackgroundTask(
+                    withName: "lara-daemon-stop-teardown",
+                    expirationHandler: {
+                        if bgTask != .invalid {
+                            UIApplication.shared.endBackgroundTask(bgTask)
+                            bgTask = .invalid
+                        }
+                    })
+            }
             USBDebugServer.shared.destroyDaemonSessionsNow()
             globallogger.stopcapture()
             laramgr.shared.suspendForBackground {
@@ -244,7 +261,7 @@ final class LaraDaemon: ObservableObject {
         }
         if lastError != error { lastError = error }
 
-        if !keepAlive.running, UIApplication.shared.applicationState != .active {
+        if !keepAlive.running, UIApplication.shared.applicationState == .background {
             keepAliveFailedInBackground()
         }
     }

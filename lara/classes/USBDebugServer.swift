@@ -2145,19 +2145,19 @@ extension USBDebugServer {
         let raw = params["sessionId"] ?? params["session"]
         guard let raw, !(raw is NSNull) else {
             if required {
-                return .failure((RPCErrorCode.invalidSession, "UI session required; call ui.session.begin and pass sessionId"))
+                return .failure(RPCErrorCode.invalidSession, "UI session required; call ui.session.begin and pass sessionId")
             }
             return .success(nil)
         }
         guard let value = raw as? String else {
-            return .failure((RPCErrorCode.invalidParams, "sessionId must be a non-empty string"))
+            return .failure(RPCErrorCode.invalidParams, "sessionId must be a non-empty string")
         }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             if required {
-                return .failure((RPCErrorCode.invalidSession, "UI session required; call ui.session.begin and pass sessionId"))
+                return .failure(RPCErrorCode.invalidSession, "UI session required; call ui.session.begin and pass sessionId")
             }
-            return .failure((RPCErrorCode.invalidParams, "sessionId must be a non-empty string"))
+            return .failure(RPCErrorCode.invalidParams, "sessionId must be a non-empty string")
         }
         return .success(trimmed)
     }
@@ -2259,10 +2259,12 @@ extension USBDebugServer {
             }
         }
         guard let jsonrpc = obj["jsonrpc"] as? String, jsonrpc == "2.0" else {
+            if !idPresent { return nil }
             return rpcErrorObject(id: responseId, code: RPCErrorCode.invalidRequest,
                                   message: "Invalid Request: jsonrpc must be \"2.0\"")
         }
         guard let method = obj["method"] as? String, !method.isEmpty else {
+            if !idPresent { return nil }
             return rpcErrorObject(id: responseId, code: RPCErrorCode.invalidRequest,
                                   message: "Invalid Request: missing method")
         }

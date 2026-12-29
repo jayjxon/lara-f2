@@ -432,15 +432,17 @@ BOOL lara_automation_is_app_control_available(void) {
 NSString *lara_automation_status_json(void) {
     @autoreleasepool {
         lara_automation_init_once();
+        BOOL checked = NO, entitled = NO;
+        lara_automation_entitlement_state(&checked, &entitled);
         BOOL touchLoaded = NO, keyboardLoaded = NO, clientCreated = NO;
         @synchronized(gStateLock) {
             lara_automation_load_symbols_locked();
             touchLoaded = gTouchSymbolsLoaded;
             keyboardLoaded = gKeyboardSymbolsLoaded;
-            clientCreated = lara_automation_ensure_client_locked();
+            if (checked && entitled) {
+                clientCreated = lara_automation_ensure_client_locked();
+            }
         }
-        BOOL checked = NO, entitled = NO;
-        lara_automation_entitlement_state(&checked, &entitled);
         BOOL authorized = (checked && entitled);
         BOOL available = authorized && clientCreated && touchLoaded;
         BOOL keyboardAvailable = authorized && clientCreated && keyboardLoaded;
@@ -638,6 +640,7 @@ static BOOL lara_automation_send_paste_text(NSString *text) {
 
 BOOL lara_automation_type_text(const char * _Nullable text) {
     if (!text) { return NO; }
+    lara_automation_init_once();
     @autoreleasepool {
         NSString *string = [NSString stringWithUTF8String:text];
         if (!string) { return NO; }
@@ -654,6 +657,7 @@ BOOL lara_automation_type_text(const char * _Nullable text) {
 
 BOOL lara_automation_set_clipboard(const char * _Nullable text) {
     if (!text) { return NO; }
+    lara_automation_init_once();
     @autoreleasepool {
         NSString *string = [NSString stringWithUTF8String:text];
         if (!string) { return NO; }
@@ -669,6 +673,7 @@ BOOL lara_automation_set_clipboard(const char * _Nullable text) {
 }
 
 NSString * _Nullable lara_automation_get_clipboard(void) {
+    lara_automation_init_once();
     @autoreleasepool {
         if ([NSThread isMainThread]) {
             return lara_automation_get_pasteboard_main();

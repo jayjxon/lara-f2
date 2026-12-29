@@ -121,6 +121,9 @@ final class UIAutomationSessionManager: ObservableObject {
         }
         let now = Date()
         return stateQueue.sync {
+            guard LaraDaemon.isUIAutomationEnabled else {
+                return .failure(.invalidSession)
+            }
             let session = Session(
                 id: sessionId,
                 ttlSeconds: ttlSeconds,
@@ -151,6 +154,7 @@ final class UIAutomationSessionManager: ObservableObject {
     func end(sessionId: String? = nil) -> Result<Bool, SessionError> {
         stateQueue.sync {
             let defaults = UserDefaults.standard
+            expireIfNeededLocked(reason: "expired")
             if let session = activeSession {
                 if let sessionId, session.id != sessionId {
                     return .failure(.invalidSession)
@@ -227,6 +231,7 @@ final class UIAutomationSessionManager: ObservableObject {
 
     func retryPendingIfNeeded() {
         stateQueue.sync {
+            expireIfNeededLocked(reason: "expired")
             let saved = UserDefaults.standard.bool(forKey: Self.savedKey)
             if activeSession != nil {
                 if !prefsApplied || prefsError != nil || !saved {
@@ -450,12 +455,12 @@ final class UIAutomationSessionManager: ObservableObject {
             if hadIdle {
                 changes[Self.idleSleepKey] = originalIdle
             } else {
-                changes[Self.idleSleepKey] = nil
+                changes.updateValue(nil, forKey: Self.idleSleepKey)
             }
             if hadAutoDim {
                 changes[Self.autoDimKey] = originalAutoDim
             } else {
-                changes[Self.autoDimKey] = nil
+                changes.updateValue(nil, forKey: Self.autoDimKey)
             }
             let result = PreferenceStore.shared.write(
                 changes: changes,
