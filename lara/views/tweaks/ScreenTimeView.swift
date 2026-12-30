@@ -67,6 +67,12 @@ struct ScreenTimeDowntimeInfo {
     var policyWarning: String
     var policyCategories: [String]
     var policyCategoriesVersion2: [String]
+    var overridePresent: Bool
+    var overrideType: Int
+    var overrideState: Int
+    var tempOverrideActive: Bool
+    var tempOverrideEndDateEpoch: Double
+    var tempOverrideRemainingSeconds: Double
 }
 
 struct ScreenTimeAppOverrideItem: Identifiable {
@@ -445,7 +451,13 @@ private func parseDowntimeInfo(_ dict: [String: Any]) -> ScreenTimeDowntimeInfo?
         policyError: screenTimeString(dict["policyError"]),
         policyWarning: screenTimeString(dict["policyWarning"]),
         policyCategories: screenTimeStringArray(dict["policyCategories"]),
-        policyCategoriesVersion2: screenTimeStringArray(dict["policyCategoriesVersion2"])
+        policyCategoriesVersion2: screenTimeStringArray(dict["policyCategoriesVersion2"]),
+        overridePresent: screenTimeBool(dict["overridePresent"]),
+        overrideType: screenTimeInt(dict["overrideType"]),
+        overrideState: screenTimeInt(dict["overrideState"]),
+        tempOverrideActive: screenTimeBool(dict["tempOverrideActive"]),
+        tempOverrideEndDateEpoch: (dict["overrideEndDateEpoch"] as? NSNumber)?.doubleValue ?? 0,
+        tempOverrideRemainingSeconds: (dict["tempOverrideRemainingSeconds"] as? NSNumber)?.doubleValue ?? 0
     )
 }
 
@@ -465,6 +477,27 @@ private func parseOverrideItem(_ dict: [String: Any]) -> ScreenTimeAppOverrideIt
                                      apps: screenTimeStringArray(dict["apps"]),
                                      hasExpiration: screenTimeBool(dict["hasExpiration"]),
                                      expirationEpoch: expiration)
+}
+
+private func screenTimeClockText(_ epoch: Double) -> String {
+    guard epoch > 0 else { return L("unknown time") }
+    let formatter = DateFormatter()
+    formatter.dateStyle = .none
+    formatter.timeStyle = .short
+    return formatter.string(from: Date(timeIntervalSince1970: epoch))
+}
+
+private func screenTimeRemainingText(_ seconds: Double) -> String {
+    let remaining = max(0, seconds)
+    if remaining >= 3600 {
+        let hours = Int(remaining) / 3600
+        let minutes = (Int(remaining) % 3600) / 60
+        return LF("%dh %dm left", hours, minutes)
+    }
+    if remaining >= 60 {
+        return LF("%d min left", Int((remaining / 60).rounded(.up)))
+    }
+    return LF("%d sec left", Int(remaining.rounded(.up)))
 }
 
 private func screenTimeOverrideExpiryText(_ item: ScreenTimeAppOverrideItem) -> String {
@@ -495,6 +528,12 @@ struct ScreenTimeView: View {
     @State private var alwaysAllowedErrorMessage: String?
     @State private var downtimeInfo: ScreenTimeDowntimeInfo?
     @State private var downtimeErrorMessage: String?
+    @State private var downtimeTempMinutes = 15
+    @State private var downtimeTempBusy = false
+    @State private var downtimeTempMessage: String?
+    @State private var downtimeTempError: String?
+    @State private var downtimeTempToken = 0
+    @State private var showDowntimeTempConfirm = false
     @State private var overrideItems: [ScreenTimeAppOverrideItem] = []
     @State private var overrideErrorMessage: String?
     @State private var loadToken = 0
@@ -508,7 +547,7 @@ struct ScreenTimeView: View {
     }
 
     private var isGloballyBusy: Bool {
-        isLoading || eyeBusyKey != nil
+        isLoading || eyeBusyKey != nil || downtimeTempBusy
     }
 
     private var alwaysAllowedBundleIDSet: Set<String> {
@@ -711,6 +750,61 @@ struct ScreenTimeView: View {
                             Label(L("Edit Downtime Settings"), systemImage: "slider.horizontal.3")
                         }
                         .disabled(isGloballyBusy)
+
+                        Divider()
+                        if let msg = downtimeTempMessage {
+                            Text(msg)
+                                .font(.footnote)
+                                .foregroundColor(.green)
+                        }
+                        if let err = downtimeTempError {
+                            Text(err)
+                                .font(.footnote)
+                                .foregroundColor(.red)
+                        }
+                        if info.tempOverrideActive {
+                            Text(LF("Temporary override active: Downtime is disabled until %@ (%@). The schedule resumes automatically.",
+                                    screenTimeClockText(info.tempOverrideEndDateEpoch),
+                                    screenTimeRemainingText(info.tempOverrideRemainingSeconds)))
+                                .font(.footnote)
+                                .foregroundColor(.orange)
+                            Button {
+                                restoreDowntimeScheduleNow()
+                            } label: {
+                                if downtimeTempBusy {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                        Text(L("Restoring Downtime Schedule…"))
+                                    }
+                                } else {
+                                    Label(L("Restore Downtime Schedule Now"), systemImage: "arrow.uturn.backward")
+                                }
+                            }
+                            .disabled(downtimeTempBusy || isLoading)
+                        } else {
+                            Stepper(value: $downtimeTempMinutes, in: 15...240, step: 15) {
+                                Text(LF("Temporary disable duration: %d minutes", downtimeTempMinutes))
+                                    .font(.subheadline)
+                            }
+                            .disabled(downtimeTempBusy || isLoading)
+                            Button {
+                                showDowntimeTempConfirm = true
+                            } label: {
+                                if downtimeTempBusy {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                        Text(L("Temporarily Disabling Downtime…"))
+                                    }
+                                } else {
+                                    Label(LF("Temporarily Disable Downtime for %d Minutes", downtimeTempMinutes),
+                                          systemImage: "moon.zzz")
+                                }
+                            }
+                            .disabled(downtimeTempBusy || isLoading)
+                            Text(L("Uses ScreenTimeAgent's fixed-duration DowntimeOverride so blocking stops temporarily without editing the schedule. Choose 15-minute increments up to 240 minutes; the schedule resumes automatically when the override expires."))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
                     } else if !isLoading && downtimeErrorMessage == nil {
                         Text(L("No downtime blueprint returned."))
                             .font(.footnote)
@@ -835,6 +929,97 @@ struct ScreenTimeView: View {
                 load()
             }
         }
+        .confirmationDialog(L("Temporarily disable Downtime?"),
+                            isPresented: $showDowntimeTempConfirm,
+                            titleVisibility: .visible) {
+            Button(LF("Disable Downtime for %d Minutes", downtimeTempMinutes)) {
+                applyDowntimeTemporaryDisable()
+            }
+            Button(L("Cancel"), role: .cancel) {}
+        } message: {
+            Text(L("This creates a temporary fixed-duration ScreenTimeAgent DowntimeOverride. The underlying Downtime schedule is not changed and blocking resumes automatically."))
+        }
+    }
+
+    private func applyDowntimeTemporaryDisable() {
+        guard !downtimeTempBusy else { return }
+        downtimeTempError = nil
+        downtimeTempMessage = nil
+        guard let proc = ScreenTimeBridge.usableProc(mgr) else {
+            downtimeTempError = L("Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first.")
+            return
+        }
+        let minutes = downtimeTempMinutes
+        let generation = mgr.lifecycleGeneration
+        let mgrSnapshot = mgr
+        downtimeTempBusy = true
+        downtimeTempToken += 1
+        let token = downtimeTempToken
+        ScreenTimeBridge.queue.async {
+            if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                let aborted = ScreenTimeBridge.abortedError()
+                DispatchQueue.main.async {
+                    guard token == self.downtimeTempToken else { return }
+                    self.downtimeTempBusy = false
+                    self.downtimeTempError = aborted.localizedDescription
+                }
+                return
+            }
+            var err: NSError?
+            let raw = screentime_downtime_temporary_disable(proc, minutes, &err)
+            let mapped = (raw as? [String: Any]).flatMap(parseDowntimeInfo)
+            DispatchQueue.main.async {
+                guard token == self.downtimeTempToken else { return }
+                self.downtimeTempBusy = false
+                if let raw = raw, mapped != nil {
+                    self.downtimeInfo = mapped
+                    self.downtimeTempMessage = LF("Downtime temporarily disabled for %d minutes (%@).", minutes, raw["tempOverrideEndDateEpoch"] == nil ? L("until restored") : screenTimeClockText(self.downtimeInfo?.tempOverrideEndDateEpoch ?? 0))
+                } else {
+                    self.downtimeTempError = err?.localizedDescription ?? L("Failed to disable Downtime temporarily")
+                }
+            }
+        }
+    }
+
+    private func restoreDowntimeScheduleNow() {
+        guard !downtimeTempBusy else { return }
+        downtimeTempError = nil
+        downtimeTempMessage = nil
+        guard let proc = ScreenTimeBridge.usableProc(mgr) else {
+            downtimeTempError = L("Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first.")
+            return
+        }
+        let generation = mgr.lifecycleGeneration
+        let mgrSnapshot = mgr
+        downtimeTempBusy = true
+        downtimeTempToken += 1
+        let token = downtimeTempToken
+        ScreenTimeBridge.queue.async {
+            if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                let aborted = ScreenTimeBridge.abortedError()
+                DispatchQueue.main.async {
+                    guard token == self.downtimeTempToken else { return }
+                    self.downtimeTempBusy = false
+                    self.downtimeTempError = aborted.localizedDescription
+                }
+                return
+            }
+            var err: NSError?
+            let ok = screentime_downtime_temporary_restore(proc, &err)
+            var getErr: NSError?
+            let raw = ok ? screentime_downtime_get(proc, &getErr) : nil
+            let mapped = (raw as? [String: Any]).flatMap(parseDowntimeInfo)
+            DispatchQueue.main.async {
+                guard token == self.downtimeTempToken else { return }
+                self.downtimeTempBusy = false
+                if ok {
+                    if let mapped = mapped { self.downtimeInfo = mapped }
+                    self.downtimeTempMessage = L("Temporary Downtime override removed; the schedule is active again.")
+                } else {
+                    self.downtimeTempError = err?.localizedDescription ?? L("Failed to restore Downtime schedule")
+                }
+            }
+        }
     }
 
     private func load() {
@@ -851,6 +1036,7 @@ struct ScreenTimeView: View {
         eyeErrorMessage = nil
         alwaysAllowedErrorMessage = nil
         downtimeErrorMessage = nil
+        downtimeTempError = nil
         overrideErrorMessage = nil
         ScreenTimeBridge.queue.async {
             var err: NSError? = nil
