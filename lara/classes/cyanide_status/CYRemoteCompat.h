@@ -96,6 +96,9 @@ uint64_t do_remote_call_stable_addr(int timeout, uint64_t pcAddr, const char *na
 // ---- remote ObjC helpers ------------------------------------------------
 uint64_t r_alloc_str(const char *s);
 void     r_free(uint64_t ptr);
+void     r_begin_side_dispatch(void);
+void     r_end_side_dispatch(void);
+bool     r_side_dispatch_active(void);
 uint64_t r_sel(const char *name);
 uint64_t r_class(const char *name);
 uint64_t r_msg(uint64_t obj, uint64_t sel,

@@ -575,12 +575,13 @@ struct lara: App {
         switch phase {
         case .inactive:
             // App-switcher force-quit sends SIGKILL after .inactive without a
-            // .background or willTerminate callback.  Suspend RemoteCall and
+            // .background or willTerminate callback.  Unless daemon mode with a
+            // healthy keepalive suppresses teardown, suspend RemoteCall and
             // restore/close the kernel socket carrier here so process death
-            // cannot leave SpringBoard/kernel state wedged (#94).  The
-            // exploit context stays alive and foreground only resumes the
-            // carrier + RemoteCall (never a full ds_run re-init).
-            print("[lifecycle] scene inactive: suspending RemoteCall/carrier")
+            // cannot leave SpringBoard/kernel state wedged (#94).  The exploit
+            // context stays alive and foreground only resumes the carrier +
+            // RemoteCall (never a full ds_run re-init).
+            print("[lifecycle] scene inactive")
             fflush(stdout)
             handlebg("inactive")
 
@@ -607,7 +608,10 @@ struct lara: App {
         print("[lifecycle] handlebg start reason=\(reason) dsrunning=\(mgr.dsrunning) dsready=\(mgr.dsready) rcready=\(mgr.rcready) inFlight=\(mgr.lifecycleTeardownInFlight)")
         fflush(stdout)
         if LaraDaemon.shared.shouldSuppressBackgroundTeardown() {
-            print("[lifecycle] daemon mode active with healthy keepalive: keeping RemoteCall/carrier alive on \(reason)")
+            print("[lifecycle] daemon mode active with healthy keepalive: preserving RemoteCall/UI session/carrier on \(reason)")
+            fflush(stdout)
+            mgr.noteDaemonBackgroundSuppressed(reason: reason)
+            print("[lifecycle] handlebg returned (daemon suppressed)")
             fflush(stdout)
             return
         }
@@ -624,7 +628,6 @@ struct lara: App {
                     bgTask = .invalid
                 }
             })
-        LaraDaemon.shared.performBackgroundCleanupIfNeeded()
         mgr.suspendForBackground {
             if bgTask != .invalid {
                 UIApplication.shared.endBackgroundTask(bgTask)

@@ -372,6 +372,10 @@ uint64_t r_nsstr_retained(const char *s) { return ch_r_nsstr_retained(s); }
 bool r_responds(uint64_t obj, const char *selName) { return ch_r_responds(obj, selName); }
 bool r_responds_main(uint64_t obj, const char *selName) { return ch_r_responds_main(obj, selName); }
 uint64_t r_ivar_value(uint64_t obj, const char *ivarName) { return ch_r_ivar_value(obj, ivarName); }
+void r_begin_side_dispatch(void) { ch_r_begin_side_dispatch(); }
+void r_end_side_dispatch(void) { ch_r_end_side_dispatch(); }
+bool r_side_dispatch_active(void) { return ch_r_side_dispatch_active(); }
+
 uint64_t r_msg2_main_retained(uint64_t obj, const char *selName)
 {
     return ch_r_msg2_main_retained(obj, selName);

@@ -45,6 +45,9 @@ uint64_t ch_r_dlsym_call(int timeout, const char *fnName,
                          uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7);
 uint64_t ch_r_alloc_str(const char *s);
 void ch_r_free(uint64_t ptr);
+void ch_r_begin_side_dispatch(void);
+void ch_r_end_side_dispatch(void);
+bool ch_r_side_dispatch_active(void);
 uint64_t ch_r_sel(const char *name);
 uint64_t ch_r_class(const char *name);
 uint64_t ch_r_msg(uint64_t obj, uint64_t sel,

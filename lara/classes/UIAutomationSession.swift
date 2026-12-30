@@ -36,6 +36,7 @@ final class UIAutomationSessionManager: ObservableObject {
     private static let hadPaddingKey = "lara.daemon.screenPower.hadPadding"
     private static let fallbackKey = "lara.daemon.screenPower.idleTimerFallback"
     private static let fallbackPidKey = "lara.daemon.screenPower.idleTimerFallbackPid"
+    private static let prefsTouchedKey = "lara.daemon.screenPower.prefsTouched"
     private static let paddingPlistKey = "laraPrefsPadding"
 
     private struct Session {
@@ -54,6 +55,7 @@ final class UIAutomationSessionManager: ObservableObject {
         let hadPadding: Bool
         let idleTimerFallback: Bool
         let springBoardPid: Int32
+        let prefsTouched: Bool
     }
 
     struct BeginResult {
@@ -101,6 +103,7 @@ final class UIAutomationSessionManager: ObservableObject {
     private var prefsError: String?
     private var idleTimerFallback = false
     private var fallbackPending = false
+    private var restoreRetryScheduled = false
     private var fallbackPid: Int32 = 0
     private var fallbackError: String?
     private var overlaySessionActive = false
@@ -160,10 +163,12 @@ final class UIAutomationSessionManager: ObservableObject {
         transitionLock.lock()
         defer { transitionLock.unlock() }
         let now = Date()
-        return stateQueue.sync {
+        var replacedActive = false
+        let result: Result<BeginResult, SessionError> = stateQueue.sync {
             guard LaraDaemon.isUIAutomationEnabled else {
                 return .failure(.permissionDenied)
             }
+            if activeSession != nil { replacedActive = true }
             let session = Session(
                 id: sessionId,
                 ttlSeconds: ttlSeconds,
@@ -190,6 +195,10 @@ final class UIAutomationSessionManager: ObservableObject {
                 screenPowerFallbackPending: fallbackPending
             ))
         }
+        if replacedActive {
+            USBDebugServer.shared.cancelActiveUIGestures()
+        }
+        return result
     }
 
     /// Ends the active session. If sessionId is nil, any active session is ended.
@@ -205,6 +214,7 @@ final class UIAutomationSessionManager: ObservableObject {
         var failure: SessionError?
         var ended = false
         var needRestore = false
+        var cancelInput = false
         stateQueue.sync {
             let defaults = UserDefaults.standard
             if let session = activeSession, Date() >= session.expiresAt {
@@ -214,6 +224,7 @@ final class UIAutomationSessionManager: ObservableObject {
                 defaults.removeObject(forKey: Self.markerKey)
                 print("[ui-session] expired id=\(session.id) reason=expired")
                 needRestore = true
+                cancelInput = true
                 publishLocked()
             } else if let session = activeSession {
                 if let sessionId, session.id != sessionId {
@@ -228,6 +239,7 @@ final class UIAutomationSessionManager: ObservableObject {
                 fflush(stdout)
                 ended = true
                 needRestore = true
+                cancelInput = true
                 publishLocked()
             } else {
                 defaults.removeObject(forKey: Self.markerKey)
@@ -236,6 +248,9 @@ final class UIAutomationSessionManager: ObservableObject {
                     publishLocked()
                 }
             }
+        }
+        if cancelInput {
+            USBDebugServer.shared.cancelActiveUIGestures()
         }
         if let failure { return .failure(failure) }
         if needRestore {
@@ -263,6 +278,7 @@ final class UIAutomationSessionManager: ObservableObject {
             return
         }
         var needRestore = false
+        var cancelInput = false
         stateQueue.sync {
             UserDefaults.standard.set(false, forKey: LaraDaemon.uiAutomationKey)
             let defaults = UserDefaults.standard
@@ -274,11 +290,15 @@ final class UIAutomationSessionManager: ObservableObject {
                 print("[ui-session] ended id=\(session.id) reason=automation disabled")
                 fflush(stdout)
                 needRestore = true
+                cancelInput = true
             } else {
                 defaults.removeObject(forKey: Self.markerKey)
                 if hasSavedScreenPowerLocked() { needRestore = true }
             }
             publishLocked()
+        }
+        if cancelInput {
+            USBDebugServer.shared.cancelActiveUIGestures()
         }
         if needRestore {
             restoreAfterInvalidation()
@@ -314,6 +334,7 @@ final class UIAutomationSessionManager: ObservableObject {
             valid = true
         }
         if expired {
+            USBDebugServer.shared.cancelActiveUIGestures()
             restoreAfterInvalidation()
         }
         return valid
@@ -345,6 +366,7 @@ final class UIAutomationSessionManager: ObservableObject {
             token = operationEpoch
         }
         if expired {
+            USBDebugServer.shared.cancelActiveUIGestures()
             restoreAfterInvalidation()
         }
         return token
@@ -375,6 +397,27 @@ final class UIAutomationSessionManager: ObservableObject {
     /// deadlocking the main thread (an action may need to dispatch_sync to main).
     /// Main-thread callers schedule the barrier on a background queue after the
     /// session has already been invalidated and the pref/state updated.
+    /// Retry a failed screen-power restore with bounded exponential backoff
+    /// while no session is active. Must be called with transitionLock held.
+    private func scheduleScreenPowerRestoreRetryLocked(attempt: Int = 0) {
+        guard attempt < 8, !restoreRetryScheduled else { return }
+        restoreRetryScheduled = true
+        let delay = min(30.0, pow(2.0, Double(attempt)))
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.transitionLock.lock()
+            self.restoreRetryScheduled = false
+            let stillInactive = self.stateQueue.sync { self.activeSession == nil }
+            let saved = self.stateQueue.sync { self.prefsQueue.sync { self.hasSavedScreenPowerLocked() } }
+            if stillInactive && saved {
+                let ok = self.performScreenPowerRestore()
+                self.stateQueue.sync { self.publishLocked() }
+                if !ok { self.scheduleScreenPowerRestoreRetryLocked(attempt: attempt + 1) }
+            }
+            self.transitionLock.unlock()
+        }
+    }
+
     private func restoreAfterInvalidation() {
         let work = { [weak self] in
             guard let self else { return }
@@ -383,8 +426,9 @@ final class UIAutomationSessionManager: ObservableObject {
             self.waitForOperations()
             let stillInactive = self.stateQueue.sync { self.activeSession == nil }
             if stillInactive {
-                _ = self.performScreenPowerRestore()
+                let ok = self.performScreenPowerRestore()
                 self.stateQueue.sync { self.publishLocked() }
+                if !ok { self.scheduleScreenPowerRestoreRetryLocked() }
             }
         }
         if Thread.isMainThread {
@@ -399,6 +443,7 @@ final class UIAutomationSessionManager: ObservableObject {
     /// override) before the caller destroys the SpringBoard RemoteCall session.
     /// Bounded wait so a stuck target cannot block background teardown forever.
     func endAllForBackgroundTeardown(timeout: TimeInterval = 2.0) {
+        USBDebugServer.shared.cancelActiveUIGestures()
         transitionLock.lock()
         var ended = false
         stateQueue.sync {
@@ -431,7 +476,23 @@ final class UIAutomationSessionManager: ObservableObject {
             self.transitionLock.unlock()
             sem.signal()
         }
-        if sem.wait(timeout: .now() + timeout) == .timedOut {
+        if Thread.isMainThread {
+            // Do not hard-block the main queue: in-flight UI operations may be
+            // waiting on dispatch_sync(main) for geometry/clipboard access.
+            let deadline = Date().addingTimeInterval(timeout)
+            var finished = false
+            while Date() < deadline {
+                if sem.wait(timeout: .now()) == .success {
+                    finished = true
+                    break
+                }
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            if !finished && sem.wait(timeout: .now()) == .success { finished = true }
+            if !finished {
+                print("[ui-session] background screen-power restore still pending")
+            }
+        } else if sem.wait(timeout: .now() + timeout) == .timedOut {
             print("[ui-session] background screen-power restore still pending")
         }
     }
@@ -445,41 +506,66 @@ final class UIAutomationSessionManager: ObservableObject {
     /// fallback marker in place if SpringBoard does not confirm the release.
     func releaseScreenPowerForRemoteCallTeardown(proc: RemoteCall?) {
         guard let proc, proc.isTargetAlive, !proc.isBroken else { return }
-        let snapshot: (owned: Bool, pid: Int32) = stateQueue.sync { prefsQueue.sync {
-            let saved = loadSavedScreenPowerLocked()
-            let owned = idleTimerFallback || (saved?.idleTimerFallback ?? false)
-            let pid = idleTimerFallback ? fallbackPid : (saved?.springBoardPid ?? 0)
-            return (owned, pid)
+        let snapshot: (owned: Bool, prefsTouched: Bool, pid: Int32, saved: SavedScreenPower?) =
+            stateQueue.sync { prefsQueue.sync {
+                let saved = loadSavedScreenPowerLocked()
+                let owned = idleTimerFallback || (saved?.idleTimerFallback ?? false)
+                let touched = saved?.prefsTouched ?? false
+                let pid = idleTimerFallback ? fallbackPid : (saved?.springBoardPid ?? 0)
+                return (owned, touched, pid, saved)
+            }}
+        guard snapshot.owned || snapshot.prefsTouched else { return }
+        // Restore touched SpringBoard preferences first; never clear the
+        // recovery journal while preferences or the idle-timer override are
+        // still unconfirmed.
+        if snapshot.prefsTouched {
+            let prefsOK: Bool = stateQueue.sync { prefsQueue.sync {
+                guard let saved = snapshot.saved else { return true }
+                let result = restorePrefsIfNeededLocked(saved)
+                if !result.ok {
+                    prefsError = "screen-awake preference restore failed: \(result.message ?? "unknown")"
+                }
+                return result.ok
+            }}
+            if !prefsOK {
+                stateQueue.sync { prefsQueue.sync { publishLocked() } }
+                setIdleTimerDisabled(false)
+                return
+            }
+        }
+        if snapshot.owned {
+            let released: Bool
+            if snapshot.pid > 0 && proc.pid != snapshot.pid {
+                // SpringBoard restarted; old override is gone.
+                released = true
+            } else {
+                released = USBDebugServer.shared.springBoardSetIdleTimerDisabled(on: proc, false)
+            }
+            if !released {
+                // Keep the persisted marker so the next restore/launch retries.
+                stateQueue.sync { prefsQueue.sync {
+                    idleTimerFallback = true
+                    fallbackPid = snapshot.pid
+                    prefsApplied = false
+                    publishLocked()
+                }}
+                setIdleTimerDisabled(false)
+                return
+            }
+        }
+        guard snapshot.prefsTouched || snapshot.owned else { return }
+        stateQueue.sync { prefsQueue.sync {
+            clearSavedDefaultsLocked()
+            clearJournalLocked()
+            idleTimerFallback = false
+            fallbackPending = false
+            fallbackPid = 0
+            prefsApplied = false
+            prefsError = nil
+            fallbackError = nil
+            publishLocked()
         }}
-        guard snapshot.owned else { return }
-        if snapshot.pid > 0 && proc.pid != snapshot.pid {
-            // SpringBoard restarted; old override is gone.
-            stateQueue.sync { prefsQueue.sync {
-                clearSavedDefaultsLocked()
-                clearJournalLocked()
-                idleTimerFallback = false
-                fallbackPending = false
-                fallbackPid = 0
-                prefsApplied = false
-                prefsError = nil
-                publishLocked()
-            }}
-            return
-        }
-        let ok = USBDebugServer.shared.springBoardSetIdleTimerDisabled(on: proc, false)
-        if ok {
-            stateQueue.sync { prefsQueue.sync {
-                clearSavedDefaultsLocked()
-                clearJournalLocked()
-                idleTimerFallback = false
-                fallbackPending = false
-                fallbackPid = 0
-                prefsApplied = false
-                prefsError = nil
-                fallbackError = nil
-                publishLocked()
-            }}
-        }
+        setIdleTimerDisabled(false)
     }
 
     func recoverLeftoverIfNeeded() {
@@ -504,7 +590,10 @@ final class UIAutomationSessionManager: ObservableObject {
             if needRestore {
                 self.waitForOperations()
                 let inactive = self.stateQueue.sync { self.activeSession == nil }
-                if inactive { _ = self.performScreenPowerRestore() }
+                if inactive {
+                    let ok = self.performScreenPowerRestore()
+                    if !ok { self.scheduleScreenPowerRestoreRetryLocked() }
+                }
                 self.stateQueue.sync { self.publishLocked() }
             } else if hadMarker {
                 self.setIdleTimerDisabled(false)
@@ -537,6 +626,9 @@ final class UIAutomationSessionManager: ObservableObject {
             }
             if expired || appliedChanged { publishLocked() }
         }
+        if expired {
+            USBDebugServer.shared.cancelActiveUIGestures()
+        }
         if needRestore {
             restoreAfterInvalidation()
         }
@@ -550,7 +642,8 @@ final class UIAutomationSessionManager: ObservableObject {
         // Never block termination on RemoteCall/VFS here. Persisted screen-power
         // state stays on disk and recoverLeftoverIfNeeded on next launch releases
         // any SpringBoard idle-timer override (or restores plist values).
-        // Hide the overlay window so it does not outlive lara in SpringBoard.
+        // Cancel active input and hide the overlay window so neither outlives lara.
+        USBDebugServer.shared.cancelActiveUIGestures()
         LaraUIAutomationOverlay.shared.endSession()
         transitionLock.lock()
         defer { transitionLock.unlock() }
@@ -616,6 +709,7 @@ final class UIAutomationSessionManager: ObservableObject {
             return result
         }
         if expired {
+            USBDebugServer.shared.cancelActiveUIGestures()
             if let expiredId {
                 print("[ui-session] expired id=\(expiredId) reason=status")
                 fflush(stdout)
@@ -628,7 +722,10 @@ final class UIAutomationSessionManager: ObservableObject {
                 defer { self.transitionLock.unlock() }
                 self.waitForOperations()
                 let inactive = self.stateQueue.sync { self.activeSession == nil }
-                if inactive { _ = self.performScreenPowerRestore() }
+                if inactive {
+                    let ok = self.performScreenPowerRestore()
+                    if !ok { self.scheduleScreenPowerRestoreRetryLocked() }
+                }
                 self.stateQueue.sync { self.publishLocked() }
             }
         }
@@ -674,6 +771,7 @@ final class UIAutomationSessionManager: ObservableObject {
             publishLocked()
         }
         if expired {
+            USBDebugServer.shared.cancelActiveUIGestures()
             restoreAfterInvalidation()
         }
     }
@@ -788,6 +886,7 @@ final class UIAutomationSessionManager: ObservableObject {
         defaults.set(saved.hadPadding, forKey: Self.hadPaddingKey)
         defaults.set(saved.idleTimerFallback, forKey: Self.fallbackKey)
         defaults.set(Int(saved.springBoardPid), forKey: Self.fallbackPidKey)
+        defaults.set(saved.prefsTouched, forKey: Self.prefsTouchedKey)
     }
 
     private func clearSavedDefaultsLocked() {
@@ -800,6 +899,7 @@ final class UIAutomationSessionManager: ObservableObject {
         defaults.removeObject(forKey: Self.hadPaddingKey)
         defaults.removeObject(forKey: Self.fallbackKey)
         defaults.removeObject(forKey: Self.fallbackPidKey)
+        defaults.removeObject(forKey: Self.prefsTouchedKey)
     }
 
     private func writeJournalLocked(_ saved: SavedScreenPower) -> Bool {
@@ -808,6 +908,7 @@ final class UIAutomationSessionManager: ObservableObject {
             "hadAutoDim": saved.hadAutoDim,
             "hadPadding": saved.hadPadding,
             "idleTimerFallback": saved.idleTimerFallback,
+            "prefsTouched": saved.prefsTouched,
             "springBoardPid": Int(saved.springBoardPid),
         ]
         if saved.hadIdle, let value = saved.originalIdle { dict["originalIdle"] = value }
@@ -846,6 +947,7 @@ final class UIAutomationSessionManager: ObservableObject {
         let hadPadding = (dict["hadPadding"] as? Bool) ?? false
         let fallback = (dict["idleTimerFallback"] as? Bool) ?? false
         let pid = Int32((dict["springBoardPid"] as? NSNumber)?.int32Value ?? 0)
+        let touched = (dict["prefsTouched"] as? Bool) ?? !fallback
         return SavedScreenPower(
             hadIdle: hadIdle,
             originalIdle: hadIdle ? dict["originalIdle"] : nil,
@@ -853,7 +955,8 @@ final class UIAutomationSessionManager: ObservableObject {
             originalAutoDim: hadAutoDim ? dict["originalAutoDim"] : nil,
             hadPadding: hadPadding,
             idleTimerFallback: fallback,
-            springBoardPid: pid
+            springBoardPid: pid,
+            prefsTouched: touched
         )
     }
 
@@ -875,14 +978,22 @@ final class UIAutomationSessionManager: ObservableObject {
             // Legacy builds stored just the boolean itself.
             return defaults.bool(forKey: key)
         }
+        let fallback = defaults.bool(forKey: Self.fallbackKey)
+        let touched: Bool
+        if defaults.object(forKey: Self.prefsTouchedKey) != nil {
+            touched = defaults.bool(forKey: Self.prefsTouchedKey)
+        } else {
+            touched = !fallback
+        }
         return SavedScreenPower(
             hadIdle: hadIdle,
             originalIdle: original(Self.originalIdleKey, had: hadIdle),
             hadAutoDim: hadAutoDim,
             originalAutoDim: original(Self.originalAutoDimKey, had: hadAutoDim),
             hadPadding: (defaults.object(forKey: Self.hadPaddingKey) as? Bool) ?? false,
-            idleTimerFallback: defaults.bool(forKey: Self.fallbackKey),
-            springBoardPid: Int32(defaults.integer(forKey: Self.fallbackPidKey))
+            idleTimerFallback: fallback,
+            springBoardPid: Int32(defaults.integer(forKey: Self.fallbackPidKey)),
+            prefsTouched: touched
         )
     }
 
@@ -891,7 +1002,8 @@ final class UIAutomationSessionManager: ObservableObject {
             FileManager.default.fileExists(atPath: journalURL.path)
     }
 
-    private func updateSavedFallbackLocked(_ fallback: Bool, pid: Int32) -> Bool {
+    private func updateSavedFallbackLocked(_ fallback: Bool, pid: Int32,
+                                           prefsTouched: Bool? = nil) -> Bool {
         guard let saved = loadSavedScreenPowerLocked() else { return false }
         let updated = SavedScreenPower(
             hadIdle: saved.hadIdle,
@@ -900,7 +1012,8 @@ final class UIAutomationSessionManager: ObservableObject {
             originalAutoDim: saved.originalAutoDim,
             hadPadding: saved.hadPadding,
             idleTimerFallback: fallback,
-            springBoardPid: fallback ? pid : 0
+            springBoardPid: fallback ? pid : 0,
+            prefsTouched: prefsTouched ?? saved.prefsTouched
         )
         persistSavedDefaultsLocked(updated)
         UserDefaults.standard.synchronize()
@@ -942,24 +1055,70 @@ final class UIAutomationSessionManager: ObservableObject {
                 }
             }
 
-            guard let dict = readSpringBoardPrefs(mgr: mgr) else {
+            func startIdleTimerFallback(prefError: String, hadPrefs: Bool) {
                 prefsApplied = false
-                if !idleTimerFallback {
-                    prefsError = "SpringBoard preferences unavailable (run Exploit/Initialize System or check VFS/SBX)"
+                if hadPrefs {
+                    prefsError = prefError
+                } else {
+                    prefsError = prefError
                 }
+                if !idleTimerFallback && !fallbackPending {
+                    fallbackPending = true
+                    DispatchQueue.global(qos: .utility).async { [weak self] in
+                        self?.attemptIdleTimerFallback()
+                    }
+                }
+            }
+
+            guard let dict = readSpringBoardPrefs(mgr: mgr) else {
+                // Preferences cannot be read (VFS/SBX not ready or sandboxed).
+                // We can still acquire SpringBoard's idle-timer override without
+                // touching the preferences file at all; record a marker with
+                // prefsTouched=false so restore only has to release it.
+                if loadSavedScreenPowerLocked() == nil {
+                    let saved = SavedScreenPower(
+                        hadIdle: false,
+                        originalIdle: nil,
+                        hadAutoDim: false,
+                        originalAutoDim: nil,
+                        hadPadding: false,
+                        idleTimerFallback: false,
+                        springBoardPid: 0,
+                        prefsTouched: false
+                    )
+                    guard writeJournalLocked(saved) else {
+                        prefsApplied = false
+                        prefsError = "SpringBoard preferences unavailable and could not persist fallback marker"
+                        return
+                    }
+                    persistSavedDefaultsLocked(saved)
+                    UserDefaults.standard.synchronize()
+                }
+                startIdleTimerFallback(
+                    prefError: "SpringBoard preferences unavailable (run Exploit/Initialize System or check VFS/SBX)",
+                    hadPrefs: false
+                )
+                setIdleTimerDisabled(true)
                 return
             }
-            if loadSavedScreenPowerLocked() == nil {
-                let idleExisting = dict[Self.idleSleepKey]
-                let dimExisting = dict[Self.autoDimKey]
+
+            let idleExisting = dict[Self.idleSleepKey]
+            let dimExisting = dict[Self.autoDimKey]
+            let currentSaved = loadSavedScreenPowerLocked()
+            if currentSaved == nil || !(currentSaved?.prefsTouched ?? false) {
+                // Fresh marker, or a persisted fallback-only marker created when
+                // the plist was unreadable. Capture the original preference
+                // values now before touching the plist so restore can put them
+                // back instead of deleting the keys.
                 let saved = SavedScreenPower(
                     hadIdle: idleExisting != nil,
                     originalIdle: idleExisting,
                     hadAutoDim: dimExisting != nil,
                     originalAutoDim: dimExisting,
                     hadPadding: dict[Self.paddingPlistKey] != nil,
-                    idleTimerFallback: false,
-                    springBoardPid: 0
+                    idleTimerFallback: currentSaved?.idleTimerFallback ?? false,
+                    springBoardPid: currentSaved?.springBoardPid ?? 0,
+                    prefsTouched: false
                 )
                 guard writeJournalLocked(saved) else {
                     prefsApplied = false
@@ -987,22 +1146,32 @@ final class UIAutomationSessionManager: ObservableObject {
                 saveOriginals: false
             )
             if result.ok {
+                _ = updateSavedFallbackLocked(false, pid: 0, prefsTouched: true)
                 prefsApplied = true
                 prefsError = nil
                 fallbackError = nil
             } else {
                 // The VFS overwrite cannot grow a no-padding SpringBoard plist
-                // on sideloaded builds. Acquire SpringBoard's own idle-timer
-                // override asynchronously: never wait for main/RemoteCall while
-                // holding transitionLock/stateQueue/prefsQueue.
+                // on sideloaded builds. Verify whether the failed write left
+                // the preferences untouched; only require a pref restore if it
+                // actually modified them.
+                var touched = true
+                if let after = readSpringBoardPrefs(mgr: mgr) {
+                    let idleAfter = plistBool(after[Self.idleSleepKey])
+                    let dimAfter = plistBool(after[Self.autoDimKey])
+                    touched = !(idleAfter == idleOn && dimAfter == dimOn)
+                } else {
+                    // Write reported failure and readback is unavailable; the
+                    // file is most likely unchanged, keep restore gated on pref
+                    // readability only if we know a change landed.
+                    touched = false
+                }
+                _ = updateSavedFallbackLocked(false, pid: 0, prefsTouched: touched)
                 prefsApplied = false
-                prefsError = nil
                 fallbackError = result.message
-                if !idleTimerFallback && !fallbackPending {
-                    fallbackPending = true
-                    DispatchQueue.global(qos: .utility).async { [weak self] in
-                        self?.attemptIdleTimerFallback()
-                    }
+                fallbackPending = true
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    self?.attemptIdleTimerFallback()
                 }
             }
         }
@@ -1050,7 +1219,14 @@ final class UIAutomationSessionManager: ObservableObject {
         }
 
         if markerPersisted {
-            let setOK = USBDebugServer.shared.springBoardSetIdleTimerDisabled(true)
+            var setOK = false
+            for attempt in 0..<3 {
+                if USBDebugServer.shared.springBoardSetIdleTimerDisabled(true) {
+                    setOK = true
+                    break
+                }
+                if attempt < 2 { usleep(60 * 1000) }
+            }
             if setOK {
                 let stayedActive = stateQueue.sync { prefsQueue.sync { () -> Bool in
                     guard activeSession != nil, fallbackPending else { return false }
@@ -1087,7 +1263,7 @@ final class UIAutomationSessionManager: ObservableObject {
         }
 
         let message = errorMessage ?? "SpringBoard idle-timer fallback unavailable"
-        stateQueue.sync { prefsQueue.sync {
+        let appliedAfterFailure: Bool = stateQueue.sync { prefsQueue.sync {
             if activeSession != nil {
                 fallbackPending = false
                 if !idleTimerFallback {
@@ -1100,7 +1276,11 @@ final class UIAutomationSessionManager: ObservableObject {
                 }
                 publishLocked()
             }
+            return prefsApplied || idleTimerFallback
         }}
+        if !appliedAfterFailure {
+            setIdleTimerDisabled(false)
+        }
     }
 
     /// Returns true when SpringBoard prefs already match the saved originals or
@@ -1166,16 +1346,18 @@ final class UIAutomationSessionManager: ObservableObject {
         }
 
         if saved.idleTimerFallback {
-            let prefsResult: (ok: Bool, message: String?) = stateQueue.sync {
-                prefsQueue.sync { restorePrefsIfNeededLocked(saved) }
-            }
-            if !prefsResult.ok {
-                stateQueue.sync { prefsQueue.sync {
-                    prefsError = "screen-awake preference restore failed: \(prefsResult.message ?? "unknown")"
-                    publishLocked()
-                }}
-                setIdleTimerDisabled(true)
-                return false
+            if saved.prefsTouched {
+                let prefsResult: (ok: Bool, message: String?) = stateQueue.sync {
+                    prefsQueue.sync { restorePrefsIfNeededLocked(saved) }
+                }
+                if !prefsResult.ok {
+                    stateQueue.sync { prefsQueue.sync {
+                        prefsError = "screen-awake preference restore failed: \(prefsResult.message ?? "unknown")"
+                        publishLocked()
+                    }}
+                    setIdleTimerDisabled(false)
+                    return false
+                }
             }
             let release = USBDebugServer.shared.springBoardReleaseIdleTimer(expectedPid: saved.springBoardPid)
             if !release.released {
@@ -1187,7 +1369,7 @@ final class UIAutomationSessionManager: ObservableObject {
                     prefsError = "SpringBoard idle-timer fallback restore pending: \(release.message ?? "failed")"
                     publishLocked()
                 }}
-                setIdleTimerDisabled(true)
+                setIdleTimerDisabled(false)
                 return false
             }
             stateQueue.sync { prefsQueue.sync {
@@ -1210,25 +1392,18 @@ final class UIAutomationSessionManager: ObservableObject {
             idleTimerFallback = false
             fallbackPending = false
             fallbackPid = 0
-            var changes: [String: Any?] = [:]
-            if saved.hadIdle, let value = saved.originalIdle {
-                changes[Self.idleSleepKey] = value
-            } else {
-                changes.updateValue(nil, forKey: Self.idleSleepKey)
+            if !saved.prefsTouched {
+                prefsApplied = false
+                prefsError = nil
+                fallbackError = nil
+                clearSavedDefaultsLocked()
+                clearJournalLocked()
+                publishLocked()
+                restored = true
+                return
             }
-            if saved.hadAutoDim, let value = saved.originalAutoDim {
-                changes[Self.autoDimKey] = value
-            } else {
-                changes.updateValue(nil, forKey: Self.autoDimKey)
-            }
-            let result = PreferenceStore.shared.write(
-                changes: changes,
-                to: .springboard,
-                mgr: laramgr.shared,
-                saveOriginals: false,
-                stripPadding: !saved.hadPadding
-            )
-            if result.ok {
+            let prefsResult = restorePrefsIfNeededLocked(saved)
+            if prefsResult.ok {
                 prefsApplied = false
                 prefsError = nil
                 fallbackError = nil
@@ -1236,11 +1411,11 @@ final class UIAutomationSessionManager: ObservableObject {
                 clearJournalLocked()
                 restored = true
             } else {
-                prefsError = "screen-awake preference restore failed: \(result.message)"
+                prefsError = "screen-awake preference restore failed: \(prefsResult.message ?? "unknown")"
             }
             publishLocked()
         }}
-        setIdleTimerDisabled(!restored)
+        setIdleTimerDisabled(false)
         return restored
     }
 

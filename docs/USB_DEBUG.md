@@ -298,6 +298,20 @@ lara.hexToBigInt(hex)
 lara.limits                 // listdirDefault, rcReadDefault, cstringDefault
 ```
 
+**Autoreleased ObjC results from `/script` native calls:** `lara.callAddr` and
+`lara.callNative` pass raw pointers and do not retain Objective-C return values.
+The autorelease pool around a JS→native callback drains when that call returns,
+so an autoreleased object returned by `objc_msgSend` or a native helper (for
+example, the `NSString` from `-[NSBundle bundlePath]`) must not be kept as a raw
+pointer for a later script call. It can already be freed/reused by the next
+`lara.callAddr`, causing `objc_msgSend` to authenticate a stale `isa` and kill
+lara with `EXC_BAD_ACCESS`/`SIGBUS` `EXC_ARM_PAC_FAIL` (observed crash report
+`lara-2026-12-29-200333.ips`). `-[NSBundle mainBundle]` only survived because it
+is a cached singleton. Do all work on such an object inside the same native
+callback, parameterize a helper that retains its result, or explicitly send
+`retain`/`objc_retain` before returning to JS (and balance the release). This
+is a script-side raw-ObjC hazard, not a JSC/PAC issue in lara itself.
+
 Safety/format constraints:
 
 - Binary vs text: `readFile`/`lara.rc.readFile` require valid UTF-8 and return/throw an error

@@ -252,8 +252,19 @@ final class laramgr: ObservableObject {
     var pendingTeardownWaitSeconds: Double = 3.0
     var respringInProgress: Bool = false
     @Published private(set) var backgroundSuspendInFlight = false
+    private let backgroundForceLock = NSLock()
+    private var backgroundForceSuspended = false
     private let sceneResume = SceneResume()
     private var dsRunSignal: DispatchSemaphore?
+    // Set when the socket carrier is closed for background/app-switcher
+    // safety and must be restored when the app returns to foreground.
+    private var carrierNeedsResume = false
+    private var carrierResumeAttempts = 0
+    // True when the app is backgrounded in daemon-suppressed mode (no actual
+    // background suspend ran). Lets fail-closed daemon teardown / stop() still
+    // run `suspendRemoteCallsForBackground` despite appInBackground already
+    // being set, instead of skipping carrier/session teardown.
+    private var daemonBackgroundSuppressed = false
     var sceneTransitioning: Bool { backgroundSuspendInFlight || sceneResume.running }
     
     static let shared = laramgr()
@@ -370,6 +381,8 @@ final class laramgr: ObservableObject {
                     if !self.sceneIsActive {
                         // The carrier was suspended (or refused setup) while
                         // backgrounded; allow the foreground path to restore it.
+                        self.carrierNeedsResume = true
+                        self.carrierResumeAttempts = 0
                         self.sceneResume.grantResume()
                     } else if !ds_carrier_active() &&
                               !self.backgroundSuspendInFlight &&
@@ -377,6 +390,8 @@ final class laramgr: ObservableObject {
                               self.pendingTeardownReason == nil {
                         // Setup ran while a background suspension was pending;
                         // restore the socket carrier now that we are active.
+                        self.carrierNeedsResume = true
+                        self.carrierResumeAttempts = 0
                         self.sceneResume.grantResume()
                         self.resumeAfterBackground()
                     }
@@ -526,6 +541,11 @@ final class laramgr: ObservableObject {
             completion?()
             return
         }
+        if backgroundSuspendInFlight {
+            logmsg("lifecycle teardown skipped while background suspend in flight (\(reason))")
+            completion?()
+            return
+        }
         if dsrunning {
             pendingTeardownReason = reason
             pendingTeardownCompletion = completion
@@ -546,19 +566,17 @@ final class laramgr: ObservableObject {
             return
         }
         lifecycleTeardownInFlight = true
+        daemonBackgroundSuppressed = false
+        carrierNeedsResume = false
+        carrierResumeAttempts = 0
         sceneResume.invalidate()
         bumpLifecycleGeneration()
         USBDebugServer.shared.cancelActiveUIGestures()
         ch_remote_begin_drain()
         let hadDs = dsready || ds_is_ready()
         let hadRc = rcready || rcrunning || sbProc != nil || ytProc != nil
-        if reinitAfter {
-            if hadDs { wasDsReadyBeforeLifecycle = true }
-            if hadRc { wasRcReadyBeforeLifecycle = true }
-        } else {
-            wasDsReadyBeforeLifecycle = false
-            wasRcReadyBeforeLifecycle = false
-        }
+        wasDsReadyBeforeLifecycle = reinitAfter && hadDs
+        wasRcReadyBeforeLifecycle = reinitAfter && hadRc
         let proc = sbProc
         let yt = ytProc
         sbProc = nil
@@ -590,6 +608,13 @@ final class laramgr: ObservableObject {
                 yt?.destroy()
             }
             print("[lifecycle] cleanupQueue: destroy remote call done")
+            fflush(stdout)
+            // RemoteCall destroy needs live KRW, so close the carrier only
+            // after all RemoteCall sessions are gone.
+            let carrierRc = ds_suspend_carrier()
+            let carrierActive = ds_carrier_active()
+            print("[lifecycle] cleanupQueue: carrier suspend rc=\(carrierRc) active=\(carrierActive ? 1 : 0)")
+            fflush(stdout)
             print("[lifecycle] cleanupQueue: ds_fini begin")
             fflush(stdout)
             ds_fini()
@@ -627,7 +652,16 @@ final class laramgr: ObservableObject {
     }
 
     func terminateForLifecycle() {
+        if backgroundSuspendInFlight {
+            print("[lifecycle] termination: background suspend already in flight; letting it finish teardown")
+            fflush(stdout)
+            return
+        }
+        lifecycleTeardownInFlight = true
         sceneIsActive = false
+        daemonBackgroundSuppressed = false
+        carrierNeedsResume = false
+        carrierResumeAttempts = 0
         sceneResume.invalidate()
         bumpLifecycleGeneration()
         USBDebugServer.shared.cancelActiveUIGestures()
@@ -661,41 +695,74 @@ final class laramgr: ObservableObject {
                 proc?.destroy()
                 yt?.destroy()
             }
+            // Destroy RemoteCall while KRW is alive, then restore the socket
+            // carrier before ds_fini/process exit.
+            let carrierRc = ds_suspend_carrier()
+            let carrierActive = ds_carrier_active()
+            print("[lifecycle] termination: carrier suspend rc=\(carrierRc) active=\(carrierActive ? 1 : 0)")
+            fflush(stdout)
             ds_fini()
             done.signal()
         }
-        if done.wait(timeout: .now() + 2) == .timedOut {
+        if done.wait(timeout: .now() + 3) == .timedOut {
             print("[lifecycle] termination cleanup still pending")
+            // Keep lifecycleTeardownInFlight set until the serial cleanup
+            // queue actually finishes; only then clear it on main.
+            cleanupQueue.async { [weak self] in
+                DispatchQueue.main.async { self?.lifecycleTeardownInFlight = false }
+            }
+        } else {
+            lifecycleTeardownInFlight = false
         }
-        lifecycleTeardownInFlight = false
     }
 
-    // Backgrounding keeps the kernel exploit/KRW/socket carrier alive but tears
-    // down the SpringBoard RemoteCall session and its status overlays.  Keeping
-    // a synthetic SpringBoard worker alive while the app is suspended allowed
-    // an app-switcher kill to leave SpringBoard with a dead exception port /
-    // parked thread (immediate reboot, #94 v1.0.30 log).  Foreground only
-    // reinitializes RemoteCall; ds_run() is never rerun.
-    func suspendForBackground(completion: @escaping () -> Void) {
+    /// Non-daemon background transition (also used by fail-closed daemon
+    /// teardown when the keepalive dies in the background).
+    ///
+    /// Daemon-suppressed backgrounds never call this: they keep SpringBoard /
+    /// daemon RemoteCall sessions, the UI automation session/overlay, and the
+    /// kernel carrier alive (see `noteDaemonBackgroundSuppressed`).
+    ///
+    /// Ordering matters:
+    ///   1. Tear down every RemoteCall session WHILE the kernel socket carrier
+    ///      is still active (RemoteCall.destroy needs live KRW to restore the
+    ///      target thread's exception actions/JOP flags).
+    ///   2. Restore the kernel socket queue and close the carrier BEFORE
+    ///      returning to the lifecycle caller. App-switcher force-quit sends
+    ///      SIGKILL after `.inactive` without running atexit/signal handlers,
+    ///      so an active fake-mbuf carrier would panic in sbflush (#94/#208).
+    ///   3. Only after the carrier is closed does the main thread return, so a
+    ///      force-quit cannot kill lara between carrier close and RemoteCall
+    ///      cleanup either (which previously left SpringBoard to respring).
+    func suspendRemoteCallsForBackground(reason: String,
+                                         completion: @escaping () -> Void = {}) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.suspendForBackground(completion: completion) }
+            DispatchQueue.main.async { [weak self] in
+                self?.suspendRemoteCallsForBackground(reason: reason,
+                                                      completion: completion)
+            }
             return
         }
-        // An active → inactive change can arrive before the first cleanup
-        // finishes. Record the latest scene even when that cleanup is enough.
         sceneIsActive = false
         let alreadyInactive = appInBackground
+        let wasDaemonSuppressed = daemonBackgroundSuppressed
+        daemonBackgroundSuppressed = false
         appInBackground = true
-        guard !alreadyInactive, !backgroundSuspendInFlight, !lifecycleTeardownInFlight else {
+        guard (!alreadyInactive || wasDaemonSuppressed),
+              !backgroundSuspendInFlight, !lifecycleTeardownInFlight else {
             completion()
             return
         }
         backgroundSuspendInFlight = true
+        backgroundForceLock.lock()
+        backgroundForceSuspended = false
+        backgroundForceLock.unlock()
         sceneResume.invalidate(suspended: dsready)
         bumpLifecycleGeneration()
         USBDebugServer.shared.cancelActiveUIGestures()
         ch_remote_begin_drain()
-        let hadRc = wasRcReadyBeforeLifecycle || rcready || rcrunning || sbProc != nil || ytProc != nil
+        let hadRc = wasRcReadyBeforeLifecycle || rcready || rcrunning ||
+                    sbProc != nil || ytProc != nil
         if ds_hw_mte_enabled() != 0 && !rcready && sbProc == nil && ytProc == nil {
             wasRcReadyBeforeLifecycle = false
         } else {
@@ -708,44 +775,105 @@ final class laramgr: ObservableObject {
         setRcReady(false)
         rcrunning = false
         rcLastError = nil
-        print("[lifecycle] suspendForBackground begin hadRc=\(hadRc) proc=\(proc != nil) yt=\(yt != nil)")
+        print("[lifecycle] background suspend begin (\(reason)) hadRc=\(hadRc) proc=\(proc != nil) yt=\(yt != nil)")
         fflush(stdout)
-        logmsg("lifecycle background: suspending RemoteCall/carrier (hadRc=\(hadRc)); exploit context preserved")
+        logmsg("lifecycle background: suspending RemoteCall/carrier (\(reason)) hadRc=\(hadRc); exploit context preserved")
+
+        // Signaled from cleanupQueue as soon as the carrier is restored/closed.
+        // The main thread only blocks for this short critical stage (normally a
+        // few hundred ms); the rest of the main-queue state update runs later.
+        let carrierClosed = DispatchSemaphore(value: 0)
         cleanupQueue.async { [weak self] in
+            guard let self else { carrierClosed.signal(); return }
             // Wait for any in-flight whole SpringBoard operation before
             // touching overlays, clearing session or destroying RemoteCall.
             ch_remote_wait_drain()
+            self.backgroundForceLock.lock()
+            let forceSuspended = self.backgroundForceSuspended
+            self.backgroundForceLock.unlock()
+            if forceSuspended {
+                // The main thread already closed the carrier after the timeout.
+                // Never touch RemoteCall/carrier state from here; just record
+                // cleanup completion so the main queue can proceed.
+                print("[lifecycle] background cleanup skipped RemoteCall teardown after forced carrier suspend (\(reason))")
+                fflush(stdout)
+                carrierClosed.signal()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.backgroundSuspendInFlight = false
+                    if self.dsready { self.carrierNeedsResume = true }
+                    self.carrierResumeAttempts = 0
+                    completion()
+                }
+                return
+            }
+            UIAutomationSessionManager.shared.endAllForBackgroundTeardown(timeout: 1.0)
             LaraUIAutomationOverlay.shared.endSession()
             UIAutomationSessionManager.shared.releaseScreenPowerForRemoteCallTeardown(proc: proc)
+            self.backgroundForceLock.lock()
+            let forceAfterTeardown = self.backgroundForceSuspended
+            self.backgroundForceLock.unlock()
+            if forceAfterTeardown {
+                print("[lifecycle] background cleanup skipped RemoteCall destroy after forced carrier suspend (\(reason))")
+                fflush(stdout)
+                carrierClosed.signal()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.backgroundSuspendInFlight = false
+                    if self.dsready { self.carrierNeedsResume = true }
+                    self.carrierResumeAttempts = 0
+                    completion()
+                }
+                return
+            }
             if let proc, !proc.isBroken && proc.isTargetAlive {
                 cy_stop_all_status_overlays()
             }
             let preserveTheme = (proc != nil && !proc!.isBroken && proc!.isTargetAlive)
             cy_quiesce_external_proc()
             cy_clear_external_proc_preserving_theme(preserveTheme)
+            // Destroy daemon-pool sessions while KRW/carrier are still alive.
+            let daemonDone = DispatchSemaphore(value: 0)
+            USBDebugServer.shared.destroyDaemonSessionsNow(completion: {
+                daemonDone.signal()
+            }, closeForBackground: true)
+            if daemonDone.wait(timeout: .now() + 1.5) == .timedOut {
+                print("[lifecycle] background: daemon RemoteCall destroy timed out")
+                fflush(stdout)
+            }
+            // Destroy SpringBoard/YouTube sessions while KRW/carrier are alive.
             USBDebugServer.shared.withRCOperationLock {
                 proc?.destroy()
                 yt?.destroy()
             }
-            // Restore the kernel socket queue and close the carrier fds so an
-            // app-switcher SIGKILL cannot tear down a socket pointing at our
-            // user-page fake mbuf (#94). On MTE hardware the ANE backend is
-            // released after carrier setup, so a closed carrier could not be
-            // recreated on foreground; keep it active there.
-            if ds_mte_carrier_only() != 0 || ds_terminus_runtime_ready() != 0 {
-                // Keep the carrier active across background for Terminus runtime
-                // targets so foreground resume is instant and RemoteCall can be
-                // rebuilt over the existing carrier without a 35s bulk socket
-                // setup. Overlays/RemoteCall are still destroyed above.
-                print("[lifecycle] suspendForBackground: Terminus/MTE runtime active; keeping socket carrier active for fast resume")
-            } else {
-                ds_suspend_carrier()
+            // Now restore the kernel socket queue and close the carrier.
+            var carrierRc = ds_suspend_carrier()
+            var carrierStillActive = ds_carrier_active()
+            for _ in 0..<2 where carrierRc != 0 || carrierStillActive {
+                usleep(5000)
+                carrierRc = ds_suspend_carrier()
+                carrierStillActive = ds_carrier_active()
             }
-            print("[lifecycle] suspendForBackground cleanup done (carrier suspended)")
+            print("[lifecycle] background suspend cleanup done (\(reason)) carrier_rc=\(carrierRc) active=\(carrierStillActive ? 1 : 0)")
+            if carrierRc != 0 || carrierStillActive {
+                print("[lifecycle] WARNING background carrier suspend failed; force-quit may panic")
+                fflush(stdout)
+                self.logmsg("lifecycle background: WARNING carrier suspend failed rc=\(carrierRc) active=\(carrierStillActive ? 1 : 0)")
+            }
             fflush(stdout)
-            DispatchQueue.main.async {
+            // The socket carrier is safe to kill from here on. Unblock main
+            // immediately, then finish lifecycle state on the main queue.
+            carrierClosed.signal()
+            // Keep the RemoteCall gate closed while backgrounded. Foreground
+            // clears it via noteForeground() and reinitializes on demand.
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                if self.dsready { self.carrierNeedsResume = true }
+                self.carrierResumeAttempts = 0
                 self.backgroundSuspendInFlight = false
+                if !self.lifecycleTeardownInFlight {
+                    self.logmsg("lifecycle background: teardown done (\(reason))")
+                }
                 completion()
                 if self.sceneIsActive && !self.lifecycleTeardownInFlight {
                     if self.dsready { self.sceneResume.grantResume() }
@@ -753,6 +881,55 @@ final class laramgr: ObservableObject {
                 }
             }
         }
+
+        // Do NOT pump RunLoop.main here: during an app-switcher/background
+        // transition, blocking+pumping the main thread for seconds tripped the
+        // scene-transition watchdog and killed lara (resetting the exploit).
+        // Wait only for cleanupQueue to restore the socket queue and close the
+        // carrier (normally a few hundred ms), then return to UIKit.
+        if carrierClosed.wait(timeout: .now() + 2.0) == .timedOut {
+            // Last-resort kernel safety if cleanup is still stuck.
+            backgroundForceLock.lock()
+            backgroundForceSuspended = true
+            backgroundForceLock.unlock()
+            let rc = ds_suspend_carrier()
+            let active = ds_carrier_active()
+            print("[lifecycle] background teardown TIMEOUT (\(reason)); forced carrier rc=\(rc) active=\(active ? 1 : 0)")
+            fflush(stdout)
+            if dsready { carrierNeedsResume = true }
+        }
+    }
+
+    /// Daemon-suppressed background transition: daemon mode + healthy keepalive
+    /// means the process is expected to keep running in the background, so keep
+    /// SpringBoard/daemon RemoteCall sessions, the active UI automation session
+    /// and overlay, and the kernel carrier alive. Never tears down or blocks the
+    /// main thread; if the keepalive dies, `LaraDaemon` fails closed and runs
+    /// `suspendForBackground` + daemon/UI teardown instead.
+    func noteDaemonBackgroundSuppressed(reason: String) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.noteDaemonBackgroundSuppressed(reason: reason)
+            }
+            return
+        }
+        sceneIsActive = false
+        appInBackground = true
+        daemonBackgroundSuppressed = !(backgroundSuspendInFlight || lifecycleTeardownInFlight)
+        print("[lifecycle] daemon background suppressed (\(reason)): preserving RemoteCall/UI/carrier dsready=\(dsready) rcready=\(rcready) sbProc=\(sbProc != nil) yt=\(ytProc != nil)")
+        fflush(stdout)
+    }
+
+    // Non-daemon backgrounding tears down the SpringBoard/daemon RemoteCall
+    // sessions and closes the kernel socket carrier. Keeping a synthetic
+    // SpringBoard worker or a fake-mbuf socket carrier alive while the process
+    // can be SIGKILLed from the app switcher caused #94/#208. Foreground
+    // rebuilds RemoteCall and resumes/rebuilds the carrier (or fully re-runs
+    // the exploit if the target cannot rebuild a closed carrier, e.g. MTE
+    // carrier-only mode). Daemon-suppressed mode skips this path entirely.
+    func suspendForBackground(completion: @escaping () -> Void) {
+        suspendRemoteCallsForBackground(reason: "background",
+                                        completion: completion)
     }
 
     private func resumeAfterBackground() {
@@ -767,19 +944,31 @@ final class laramgr: ObservableObject {
             print(String(format: "[lifecycle] resumeAfterBackground carrier=%d hadRc=%d resume_ms=%.1f", result, self.wasRcReadyBeforeLifecycle ? 1 : 0, resumeMs))
             fflush(stdout)
             guard result == 0 else {
-                // Keep wasRcReadyBeforeLifecycle so the next foreground event /
-                // retry still rebuilds RemoteCall instead of dropping it until
-                // respring/reboot.
-                self.rcLastError = "Background resume failed (\(result)); retrying."
-                self.logmsg("lifecycle foreground: resume failed (\(result)); scheduling retry")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self, self.sceneIsActive, self.dsready,
-                          !self.backgroundSuspendInFlight, !self.lifecycleTeardownInFlight else { return }
-                    self.sceneResume.grantResume()
-                    self.resumeAfterBackground()
+                self.carrierResumeAttempts += 1
+                let canRetry = ds_mte_carrier_only() == 0 && self.carrierResumeAttempts < 2
+                if canRetry {
+                    // Keep wasRcReadyBeforeLifecycle so the next foreground event /
+                    // retry still rebuilds RemoteCall instead of dropping it until
+                    // respring/reboot.
+                    self.rcLastError = "Background resume failed (\(result)); retrying."
+                    self.logmsg("lifecycle foreground: resume failed (\(result)); scheduling retry")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        guard let self, self.sceneIsActive, self.dsready,
+                              !self.backgroundSuspendInFlight, !self.lifecycleTeardownInFlight else { return }
+                        self.sceneResume.grantResume()
+                        self.resumeAfterBackground()
+                    }
+                } else {
+                    self.carrierNeedsResume = false
+                    self.carrierResumeAttempts = 0
+                    self.rcLastError = "Background carrier resume failed (\(result)); reinitializing exploit."
+                    self.logmsg("lifecycle foreground: resume failed (\(result)); full reinit required")
+                    self.teardownForLifecycle(reason: "carrier-resume-failed", reinitAfter: true)
                 }
                 return
             }
+            self.carrierNeedsResume = false
+            self.carrierResumeAttempts = 0
             if self.wasRcReadyBeforeLifecycle {
                 self.wasRcReadyBeforeLifecycle = false
                 self.logmsg("lifecycle foreground: carrier resumed (\(result)); reinitializing RemoteCall only")
@@ -859,6 +1048,7 @@ final class laramgr: ObservableObject {
         fflush(stdout)
         sceneIsActive = true
         appInBackground = false
+        daemonBackgroundSuppressed = false
         if showrespring {
             showrespring = false
             logmsg("(respring) overlay cleared on foreground")
@@ -868,10 +1058,55 @@ final class laramgr: ObservableObject {
             return
         }
         guard !lifecycleTeardownInFlight, !sceneResume.running else { return }
-        // Foreground may activate the socket carrier again. If the exploit was
-        // still initializing while backgrounded it may have completed on the
-        // ANE fallback; the resume below restores the socket carrier if needed.
+        // Foreground may have arrived while background cleanup was still
+        // completing (or before it set rcClosedForBackground). Reopen the
+        // RemoteCall gate now on the final active pass so a fast tab-out/tab-in
+        // does not leave new RC init blocked behind a stale background flag.
+        USBDebugServer.shared.noteForeground()
+        // Foreground may activate the socket carrier again and must reopen the
+        // CHRemote gate that background teardown quiesced.
         ds_clear_carrier_suspension()
+        cy_resume_external_proc()
+        var carrierResumedThisActivation = false
+
+        if dsready && carrierNeedsResume {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let rr = ds_resume_carrier()
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            print(String(format: "[lifecycle] foreground carrier resume=%d resume_ms=%.1f", rr, ms))
+            fflush(stdout)
+            if rr == 0 {
+                carrierNeedsResume = false
+                carrierResumeAttempts = 0
+                carrierResumedThisActivation = true
+                logmsg("lifecycle foreground: carrier resumed/restored")
+            } else {
+                carrierResumeAttempts += 1
+                let canRetry = ds_mte_carrier_only() == 0 && carrierResumeAttempts < 2
+                if canRetry {
+                    rcLastError = "Kernel carrier resume failed (\(rr)); retrying."
+                    logmsg("lifecycle foreground: carrier resume failed (\(rr)); scheduling retry")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        guard let self, self.sceneIsActive, self.dsready,
+                              !self.backgroundSuspendInFlight, !self.lifecycleTeardownInFlight else { return }
+                        self.handleSceneBecameActive()
+                    }
+                } else {
+                    carrierNeedsResume = false
+                    carrierResumeAttempts = 0
+                    rcLastError = "Kernel carrier could not be resumed safely (\(rr)); reinitializing exploit."
+                    logmsg("lifecycle foreground: carrier resume failed (\(rr)); full reinit required")
+                    teardownForLifecycle(reason: "carrier-resume-failed", reinitAfter: true)
+                }
+                return
+            }
+        } else if dsrunning && !dsready {
+            // Exploit initialization is still running; allow krw_init to set
+            // up the carrier again now that the suspension flag is cleared.
+            carrierNeedsResume = false
+            carrierResumeAttempts = 0
+        }
+
         // Never rerun ds_run() on foreground: only reopen the socket carrier
         // and reinitialize RemoteCall if it was active before suspension.
         if dsready {
@@ -881,21 +1116,24 @@ final class laramgr: ObservableObject {
                     let why = proc.isBroken ? "RemoteCall session broken" : "SpringBoard pid \(pid) gone"
                     rebuildStaleRemoteCall(proc, reason: why)
                 } else {
-                    cy_resume_external_proc()
+                    wasRcReadyBeforeLifecycle = false
+                    carrierNeedsResume = false
                     logmsg("lifecycle foreground: preserving exploit and RemoteCall")
                 }
             } else {
                 // Fast foreground resume: ds_resume_carrier switches to the
                 // already-initialized Terminus ANE-direct runtime (or reopens
-                // the socket carrier) without ds_run/proc-walk. Run it directly
-                // on main (sub-ms) instead of queueing behind cleanup work.
+                // the socket carrier) without ds_run/proc-walk. Avoid a second
+                // main-thread resume when the carrier block above already ran.
                 sceneResume.invalidate(suspended: false)
                 let t0 = CFAbsoluteTimeGetCurrent()
-                let rr = ds_resume_carrier()
+                let rr: Int32 = carrierResumedThisActivation ? 0 : ds_resume_carrier()
                 let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                 print(String(format: "[lifecycle] fast resume carrier=%d hadRc=%d resume_ms=%.1f", rr, wasRcReadyBeforeLifecycle ? 1 : 0, ms))
                 fflush(stdout)
                 if rr == 0 {
+                    carrierNeedsResume = false
+                    carrierResumeAttempts = 0
                     if wasRcReadyBeforeLifecycle {
                         wasRcReadyBeforeLifecycle = false
                         if ds_hw_mte_enabled() != 0 {
@@ -908,12 +1146,22 @@ final class laramgr: ObservableObject {
                         logmsg("lifecycle foreground: fast resume ok; exploit preserved")
                     }
                 } else {
-                    rcLastError = "Background resume failed (\(rr)); retrying."
-                    logmsg("lifecycle foreground: fast resume failed (\(rr)); scheduling retry")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                        guard let self, self.sceneIsActive, self.dsready,
-                              !self.backgroundSuspendInFlight, !self.lifecycleTeardownInFlight else { return }
-                        self.handleSceneBecameActive()
+                    carrierResumeAttempts += 1
+                    let canRetry = ds_mte_carrier_only() == 0 && carrierResumeAttempts < 2
+                    if canRetry {
+                        rcLastError = "Background resume failed (\(rr)); retrying."
+                        logmsg("lifecycle foreground: fast resume failed (\(rr)); scheduling retry")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                            guard let self, self.sceneIsActive, self.dsready,
+                                  !self.backgroundSuspendInFlight, !self.lifecycleTeardownInFlight else { return }
+                            self.handleSceneBecameActive()
+                        }
+                    } else {
+                        carrierNeedsResume = false
+                        carrierResumeAttempts = 0
+                        rcLastError = "Kernel carrier could not be resumed safely (\(rr)); reinitializing exploit."
+                        logmsg("lifecycle foreground: fast resume failed (\(rr)); full reinit required")
+                        teardownForLifecycle(reason: "carrier-resume-failed", reinitAfter: true)
                     }
                 }
             }
@@ -935,6 +1183,9 @@ final class laramgr: ObservableObject {
         wasDsReadyBeforeLifecycle = false
         let reinitRc = wasRcReadyBeforeLifecycle
         wasRcReadyBeforeLifecycle = false
+        // A foreground reinit must be allowed to create a new socket carrier
+        // even if an earlier teardown set the background suspension flag.
+        ds_clear_carrier_suspension()
         logmsg("lifecycle foreground reinit (rc=\(reinitRc))")
         run { [weak self] success in
             guard let self else { return }
@@ -1470,7 +1721,10 @@ final class laramgr: ObservableObject {
             sbProc = nil
             setRcReady(false)
             cleanupQueue.async {
-                USBDebugServer.shared.withRCOperationLock { stale.destroy() }
+                USBDebugServer.shared.withRCOperationLock {
+                    ch_remote_set_session(nil)
+                    stale.destroy()
+                }
             }
         } else if sbProc == nil, rcready {
             setRcReady(false)

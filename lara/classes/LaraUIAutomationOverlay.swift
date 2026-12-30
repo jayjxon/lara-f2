@@ -78,8 +78,6 @@ final class LaraUIAutomationOverlay {
     private var actionGeneration: UInt64 = 0
     private var lastError: String?
 
-    private let topPath = "/tmp/lara_ui_overlay_top.png"
-    private let actionPath = "/tmp/lara_ui_overlay_action.png"
     private let renderScale: CGFloat = 2.0
 
     private init() {
@@ -97,88 +95,121 @@ final class LaraUIAutomationOverlay {
     }
 
     func setMasterEnabled(_ enabled: Bool) {
+        if Thread.isMainThread {
+            // Never block lara's main thread on RemoteCall polling; apply the
+            // remote overlay update on a worker queue.
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.setMasterEnabled(enabled)
+            }
+            return
+        }
         if enabled {
             lock.lock()
             let shouldEnsure = sessionActive && sessionEnabled
             lock.unlock()
             if shouldEnsure { _ = USBDebugServer.shared.ensureOverlaySpringBoardSession() }
         }
-        lock.lock()
-        defer { lock.unlock() }
-        masterEnabled = enabled
-        if !enabled {
-            hideWindowLocked()
-        } else if sessionActive && sessionEnabled, let geo = lastGeometry {
-            _ = showTopBarLocked(geometry: geo)
+        guard ch_remote_begin_operation() else {
+            if !enabled {
+                lock.lock()
+                masterEnabled = false
+                publish()
+                lock.unlock()
+            }
+            return
         }
-        publish()
+        defer { ch_remote_end_operation() }
+        USBDebugServer.shared.withRCOperationLock {
+            lock.lock()
+            defer { lock.unlock() }
+            masterEnabled = enabled
+            if !enabled {
+                hideWindowLocked()
+            } else if sessionActive && sessionEnabled, let geo = lastGeometry {
+                _ = showTopBarLocked(geometry: geo)
+            }
+            publish()
+        }
     }
 
     @discardableResult
     func beginSession(enabled: Bool, geometry: AutomationOverlayGeometry?, ttlSeconds: Double) -> [String: Any] {
+        var preensureOK = true
         if enabled && masterEnabled {
-            _ = USBDebugServer.shared.ensureOverlaySpringBoardSession()
+            preensureOK = USBDebugServer.shared.ensureOverlaySpringBoardSession()
         }
         guard ch_remote_begin_operation() else {
             lock.lock()
             sessionActive = true
             sessionEnabled = false
+            actionGeneration &+= 1
             lastError = "RemoteCall session is draining/unavailable"
             lock.unlock()
             return statusObject()
         }
         defer { ch_remote_end_operation() }
-        lock.lock()
-        defer { lock.unlock() }
-        sessionActive = true
-        sessionEnabled = enabled && masterEnabled
-        actionGeneration &+= 1
-        lastError = nil
-        if let geometry { lastGeometry = geometry }
-        if sessionEnabled, let geo = geometry {
-            _ = showTopBarLocked(geometry: geo)
-            _ = showActionLocked(kind: "session",
-                                 label: "UI AUTOMATION SESSION STARTED (\(Int(ttlSeconds))s)",
-                                 provider: "",
-                                 geometry: geo,
-                                 x1: 0, y1: 0, x2: 0, y2: 0, duration: nil)
-        } else {
-            hideWindowLocked()
+        USBDebugServer.shared.withRCOperationLock {
+            lock.lock()
+            defer { lock.unlock() }
+            sessionActive = true
+            sessionEnabled = enabled && masterEnabled
+            actionGeneration &+= 1
+            lastError = nil
+            if let geometry { lastGeometry = geometry }
+            if sessionEnabled, let geo = geometry, preensureOK {
+                _ = showTopBarLocked(geometry: geo)
+                _ = showActionLocked(kind: "session",
+                                     label: "UI AUTOMATION SESSION STARTED (\(Int(ttlSeconds))s)",
+                                     provider: "",
+                                     geometry: geo,
+                                     x1: 0, y1: 0, x2: 0, y2: 0, duration: nil)
+            } else {
+                if sessionEnabled && !preensureOK {
+                    lastError = "SpringBoard RemoteCall session unavailable for overlay"
+                }
+                hideWindowLocked()
+            }
+            publish()
         }
-        publish()
         return statusObject()
     }
 
     func endSession() {
-        lock.lock()
-        defer { lock.unlock() }
-        if !sessionActive && !windowShown && !topVisible && !actionVisible && captureHideDepth == 0 {
+        USBDebugServer.shared.withRCOperationLock {
+            lock.lock()
+            defer { lock.unlock() }
+            if !sessionActive && !windowShown && !topVisible && !actionVisible && captureHideDepth == 0 {
+                lastGeometry = nil
+                return
+            }
+            sessionActive = false
+            sessionEnabled = false
+            actionGeneration &+= 1
+            captureHideDepth = 0
+            topVisible = false
+            actionVisible = false
+            hideWindowLocked()
             lastGeometry = nil
-            return
+            publish()
         }
-        sessionActive = false
-        sessionEnabled = false
-        actionGeneration &+= 1
-        captureHideDepth = 0
-        topVisible = false
-        actionVisible = false
-        hideWindowLocked()
-        lastGeometry = nil
-        publish()
     }
 
     func setSessionEnabled(_ enabled: Bool, geometry: AutomationOverlayGeometry?) {
         if enabled { _ = preensureIfNeeded(requireActive: true) }
-        lock.lock()
-        defer { lock.unlock() }
-        sessionEnabled = enabled && masterEnabled
-        if let geometry { lastGeometry = geometry }
-        if sessionEnabled, sessionActive, let geo = lastGeometry {
-            _ = showTopBarLocked(geometry: geo)
-        } else {
-            hideWindowLocked()
+        guard ch_remote_begin_operation() else { return }
+        defer { ch_remote_end_operation() }
+        USBDebugServer.shared.withRCOperationLock {
+            lock.lock()
+            defer { lock.unlock() }
+            sessionEnabled = enabled && masterEnabled
+            if let geometry { lastGeometry = geometry }
+            if sessionEnabled, sessionActive, let geo = lastGeometry {
+                _ = showTopBarLocked(geometry: geo)
+            } else {
+                hideWindowLocked()
+            }
+            publish()
         }
-        publish()
     }
 
     /// Show a transient action overlay. `label` is a safe description (never
@@ -198,42 +229,61 @@ final class LaraUIAutomationOverlay {
         guard preensureIfNeeded(requireActive: true) else { return false }
         guard ch_remote_begin_operation() else { return false }
         defer { ch_remote_end_operation() }
-        lock.lock()
-        defer { lock.unlock() }
-        guard sessionActive, sessionEnabled, masterEnabled, captureHideDepth == 0 else { return false }
-        return showActionLocked(kind: kind, label: label, provider: provider,
-                                geometry: geometry, x1: x1, y1: y1, x2: x2, y2: y2,
-                                duration: duration)
+        return USBDebugServer.shared.withRCOperationLock {
+            lock.lock()
+            defer { lock.unlock() }
+            guard sessionActive, sessionEnabled, masterEnabled, captureHideDepth == 0 else { return false }
+            return showActionLocked(kind: kind, label: label, provider: provider,
+                                    geometry: geometry, x1: x1, y1: y1, x2: x2, y2: y2,
+                                    duration: duration)
+        }
     }
 
     func clearAction() {
-        lock.lock()
-        defer { lock.unlock() }
-        actionGeneration &+= 1
-        hideActionViewLocked()
+        guard ch_remote_begin_operation() else {
+            USBDebugServer.shared.withRCOperationLock {
+                lock.lock()
+                actionGeneration &+= 1
+                actionVisible = false
+                lock.unlock()
+            }
+            return
+        }
+        defer { ch_remote_end_operation() }
+        USBDebugServer.shared.withRCOperationLock {
+            lock.lock()
+            defer { lock.unlock() }
+            actionGeneration &+= 1
+            hideActionViewLocked()
+        }
     }
 
     /// Hide the whole overlay window during a clean screenshot. Returns true
     /// when this call hid it and the caller must call endScreenshotHide(true).
     func beginScreenshotHide(includeOverlay: Bool) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if includeOverlay { return false }
-        captureHideDepth += 1
-        if windowShown { hideWindowLocked() }
-        return true
+        return USBDebugServer.shared.withRCOperationLock {
+            lock.lock()
+            defer { lock.unlock() }
+            if includeOverlay { return false }
+            captureHideDepth += 1
+            if windowShown { hideWindowLocked() }
+            return true
+        }
     }
 
     func endScreenshotHide(_ hid: Bool) {
         guard hid else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        captureHideDepth = max(0, captureHideDepth - 1)
-        guard captureHideDepth == 0, sessionActive, sessionEnabled, masterEnabled,
-              let geo = lastGeometry, isWindowReadyLocked(pid: remotePid) else { return }
-        _ = showWindowLocked(geometry: geo)
-        if topVisible { _ = ch_r_msg2_main(topViewPtr, "setHidden:", 0, 0, 0, 0) }
-        if actionVisible { _ = ch_r_msg2_main(actionViewPtr, "setHidden:", 0, 0, 0, 0) }
+        USBDebugServer.shared.withRCOperationLock {
+            lock.lock()
+            defer { lock.unlock() }
+            captureHideDepth = max(0, captureHideDepth - 1)
+            guard !ch_remote_is_quiesced(),
+                  captureHideDepth == 0, sessionActive, sessionEnabled, masterEnabled,
+                  let geo = lastGeometry, isWindowReadyLocked(pid: remotePid) else { return }
+            _ = showWindowLocked(geometry: geo)
+            if topVisible { _ = ch_r_msg2_main(topViewPtr, "setHidden:", 0, 0, 0, 0) }
+            if actionVisible { _ = ch_r_msg2_main(actionViewPtr, "setHidden:", 0, 0, 0, 0) }
+        }
     }
 
     func statusObject() -> [String: Any] {
@@ -262,9 +312,34 @@ final class LaraUIAutomationOverlay {
         // No Combine publisher is needed; status is read from RPCs on demand.
     }
 
+    private func currentRemotePid() -> Int32 {
+        guard let proc = ch_remote_get_session(),
+              proc.isTargetAlive, !proc.isBroken, !ch_remote_session_is_broken() else { return 0 }
+        return Int32(proc.pid)
+    }
+
+    private func remoteMatchesLocked(_ pid: Int32) -> Bool {
+        return pid > 0 && currentRemotePid() == pid
+    }
+
+    private func dropWindowPointersLocked() {
+        windowPtr = 0
+        topViewPtr = 0
+        actionViewPtr = 0
+        topVisible = false
+        actionVisible = false
+        windowShown = false
+        remotePid = 0
+    }
+
     private func hideWindowLocked() {
         guard windowPtr != 0 else {
             windowShown = false
+            return
+        }
+        guard !ch_remote_is_quiesced(), remoteMatchesLocked(remotePid) else {
+            // Never message a stale/quiesced SpringBoard object.
+            dropWindowPointersLocked()
             return
         }
         _ = ch_r_msg2_main(windowPtr, "setHidden:", 1, 0, 0, 0)
@@ -272,33 +347,39 @@ final class LaraUIAutomationOverlay {
     }
 
     private func hideActionViewLocked() {
-        if actionViewPtr != 0 { _ = ch_r_msg2_main(actionViewPtr, "setHidden:", 1, 0, 0, 0) }
+        guard actionViewPtr != 0 else {
+            actionVisible = false
+            return
+        }
+        guard !ch_remote_is_quiesced(), remoteMatchesLocked(remotePid) else {
+            actionViewPtr = 0
+            actionVisible = false
+            return
+        }
+        _ = ch_r_msg2_main(actionViewPtr, "setHidden:", 1, 0, 0, 0)
         actionVisible = false
     }
 
     private func isWindowReadyLocked(pid: Int32) -> Bool {
-        guard pid > 0, pid == remotePid, windowPtr != 0, topViewPtr != 0, actionViewPtr != 0 else { return false }
+        guard pid > 0, pid == remotePid, remoteMatchesLocked(pid),
+              windowPtr != 0, topViewPtr != 0, actionViewPtr != 0 else { return false }
         return ch_r_responds(windowPtr, "setHidden:")
     }
 
     private func ensureWindowLocked(geometry: AutomationOverlayGeometry) -> Bool {
         // Callers pre-ensure the SpringBoard session outside the overlay lock.
-        let pid = Int32(ch_remote_get_session()?.pid ?? 0)
+        let pid = currentRemotePid()
         guard pid > 0 else {
             lastError = "SpringBoard RemoteCall session unavailable for overlay"
             return false
         }
         if pid != remotePid {
             // Old SpringBoard is gone; drop stale pointers without touching it.
+            dropWindowPointersLocked()
             remotePid = pid
-            windowPtr = 0
-            topViewPtr = 0
-            actionViewPtr = 0
-            topVisible = false
-            actionVisible = false
-            windowShown = false
         }
         if isWindowReadyLocked(pid: pid) {
+            lastGeometry = geometry
             updateFramesLocked(geometry: geometry)
             return true
         }
@@ -322,16 +403,43 @@ final class LaraUIAutomationOverlay {
                     }
                 }
             }
+            if scene == 0 {
+                let connected = ch_r_msg2_main(app, "connectedScenes", 0, 0, 0, 0)
+                if connected != 0 {
+                    let anyScene = ch_r_msg2_main(connected, "anyObject", 0, 0, 0, 0)
+                    if anyScene != 0 { scene = anyScene }
+                }
+            }
         }
         if scene == 0 {
             let wsCls = ch_r_class("SBMainWorkspace")
             if wsCls != 0 {
                 let ws = ch_r_msg2_main(wsCls, "sharedInstance", 0, 0, 0, 0)
-                if ws != 0 { scene = ch_r_msg2_main(ws, "mainWindowScene", 0, 0, 0, 0) }
+                if ws != 0 {
+                    for sel in ["mainWindowScene", "_mainWindowScene", "activeWindowScene"] {
+                        let candidate = ch_r_msg2_main(ws, sel, 0, 0, 0, 0)
+                        if candidate != 0 { scene = candidate; break }
+                    }
+                }
+            }
+        }
+        if scene == 0 {
+            let mgrCls = ch_r_class("SBWindowSceneManager")
+            if mgrCls != 0 {
+                let mgr = ch_r_msg2_main(mgrCls, "sharedInstance", 0, 0, 0, 0)
+                if mgr != 0 {
+                    for sel in ["mainWindowScene", "activeWindowScene", "_mainWindowScene"] {
+                        let candidate = ch_r_msg2_main(mgr, sel, 0, 0, 0, 0)
+                        if candidate != 0 { scene = candidate; break }
+                    }
+                }
             }
         }
         guard scene != 0 else {
-            lastError = "SpringBoard main window scene unavailable"
+            // While the lock screen owns the display there may be no scene
+            // attached to SpringBoard's UIApplication yet. Defer creation and
+            // retry on the next action instead of failing the automation call.
+            lastError = "SpringBoard window scene unavailable (deferred)"
             return false
         }
         let winCls = ch_r_class("UIWindow")
@@ -339,7 +447,11 @@ final class LaraUIAutomationOverlay {
         let alloc = ch_r_msg2_main(winCls, "alloc", 0, 0, 0, 0)
         guard alloc != 0 else { lastError = "UIWindow alloc failed"; return false }
         let win = ch_r_msg2_main(alloc, "initWithWindowScene:", scene, 0, 0, 0)
-        guard win != 0 else { lastError = "UIWindow init failed"; return false }
+        guard win != 0 else {
+            _ = ch_r_msg2_main(alloc, "release", 0, 0, 0, 0)
+            lastError = "UIWindow init failed"
+            return false
+        }
 
         var frame = CGRect(x: 0, y: 0, width: geometry.width, height: geometry.height)
         withUnsafePointer(to: &frame) { ptr in
@@ -355,8 +467,8 @@ final class LaraUIAutomationOverlay {
         _ = ch_r_msg2_main(win, "setOpaque:", 0, 0, 0, 0)
         _ = ch_r_msg2_main(win, "setUserInteractionEnabled:", 0, 0, 0, 0)
         _ = ch_r_msg2_main(win, "setHidden:", 1, 0, 0, 0)
-        // Retain the window for the lifetime of this SpringBoard process.
-        _ = ch_r_msg2_main(win, "retain", 0, 0, 0, 0)
+        // +1 from initWithWindowScene: keeps the window alive for the lifetime
+        // of this SpringBoard process (released only with the process).
 
         let imageViewCls = ch_r_class("UIImageView")
         guard imageViewCls != 0 else { lastError = "UIImageView class unavailable"; return false }
@@ -370,12 +482,15 @@ final class LaraUIAutomationOverlay {
             if clear != 0 { _ = ch_r_msg2_main(v, "setBackgroundColor:", clear, 0, 0, 0) }
             _ = ch_r_msg2_main(v, "setHidden:", 1, 0, 0, 0)
             _ = ch_r_msg2_main(win, "addSubview:", v, 0, 0, 0)
+            // addSubview: retained it; drop our +1 on the main thread.
+            _ = ch_r_msg2_main(v, "release", 0, 0, 0, 0)
             return v
         }
         let top = makeImageView()
         let action = makeImageView()
         guard top != 0, action != 0 else {
             _ = ch_r_msg2_main(win, "setHidden:", 1, 0, 0, 0)
+            _ = ch_r_msg2_main(win, "release", 0, 0, 0, 0)
             lastError = "overlay UIImageView creation failed"
             return false
         }
@@ -407,6 +522,7 @@ final class LaraUIAutomationOverlay {
 
     private func showWindowLocked(geometry: AutomationOverlayGeometry) -> Bool {
         guard windowPtr != 0 else { return false }
+        lastGeometry = geometry
         updateFramesLocked(geometry: geometry)
         _ = ch_r_msg2_main(windowPtr, "setHidden:", 0, 0, 0, 0)
         windowShown = true
@@ -415,18 +531,13 @@ final class LaraUIAutomationOverlay {
 
     private func showTopBarLocked(geometry: AutomationOverlayGeometry) -> Bool {
         guard ensureWindowLocked(geometry: geometry), let data = renderTopBar(geometry: geometry) else { return false }
-        guard USBDebugServer.shared.automationOverlayWriteTargetFile(topPath, data) else {
-            lastError = "could not write overlay image to SpringBoard"
+        let image = USBDebugServer.shared.automationOverlayCreateImage(data)
+        guard image != 0 else {
+            lastError = "SpringBoard could not create top bar image"
             return false
         }
-        guard let image = createImageLocked(path: topPath) else {
-            lastError = "SpringBoard could not load top bar image"
-            return false
-        }
-        let imageViewCls = ch_r_class("UIImageView")
-        _ = imageViewCls
         _ = ch_r_msg2_main(topViewPtr, "setImage:", image, 0, 0, 0)
-        ch_r_release(image)
+        _ = ch_r_msg2_main(image, "release", 0, 0, 0, 0)
         _ = ch_r_msg2_main(topViewPtr, "setHidden:", 0, 0, 0, 0)
         topVisible = true
         _ = showWindowLocked(geometry: geometry)
@@ -442,18 +553,15 @@ final class LaraUIAutomationOverlay {
               let data = renderAction(kind: kind, label: label, provider: provider,
                                       geometry: geometry, x1: x1, y1: y1, x2: x2, y2: y2,
                                       duration: duration) else { return false }
-        guard USBDebugServer.shared.automationOverlayWriteTargetFile(actionPath, data) else {
-            lastError = "could not write action overlay to SpringBoard"
-            return false
-        }
-        guard let image = createImageLocked(path: actionPath) else {
-            lastError = "SpringBoard could not load action overlay image"
+        let image = USBDebugServer.shared.automationOverlayCreateImage(data)
+        guard image != 0 else {
+            lastError = "SpringBoard could not create action overlay image"
             return false
         }
         actionGeneration &+= 1
         let generation = actionGeneration
         _ = ch_r_msg2_main(actionViewPtr, "setImage:", image, 0, 0, 0)
-        ch_r_release(image)
+        _ = ch_r_msg2_main(image, "release", 0, 0, 0, 0)
         _ = ch_r_msg2_main(actionViewPtr, "setHidden:", 0, 0, 0, 0)
         actionVisible = true
         _ = showWindowLocked(geometry: geometry)
@@ -465,26 +573,18 @@ final class LaraUIAutomationOverlay {
     }
 
     private func clearActionIfGeneration(_ generation: UInt64) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation == actionGeneration, sessionActive else { return }
-        if captureHideDepth == 0 {
-            hideActionViewLocked()
-        } else {
-            actionVisible = true
+        guard ch_remote_begin_operation() else { return }
+        defer { ch_remote_end_operation() }
+        USBDebugServer.shared.withRCOperationLock {
+            lock.lock()
+            defer { lock.unlock() }
+            guard generation == actionGeneration, sessionActive else { return }
+            if captureHideDepth == 0 {
+                hideActionViewLocked()
+            } else {
+                actionVisible = true
+            }
         }
-    }
-
-    private func createImageLocked(path: String) -> UInt64? {
-        let ns = ch_r_nsstr_retained(path)
-        guard ns != 0 else { return nil }
-        defer { ch_r_release(ns) }
-        let cls = ch_r_class("UIImage")
-        guard cls != 0 else { return nil }
-        let alloc = ch_r_msg2_main(cls, "alloc", 0, 0, 0, 0)
-        guard alloc != 0 else { return nil }
-        let image = ch_r_msg2_main(alloc, "initWithContentsOfFile:", ns, 0, 0, 0)
-        return image != 0 ? image : nil
     }
 
     // MARK: Rendering (in lara)

@@ -21,6 +21,9 @@ void ch_remote_set_session(RemoteCall * _Nullable proc);
 RemoteCall * _Nullable ch_remote_get_session(void);
 bool ch_remote_begin_operation(void);
 void ch_remote_end_operation(void);
+bool ch_remote_is_quiesced(void);
+void ch_remote_lock_rc(void);
+void ch_remote_unlock_rc(void);
 #endif
 
 int remote_call_current_pid(void);

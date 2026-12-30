@@ -68,8 +68,14 @@ before closing lara.
   `closeForBackground: true` (closing the RemoteCall init gate and advancing the
   daemon session generation), then the normal scene background handler tears
   down SpringBoard/YouTube RemoteCall sessions and suspends/tears down the
-  socket carrier under the shared `rcOpLock`. In daemon-suppressed mode, UI
-  sessions and daemon RemoteCall sessions remain alive with the app.
+  socket carrier under the shared `rcOpLock`. In daemon-suppressed mode the
+  scene handler calls `laramgr.noteDaemonBackgroundSuppressed(reason:)` instead
+  and returns immediately without blocking the main thread: SpringBoard /
+  daemon / extra RemoteCall sessions, the active UI automation session and
+  overlay, and the kernel carrier all stay alive, so `/v1/rpc` and UI
+  automation remain usable while another app is foreground. On foreground,
+  `handleSceneBecameActive()` sees the live session/carrier and preserves it
+  instead of resuming the carrier or reinitializing RemoteCall.
 - **Fail-closed:** if the daemon is enabled, not already failed closed, and the
   keepalive is not running while `UIApplication.shared.applicationState !=
   .active` (both `.inactive` and `.background`), `keepAliveFailedInBackground()`
@@ -238,11 +244,14 @@ Sessions are in-memory leases, not long-lived tokens:
   and restores screen preferences only after waiting for in-flight operations
   (`waitForOperations`) so a running tap/clipboard/screenshot cannot overlap
   preference restore.
-- **What remains best-effort:** an already-admitted action is not cancelled; it
-  finishes and its result is returned. On the main thread, `end`/`disable`
-  schedules the operation barrier + preference restore on a background queue
-  and returns before that restore completes (avoiding a main-thread deadlock
-  when an action needs `dispatch_sync(main)`); off-main callers wait in the
+- **What remains best-effort:** invalidation/end/expiry signals active input
+  automation to cancel promptly (releasing held touches/keys and restoring the
+  pasteboard, `typeText`/gestures return an error) while other already-admitted
+  actions finish normally. On the main thread, `end`/`disable` schedules the
+  operation barrier + preference restore on a background queue and returns
+  before that restore completes; while waiting it pumps the main run loop so a
+  running action that needs `dispatch_sync(main)` (geometry/clipboard) can
+  finish instead of deadlocking until timeout. Off-main callers wait in the
   barrier before returning. Expiry observed from a status/read query likewise
   invalidates immediately and schedules restore asynchronously rather than
   writing VFS preferences on the status path. If the process is killed, the
@@ -425,8 +434,8 @@ Mutating / lifecycle:
   default 0.8) → `{dispatched:true, verified:false, provider}`.
 - `ui.swipe {x1, y1, x2, y2, duration?, overlay?, sessionId}` (`duration`
   0.05...8.0 s, default 0.35) → `{dispatched:true, verified:false, provider}`.
-- `ui.typeText {text, overlay?, sessionId}` — rejects empty text, max 65,536
-  UTF-8 bytes. Direct path uses verified clipboard write + Cmd+V + previous-
+- `ui.typeText {text, overlay?, sessionId}` — rejects empty/NUL-containing
+  text, max 65,536 UTF-8 bytes. Direct path uses verified clipboard write + Cmd+V + previous-
   clipboard restore; SpringBoard fallback does main-thread changeCount/read-back
   verification, Cmd+V with key-up cleanup, and restores previous clipboard items
   after ~150 ms if changeCount still matches. Returns `{dispatched:true,
@@ -626,8 +635,9 @@ silently. The consumer Home usage is also unverified on iOS 27. Keyboard/consume
 events do not use the touch digitizer sender ID. Partial failures send
 best-effort key-up / touch-up cleanup (both direct and SpringBoard fallback,
 including swipe move failures and Cmd+V modifier release); gesture sleeps are
-interruptible (`EINTR`-safe) deadline loops, and lifecycle teardown signals
-active fallback gestures to release input and exit promptly instead of holding
+interruptible (`EINTR`-safe) deadline loops, and lifecycle teardown/session
+invalidation signals active direct and SpringBoard-fallback gestures/typing to
+release input (and restore the pasteboard) and exit promptly instead of holding
 `rcOpLock` across a long sleep.
 
 Gesture calls serialize on a gesture lock separate from HID state and clipboard
@@ -794,6 +804,70 @@ actions. `ui.capabilities.appControlAvailable` reports lara's API/selector
 presence only; `openURLSupported`/`openURLProvider` describe the direct path
 (`workspace`, `uiapplication`, or `none`). All of these require a valid session
 and refresh it.
+
+### High-level UI helpers (find/snapshot/wait/tap/text)
+
+The UI tree RPCs (`ui.accessibilityTree`, `ui.find`, `ui.snapshot`,
+`ui.waitForLabel`, `ui.waitForTreeChange`, `ui.tapLabel`, `ui.scrollToLabel`,
+`ui.setText`) share the enriched flat AXElement tree. Nodes include `index`,
+`inScreen`, `clipped`, `fullyOnScreen`, `scrollable`, `tappable`, `hittable`,
+`actions`, `textEntry`, `secure`, and (when AXRuntime exposes it) `placeholder`.
+The tree signature covers role, label, value, identifier, placeholder,
+secure/textEntry flags, rounded frame, selected/visible/enabled/focused flags,
+firstResponder, and application name. `firstResponder`/`firstResponderIndex`
+identify the one focused text-entry node. Keyboard detection combines AX keyboard-role nodes, a
+label/key-shape heuristic in the lower screen region, and reports
+`keyboardDetection` (`"ax_keyboard_role"` or `"heuristic_keyboard_keys"`),
+`keyboardKeyCount` and `keyboardConfidence`. If lara geometry is unavailable the
+tree does not invent a screen size: `screen.valid` is false and screen bounds
+are inferred from observed node frames (`screen.source:"inferred_from_tree"`).
+
+Label waits/taps/scrolling match only **visible, enabled, on-screen** nodes;
+`scrollToLabel` re-checks the session lease and a captured cancellation token on
+every iteration and re-reads current status/geometry before each swipe.
+`waitForLabel` accepts optional `maxDepth` (1...10) and `maxNodes` (1...1000).
+`ui.setText` requires at least one matcher (`label`/`role`/`value`/`identifier`/
+`contains`), rejects non-text targets and positive-frame violations, re-reads
+status after tapping, verifies that the target field was cleared before typing
+(aborting if an observable clear failed), and reports `verified:true` only when
+the same target field's value exactly equals `text` (placeholder values exposed
+by AXRuntime are treated as empty). `ui.clearText` verifies the focused/target
+field's own value and reports `verificationObservable`; it surfaces key-provider
+failures/cancellation and uses the target field's length for bounded fallback
+deletes. `ui.hideKeyboard` sends no keys when the keyboard is not confirmed
+visible (truncated/low-confidence detection reports `alreadyHidden:false`,
+`verified:false`); it sends Escape and only optionally sends Return
+(`allowReturn:true`) when a focused/single-line text field is present (still
+avoid on forms you do not want submitted).
+
+`ui.typeText` supports `mode` `auto`/`paste`/`keys`. `auto` never retries a
+successful paste with keys when verification is unavailable (no duplicate
+typing); `keys` tries direct lara HID keys first (with shift for uppercase and
+symbols) and falls back to SpringBoard keys only if no characters were already
+sent. Verification checks the target field value (exact or suffix after typing)
+and reports `verified`/`verificationObservable`; secure fields are reported as
+unverified. `clipboardRestored` reflects the actual restore result and
+`clipboardRestoreError` is included when restoration failed.
+
+`app.launchAndWait`/`app.openURLAndWait` support `expectApplication`,
+`expectLabel`, `expectRole` (and `expectBundleId` for URLs), always initialize
+expectation state as unsatisfied when expectations are supplied, evaluate
+expectations independently of foreground change (so same-app URL openings can
+match), and return an error rather than `opened:true` when both URL providers
+fail. `app.relaunch` shares the protected-bundle list with `app.terminate`,
+requires confirmation when the app was running, and verifies a different
+foreground pid after relaunch (or a foreground launch when it was not running).
+
+`ui.screenshot` prefers native capture, falls back to SpringBoard RC only on
+failure, drains SpringBoard autoreleased intermediates with an explicit pool,
+releases SpringBoard UIImage objects on its main thread, and includes
+`screenState` plus a `stateWarning` when the screen appears locked/off.
+SpringBoard clipboard replace mode returns an opaque snapshot token stored
+server-side with pid/generation validation instead of passing a raw target
+pointer across calls; expired tokens are refused without messaging stale
+memory. `ui.getClipboard` adds `empty:true` for an empty pasteboard and while
+lara is backgrounded consults SpringBoard's pasteboard first instead of
+returning a stale lara-side view.
 
 ### Capabilities truthfulness
 

@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import Combine
 
 struct ScreenTimeRestrictionItem: Identifiable {
     let identifier: String
@@ -65,6 +67,172 @@ struct ScreenTimeDowntimeInfo {
     var policyWarning: String
     var policyCategories: [String]
     var policyCategoriesVersion2: [String]
+}
+
+struct ScreenTimeAppOverrideItem: Identifiable {
+    let identifier: String
+    let rowToken: String
+    let apps: [String]
+    let hasExpiration: Bool
+    let expirationEpoch: TimeInterval
+
+    var id: String { rowToken.isEmpty ? identifier : rowToken }
+}
+
+struct ScreenTimeInstalledApp: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let bundleID: String
+    let isSystem: Bool
+    let icon: UIImage?
+
+    static func == (lhs: ScreenTimeInstalledApp, rhs: ScreenTimeInstalledApp) -> Bool {
+        lhs.id == rhs.id
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+}
+
+final class ScreenTimeAppCatalog: ObservableObject {
+    static let shared = ScreenTimeAppCatalog()
+
+    @Published private(set) var apps: [ScreenTimeInstalledApp] = []
+    @Published private(set) var isLoading = false
+    @Published private(set) var hasScanned = false
+
+    private var lookup: [String: ScreenTimeInstalledApp] = [:]
+    private let queue = DispatchQueue(label: "com.roooot.lara.screentime.appcatalog", qos: .userInitiated)
+
+    private init() {}
+
+    func app(bundleID: String) -> ScreenTimeInstalledApp? {
+        if let exact = lookup[bundleID] { return exact }
+        return lookup[bundleID.lowercased()]
+    }
+
+    func loadIfNeeded() {
+        if hasScanned || isLoading { return }
+        isLoading = true
+        queue.async {
+            let scanned = ScreenTimeAppCatalog.scanInstalledApps()
+            DispatchQueue.main.async {
+                var map: [String: ScreenTimeInstalledApp] = [:]
+                for app in scanned {
+                    map[app.bundleID] = app
+                    map[app.bundleID.lowercased()] = app
+                }
+                self.apps = scanned
+                self.lookup = map
+                self.isLoading = false
+                self.hasScanned = true
+            }
+        }
+    }
+
+    private static func icon(in appPath: String, info: [String: Any]) -> UIImage? {
+        var names: [String] = []
+        if let icons = info["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any] {
+            if let files = primary["CFBundleIconFiles"] as? [String] {
+                names.append(contentsOf: files)
+            }
+            if let name = primary["CFBundleIconName"] as? String {
+                names.append(name)
+            }
+        }
+        if let files = info["CFBundleIconFiles"] as? [String] {
+            names.append(contentsOf: files)
+        }
+        if let file = info["CFBundleIconFile"] as? String {
+            names.append(file)
+        }
+        for name in names.reversed() {
+            let base = appPath + "/" + name
+            for candidate in [base, base + "@2x.png", base + ".png", base + "@3x.png"] {
+                if let image = UIImage(contentsOfFile: candidate) { return image }
+            }
+        }
+        return nil
+    }
+
+    private static func scanInstalledApps() -> [ScreenTimeInstalledApp] {
+        let fm = FileManager.default
+        var found: [String: ScreenTimeInstalledApp] = [:]
+
+        func inspect(path: String, fallbackName: String, isSystemPath: Bool) {
+            let infoPath = path + "/Info.plist"
+            guard let info = NSDictionary(contentsOfFile: infoPath) as? [String: Any],
+                  let bundleID = info["CFBundleIdentifier"] as? String,
+                  !bundleID.isEmpty else { return }
+            if found[bundleID] != nil { return }
+            let displayName = (info["CFBundleDisplayName"] as? String)
+                ?? (info["CFBundleName"] as? String)
+                ?? fallbackName
+            let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalName = name.isEmpty ? bundleID : name
+            let isSystem = isSystemPath || bundleID.hasPrefix("com.apple.")
+            let image = ScreenTimeAppCatalog.icon(in: path, info: info)
+            found[bundleID] = ScreenTimeInstalledApp(id: bundleID, name: finalName,
+                                                     bundleID: bundleID, isSystem: isSystem,
+                                                     icon: image)
+        }
+
+        // System applications live directly in /Applications.
+        if let apps = try? fm.contentsOfDirectory(atPath: "/Applications") {
+            for item in apps where item.hasSuffix(".app") {
+                inspect(path: "/Applications/" + item,
+                        fallbackName: (item as NSString).deletingPathExtension,
+                        isSystemPath: true)
+            }
+        }
+
+        // User-installed applications live in UUID folders under Bundle/Application.
+        let roots = [
+            "/private/var/containers/Bundle/Application",
+            "/var/containers/Bundle/Application"
+        ]
+        for root in roots {
+            guard let containers = try? fm.contentsOfDirectory(atPath: root) else { continue }
+            for container in containers {
+                let containerPath = root + "/" + container
+                guard let items = try? fm.contentsOfDirectory(atPath: containerPath) else { continue }
+                for item in items where item.hasSuffix(".app") {
+                    inspect(path: containerPath + "/" + item,
+                            fallbackName: (item as NSString).deletingPathExtension,
+                            isSystemPath: false)
+                }
+            }
+        }
+
+        return found.values.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+}
+
+struct ScreenTimeAppIconView: View {
+    let app: ScreenTimeInstalledApp?
+    var size: CGFloat = 34
+
+    var body: some View {
+        Group {
+            if let icon = app?.icon {
+                Image(uiImage: icon)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "app.dashed")
+                    .resizable()
+                    .scaledToFit()
+                    .padding(size * 0.16)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.23, style: .continuous))
+    }
 }
 
 private let screenTimeWeekdayNames = [
@@ -281,8 +449,42 @@ private func parseDowntimeInfo(_ dict: [String: Any]) -> ScreenTimeDowntimeInfo?
     )
 }
 
+private func parseOverrideItem(_ dict: [String: Any]) -> ScreenTimeAppOverrideItem? {
+    let identifier = screenTimeString(dict["identifier"])
+    if identifier.isEmpty { return nil }
+    let expiration: TimeInterval
+    if let number = dict["expirationEpoch"] as? NSNumber {
+        expiration = number.doubleValue
+    } else if let value = dict["expirationEpoch"] as? Double {
+        expiration = value
+    } else {
+        expiration = 0
+    }
+    return ScreenTimeAppOverrideItem(identifier: identifier,
+                                     rowToken: screenTimeString(dict["rowToken"]),
+                                     apps: screenTimeStringArray(dict["apps"]),
+                                     hasExpiration: screenTimeBool(dict["hasExpiration"]),
+                                     expirationEpoch: expiration)
+}
+
+private func screenTimeOverrideExpiryText(_ item: ScreenTimeAppOverrideItem) -> String {
+    guard item.hasExpiration else { return L("No expiration") }
+    let remaining = item.expirationEpoch - Date().timeIntervalSince1970
+    if remaining <= 0 { return L("Expired") }
+    if remaining >= 3600 {
+        let hours = Int(remaining) / 3600
+        let minutes = (Int(remaining) % 3600) / 60
+        return LF("%dh %dm left", hours, minutes)
+    }
+    if remaining >= 60 {
+        return LF("%d min left", Int((remaining / 60).rounded(.up)))
+    }
+    return LF("%d sec left", Int(remaining.rounded(.up)))
+}
+
 struct ScreenTimeView: View {
     @ObservedObject var mgr: laramgr
+    @ObservedObject private var appCatalog = ScreenTimeAppCatalog.shared
     @State private var items: [ScreenTimeRestrictionItem] = []
     @State private var eyeItems: [ScreenTimeEyeReliefItem] = []
     @State private var isLoading = false
@@ -293,6 +495,8 @@ struct ScreenTimeView: View {
     @State private var alwaysAllowedErrorMessage: String?
     @State private var downtimeInfo: ScreenTimeDowntimeInfo?
     @State private var downtimeErrorMessage: String?
+    @State private var overrideItems: [ScreenTimeAppOverrideItem] = []
+    @State private var overrideErrorMessage: String?
     @State private var loadToken = 0
     @State private var eyeOperationToken = 0
     @State private var showEyeConfirm = false
@@ -307,6 +511,10 @@ struct ScreenTimeView: View {
         isLoading || eyeBusyKey != nil
     }
 
+    private var alwaysAllowedBundleIDSet: Set<String> {
+        Set(alwaysAllowedItems.flatMap { $0.apps.map { $0.lowercased() } })
+    }
+
     var body: some View {
         List {
             Section {
@@ -314,7 +522,7 @@ struct ScreenTimeView: View {
                     Label(L("EXPERIMENTAL"), systemImage: "exclamationmark.triangle.fill")
                         .font(.headline)
                         .foregroundColor(.red)
-                    Text(L("This editor modifies private Screen Time blueprint payloads, Always Allowed apps, Downtime schedules, and Eye Relief / Screen Distance settings through ScreenTimeAgent's private API. It can alter ANY restriction key, blueprint configuration, or eye-relief organization setting. Changes may apply asynchronously after CoreData is saved and read back; the old payloads/states are backed up to Documents/ScreenTimeBackups before writing (last 30 kept, save aborts if the backup fails). Incorrect edits can break Screen Time or system behavior."))
+                    Text(L("This editor modifies private Screen Time blueprint payloads, Always Allowed apps, temporary 15-minute app overrides, Downtime schedules, and Eye Relief / Screen Distance settings through ScreenTimeAgent's private API. It can alter ANY restriction key, blueprint configuration, or eye-relief organization setting. Changes may apply asynchronously after CoreData is saved and read back; the old payloads/states are backed up to Documents/ScreenTimeBackups before writing (last 30 kept, save aborts if the backup fails). Incorrect edits can break Screen Time or system behavior."))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -413,7 +621,7 @@ struct ScreenTimeView: View {
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
-                    Text(L("Common defaults: com.apple.mobilephone, com.apple.MobileSMS, com.apple.facetime, com.apple.Maps, com.roooot.lara"))
+                    Text(L("Use Choose Installed Apps to browse and search installed app bundles; custom bundle IDs remain available as a fallback."))
                         .font(.caption2)
                         .foregroundColor(.secondary)
                     ForEach(alwaysAllowedItems) { item in
@@ -510,6 +718,57 @@ struct ScreenTimeView: View {
                     }
                 }
 
+                Section(header: HeaderLabel(text: L("Extra Time (+15 Minutes)"), icon: "plus.circle")) {
+                    Text(L("Temporarily allows selected apps for 15 minutes even when blocked by Downtime or App Limits. Creates ScreenTimeAgent one_more_minute_* override blueprints; Always Allowed apps are already exempt."))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    if let err = overrideErrorMessage {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                    }
+                    if isLoading && overrideItems.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text(L("Loading active temporary overrides from ScreenTimeAgent…"))
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    NavigationLink {
+                        ScreenTimeGrantTimeView(mgr: mgr,
+                                                alwaysAllowedBundleIDs: alwaysAllowedBundleIDSet,
+                                                isGloballyLoading: isGloballyBusy) {
+                            self.load()
+                        }
+                    } label: {
+                        Label(L("Give +15 Minutes…"), systemImage: "plus.circle")
+                    }
+                    .disabled(isGloballyBusy)
+
+                    if !overrideItems.isEmpty {
+                        ForEach(Array(overrideItems.prefix(8))) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(overrideAppsDescription(item))
+                                    .font(.subheadline)
+                                Text(LF("%@ · %@", screenTimeOverrideExpiryText(item), item.identifier))
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        if overrideItems.count > 8 {
+                            Text(LF("+%d more active overrides", overrideItems.count - 8))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    } else if !isLoading && overrideErrorMessage == nil {
+                        Text(L("No active temporary app overrides."))
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
                 Section(header: HeaderLabel(text: L("Blueprint Configurations"), icon: "list.bullet.rectangle")) {
                     if let err = errorMessage {
                         Text(err)
@@ -566,6 +825,7 @@ struct ScreenTimeView: View {
         }
         .navigationTitle(L("Screen Time (Experimental)"))
         .onAppear {
+            appCatalog.loadIfNeeded()
             if isAvailable && !isGloballyBusy {
                 load()
             }
@@ -591,6 +851,7 @@ struct ScreenTimeView: View {
         eyeErrorMessage = nil
         alwaysAllowedErrorMessage = nil
         downtimeErrorMessage = nil
+        overrideErrorMessage = nil
         ScreenTimeBridge.queue.async {
             var err: NSError? = nil
             var raw: Any? = nil
@@ -635,6 +896,8 @@ struct ScreenTimeView: View {
             var alwaysRaw: Any? = nil
             var downtimeErr: NSError? = nil
             var downtimeRaw: Any? = nil
+            var overrideErr: NSError? = nil
+            var overrideRaw: Any? = nil
 
             if fatalError == nil {
                 if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
@@ -660,11 +923,20 @@ struct ScreenTimeView: View {
                     if ScreenTimeBridge.isSessionFailure(downtimeErr) { fatalError = downtimeErr }
                 }
             }
+            if fatalError == nil {
+                if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                    fatalError = ScreenTimeBridge.abortedError()
+                } else {
+                    overrideRaw = screentime_app_overrides_list(proc, &overrideErr)
+                    if ScreenTimeBridge.isSessionFailure(overrideErr) { fatalError = overrideErr }
+                }
+            }
             if let fatal = fatalError {
                 if err == nil { err = fatal }
                 if eyeErr == nil { eyeErr = fatal }
                 if alwaysErr == nil { alwaysErr = fatal }
                 if downtimeErr == nil { downtimeErr = fatal }
+                if overrideErr == nil { overrideErr = fatal }
             }
 
             let eyeRows = (eyeRaw as? [[String: Any]]) ?? []
@@ -701,6 +973,13 @@ struct ScreenTimeView: View {
             let mappedDowntime: ScreenTimeDowntimeInfo? = (downtimeRaw as? [String: Any]).flatMap { dict in
                 parseDowntimeInfo(dict)
             }
+            let overrideRows = (overrideRaw as? [[String: Any]]) ?? []
+            let mappedOverrides = overrideRows.compactMap(parseOverrideItem).sorted {
+                if $0.expirationEpoch == $1.expirationEpoch {
+                    return $0.identifier.localizedCaseInsensitiveCompare($1.identifier) == .orderedAscending
+                }
+                return $0.expirationEpoch < $1.expirationEpoch
+            }
 
             DispatchQueue.main.async {
                 guard token == self.loadToken else { return }
@@ -725,8 +1004,27 @@ struct ScreenTimeView: View {
                 } else {
                     self.downtimeInfo = mappedDowntime
                 }
+                if let e = overrideErr {
+                    self.overrideErrorMessage = e.localizedDescription
+                } else {
+                    self.overrideItems = mappedOverrides
+                }
             }
         }
+    }
+
+    private func overrideAppsDescription(_ item: ScreenTimeAppOverrideItem) -> String {
+        if item.apps.isEmpty {
+            return L("App identifiers unavailable")
+        }
+        let names = item.apps.prefix(3).map { bid in
+            appCatalog.app(bundleID: bid)?.name ?? bid
+        }
+        let joined = names.joined(separator: ", ")
+        if item.apps.count > 3 {
+            return joined + LF(" +%d more", item.apps.count - 3)
+        }
+        return joined
     }
 
     private func applyEyeRelief(_ item: ScreenTimeEyeReliefItem, enabled: Bool) {
@@ -770,14 +1068,408 @@ struct ScreenTimeView: View {
     }
 }
 
+struct ScreenTimeAppPickerView: View {
+    let title: String
+    let footer: String?
+    let selected: [String]
+    let allowsMultipleSelection: Bool
+    let onDone: ([String]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var catalog = ScreenTimeAppCatalog.shared
+    @State private var selection: Set<String>
+    @State private var query = ""
+
+    init(title: String,
+         footer: String? = nil,
+         selected: [String],
+         allowsMultipleSelection: Bool = true,
+         onDone: @escaping ([String]) -> Void) {
+        self.title = title
+        self.footer = footer
+        self.selected = selected
+        self.allowsMultipleSelection = allowsMultipleSelection
+        self.onDone = onDone
+        _selection = State(initialValue: Set(selected))
+    }
+
+    private var filteredApps: [ScreenTimeInstalledApp] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return catalog.apps }
+        return catalog.apps.filter {
+            $0.name.lowercased().contains(trimmed) ||
+            $0.bundleID.lowercased().contains(trimmed)
+        }
+    }
+
+    var body: some View {
+        List {
+            if let footer, !footer.isEmpty {
+                Section {
+                    Text(L(footer))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+            if catalog.isLoading && catalog.apps.isEmpty {
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(L("Loading installed apps…"))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            } else if filteredApps.isEmpty {
+                Section {
+                    Text(catalog.apps.isEmpty ? L("No installed apps found.") : L("No apps match your search."))
+                        .foregroundColor(.secondary)
+                }
+            } else {
+                Section {
+                    ForEach(filteredApps) { app in
+                        Button {
+                            tapped(app)
+                        } label: {
+                            HStack(spacing: 12) {
+                                ScreenTimeAppIconView(app: app, size: 38)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(app.name)
+                                            .font(.headline)
+                                            .foregroundColor(.primary)
+                                        if app.isSystem {
+                                            Text(L("System"))
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                    Text(app.bundleID)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                                if selection.contains(app.bundleID) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(.accentColor)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(LF("%@, %@%@", app.name, app.bundleID,
+                                               selection.contains(app.bundleID) ? ", " + L("Selected") : ""))
+                    }
+                } header: {
+                    Text(LF("%d apps", filteredApps.count))
+                }
+            }
+            if allowsMultipleSelection && !selection.isEmpty {
+                Section {
+                    Text(LF("%d selected", selection.count))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always))
+        .navigationTitle(title)
+        .toolbar {
+            if allowsMultipleSelection {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L("Done")) {
+                        onDone(orderedSelection())
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .onAppear {
+            catalog.loadIfNeeded()
+        }
+    }
+
+    private func orderedSelection() -> [String] {
+        var ordered: [String] = catalog.apps.filter { selection.contains($0.bundleID) }.map { $0.bundleID }
+        let known = Set(ordered)
+        for id in selected where !known.contains(id) && selection.contains(id) {
+            if !ordered.contains(id) { ordered.append(id) }
+        }
+        for id in selection where !ordered.contains(id) {
+            ordered.append(id)
+        }
+        return ordered
+    }
+
+    private func tapped(_ app: ScreenTimeInstalledApp) {
+        if allowsMultipleSelection {
+            if selection.contains(app.bundleID) {
+                selection.remove(app.bundleID)
+            } else {
+                selection.insert(app.bundleID)
+            }
+        } else {
+            selection = [app.bundleID]
+            onDone([app.bundleID])
+            dismiss()
+        }
+    }
+}
+
+struct ScreenTimeGrantTimeView: View {
+    @ObservedObject var mgr: laramgr
+    @ObservedObject private var catalog = ScreenTimeAppCatalog.shared
+    let alwaysAllowedBundleIDs: Set<String>
+    let isGloballyLoading: Bool
+    let onGranted: () -> Void
+    @State private var selection: Set<String> = []
+    @State private var query = ""
+    @State private var hideAlwaysAllowed = false
+    @State private var isWorking = false
+    @State private var errorMessage: String?
+    @State private var successMessage: String?
+    @State private var showConfirm = false
+    @State private var operationToken = 0
+
+    private var filteredApps: [ScreenTimeInstalledApp] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return catalog.apps.filter { app in
+            if hideAlwaysAllowed && alwaysAllowedBundleIDs.contains(app.bundleID.lowercased()) {
+                return false
+            }
+            guard !trimmed.isEmpty else { return true }
+            return app.name.lowercased().contains(trimmed) ||
+                   app.bundleID.lowercased().contains(trimmed)
+        }
+    }
+
+    private var orderedSelection: [String] {
+        var ordered: [String] = catalog.apps.filter { selection.contains($0.bundleID) }.map { $0.bundleID }
+        for id in selection where !ordered.contains(id) {
+            ordered.append(id)
+        }
+        return ordered
+    }
+
+    private var isLocked: Bool {
+        isWorking || isGloballyLoading
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Text(L("Select one or more apps. Granting creates a temporary 15-minute Screen Time override for each app so it remains usable during Downtime or App Limits."))
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                Toggle(isOn: $hideAlwaysAllowed) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Hide Always Allowed apps"))
+                        Text(L("Only show apps that can be blocked by Downtime or App Limits."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .disabled(isLocked)
+                if let err = errorMessage {
+                    Text(err)
+                        .font(.footnote)
+                        .foregroundColor(.red)
+                }
+                if let ok = successMessage {
+                    Text(ok)
+                        .font(.footnote)
+                        .foregroundColor(.green)
+                }
+            }
+
+            Section(header: HeaderLabel(text: LF("Selected (%d)", selection.count), icon: "checkmark.circle")) {
+                if selection.isEmpty {
+                    Text(L("No apps selected. Scroll down and tap apps to select them."))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    let chosen = orderedSelection
+                    ForEach(Array(chosen.prefix(6)), id: \.self) { bundleID in
+                        HStack(spacing: 10) {
+                            ScreenTimeAppIconView(app: catalog.app(bundleID: bundleID), size: 30)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(catalog.app(bundleID: bundleID)?.name ?? bundleID)
+                                    .font(.subheadline)
+                                Text(bundleID)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            if !isLocked {
+                                Button {
+                                    selection.remove(bundleID)
+                                    successMessage = nil
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundColor(.red)
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(LF("Remove %@", catalog.app(bundleID: bundleID)?.name ?? bundleID))
+                            }
+                        }
+                    }
+                    if chosen.count > 6 {
+                        Text(LF("+%d more selected", chosen.count - 6))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Button {
+                        showConfirm = true
+                    } label: {
+                        if isWorking {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text(L("Granting 15 Minutes…"))
+                            }
+                        } else {
+                            Label(LF("Give 15 Minutes to %d Apps", chosen.count), systemImage: "plus.circle.fill")
+                        }
+                    }
+                    .disabled(isLocked || chosen.isEmpty)
+                }
+            }
+
+            if catalog.isLoading && catalog.apps.isEmpty {
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(L("Loading installed apps…"))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            } else if filteredApps.isEmpty {
+                Section {
+                    Text(catalog.apps.isEmpty ? L("No installed apps found.") : L("No apps match your search."))
+                        .foregroundColor(.secondary)
+                }
+            } else {
+                Section(header: HeaderLabel(text: LF("%d apps", filteredApps.count), icon: "square.grid.2x2")) {
+                    ForEach(filteredApps) { app in
+                        Button {
+                            toggle(app)
+                        } label: {
+                            HStack(spacing: 12) {
+                                ScreenTimeAppIconView(app: app, size: 38)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(app.name)
+                                            .font(.headline)
+                                            .foregroundColor(.primary)
+                                        if alwaysAllowedBundleIDs.contains(app.bundleID.lowercased()) {
+                                            Text(L("Always Allowed"))
+                                                .font(.caption2)
+                                                .foregroundColor(.green)
+                                        } else if app.isSystem {
+                                            Text(L("System"))
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                    Text(app.bundleID)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                                if selection.contains(app.bundleID) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(.accentColor)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isLocked)
+                        .accessibilityLabel(LF("%@, %@%@", app.name, app.bundleID,
+                                               selection.contains(app.bundleID) ? ", " + L("Selected") : ""))
+                    }
+                }
+            }
+        }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always))
+        .navigationTitle(L("Give +15 Minutes"))
+        .onAppear {
+            catalog.loadIfNeeded()
+        }
+        .onChange(of: selection) { _ in
+            successMessage = nil
+        }
+        .confirmationDialog(L("Give +15 Minutes?"),
+                            isPresented: $showConfirm,
+                            titleVisibility: .visible) {
+            Button(LF("Give 15 Minutes to %d Apps", orderedSelection.count)) {
+                grant()
+            }
+            Button(L("Cancel"), role: .cancel) {}
+        } message: {
+            Text(L("This immediately creates temporary Screen Time override blueprints for the selected apps."))
+        }
+    }
+
+    private func toggle(_ app: ScreenTimeInstalledApp) {
+        guard !isLocked else { return }
+        if selection.contains(app.bundleID) {
+            selection.remove(app.bundleID)
+        } else {
+            selection.insert(app.bundleID)
+        }
+    }
+
+    private func grant() {
+        errorMessage = nil
+        successMessage = nil
+        let ids = orderedSelection
+        guard !ids.isEmpty else { return }
+        guard let proc = ScreenTimeBridge.usableProc(mgr) else {
+            errorMessage = L("Unavailable: run Exploit, Initialize System, and initialize a live SpringBoard RemoteCall session first.")
+            return
+        }
+        let generation = mgr.lifecycleGeneration
+        let mgrSnapshot = mgr
+        isWorking = true
+        operationToken += 1
+        let token = operationToken
+        ScreenTimeBridge.queue.async {
+            if ScreenTimeBridge.isStale(mgrSnapshot, generation: generation, proc: proc) {
+                let aborted = ScreenTimeBridge.abortedError()
+                DispatchQueue.main.async {
+                    guard token == self.operationToken else { return }
+                    self.isWorking = false
+                    self.errorMessage = aborted.localizedDescription
+                }
+                return
+            }
+            var err: NSError?
+            let ok = screentime_app_overrides_grant(proc, ids, 15, &err)
+            DispatchQueue.main.async {
+                guard token == self.operationToken else { return }
+                self.isWorking = false
+                if ok {
+                    self.selection.removeAll()
+                    self.successMessage = LF("Granted 15 minutes to %d app(s).", ids.count)
+                    self.onGranted()
+                } else {
+                    self.errorMessage = err?.localizedDescription ?? L("Failed to grant temporary app override")
+                }
+            }
+        }
+    }
+}
+
 struct ScreenTimeAlwaysAllowedEditorView: View {
     @ObservedObject var mgr: laramgr
+    @ObservedObject private var catalog = ScreenTimeAppCatalog.shared
     let item: ScreenTimeAlwaysAllowedItem
     let isGloballyLoading: Bool
     let onSaved: (ScreenTimeAlwaysAllowedItem) -> Void
     @State private var apps: [String]
     @State private var originalApps: [String]
     @State private var newBundleID: String = ""
+    @State private var showAppPicker = false
+    @State private var showManualEntry = false
     @State private var isSaving = false
     @State private var errorMessage: String?
     @State private var successMessage: String?
@@ -841,10 +1533,20 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
                         .foregroundColor(.secondary)
                 }
                 ForEach(apps, id: \.self) { app in
-                    HStack(spacing: 8) {
-                        Text(app)
-                            .font(.system(.footnote, design: .monospaced))
-                        Spacer()
+                    let info = catalog.app(bundleID: app)
+                    HStack(spacing: 10) {
+                        ScreenTimeAppIconView(app: info, size: 32)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(info?.name ?? app)
+                                .font(.subheadline)
+                            if info != nil {
+                                Text(app)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 8)
                         Button {
                             remove(app)
                         } label: {
@@ -853,19 +1555,36 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
                         }
                         .buttonStyle(.borderless)
                         .disabled(isLocked)
-                        .accessibilityLabel(LF("Remove %@", app))
+                        .accessibilityLabel(LF("Remove %@", info?.name ?? app))
                     }
                 }
-                HStack(spacing: 8) {
-                    TextField(L("com.example.app"), text: $newBundleID)
-                        .font(.system(.footnote, design: .monospaced))
-                        .autocorrectionDisabled(true)
-                        .textInputAutocapitalization(.never)
-                        .disabled(isLocked)
-                    Button(L("Add")) {
-                        addBundleID()
+                Button {
+                    showAppPicker = true
+                } label: {
+                    Label(L("Choose Installed Apps…"), systemImage: "plus.circle")
+                }
+                .disabled(isLocked)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showManualEntry.toggle()
                     }
-                    .disabled(isLocked || newBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } label: {
+                    Label(showManualEntry ? L("Hide Custom Bundle ID") : L("Add Custom Bundle ID…"),
+                          systemImage: "keyboard")
+                }
+                .disabled(isLocked)
+                if showManualEntry {
+                    HStack(spacing: 8) {
+                        TextField(L("com.example.app"), text: $newBundleID)
+                            .font(.system(.footnote, design: .monospaced))
+                            .autocorrectionDisabled(true)
+                            .textInputAutocapitalization(.never)
+                            .disabled(isLocked)
+                        Button(L("Add")) {
+                            addBundleID()
+                        }
+                        .disabled(isLocked || newBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
                 if apps != originalApps {
                     Text(L("Unsaved changes"))
@@ -897,6 +1616,23 @@ struct ScreenTimeAlwaysAllowedEditorView: View {
             Button(L("Cancel"), role: .cancel) {}
         } message: {
             Text(L("This immediately updates the Always Allowed app payload for this row."))
+        }
+        .sheet(isPresented: $showAppPicker) {
+            NavigationStack {
+                ScreenTimeAppPickerView(
+                    title: L("Always Allowed Apps"),
+                    footer: L("Select the apps that should stay available during Downtime and App Limits."),
+                    selected: apps,
+                    allowsMultipleSelection: true
+                ) { chosen in
+                    apps = chosen
+                    errorMessage = nil
+                    successMessage = nil
+                }
+            }
+        }
+        .onAppear {
+            catalog.loadIfNeeded()
         }
         .onChange(of: item.apps) { newApps in
             // Only adopt parent reload data when the user has no unsaved edits

@@ -12,7 +12,11 @@
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
-#import <stdio.h>
+#include <stdio.h>
+
+static uint64_t r_side_raw_zero_arg_msg(uint64_t obj, uint64_t sel, bool retainTarget, bool *okOut);
+static uint64_t r_side_retain_checked(uint64_t obj, bool *callCompleted);
+static uint64_t r_runtime_method_signature(uint64_t obj, uint64_t sel);
 
 static RemoteCall *gCHRemoteProc = nil;
 static int gCHRemotePid = 0;
@@ -23,6 +27,15 @@ static uint64_t gCHRemoteGeneration = 0;
 static pthread_mutex_t gCHRemoteLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gOpLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gOpCond = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t gRemoteCallLock;
+
+__attribute__((constructor)) static void ch_remote_init_recursive_locks(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&gRemoteCallLock, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
 static int gOpActiveCount = 0;
 static bool gOpDraining = false;
 static void (*gCHLogCallback)(const char *message) = NULL;
@@ -64,6 +77,7 @@ void ch_logf(const char *fmt, ...) {
 }
 
 void ch_remote_set_session(RemoteCall *proc) {
+    pthread_mutex_lock(&gRemoteCallLock);
     int pid = proc ? (int)proc.pid : 0;
     uint64_t task = proc ? proc.taskAddr : 0;
     pthread_mutex_lock(&gCHRemoteLock);
@@ -71,6 +85,7 @@ void ch_remote_set_session(RemoteCall *proc) {
     // invocations, keep ring and scratch buffer are not leaked on every action.
     if (gCHRemoteProc == proc && gCHRemotePid == pid && gCHRemoteTask == task) {
         pthread_mutex_unlock(&gCHRemoteLock);
+        pthread_mutex_unlock(&gRemoteCallLock);
         return;
     }
     if (!proc) {
@@ -83,6 +98,7 @@ void ch_remote_set_session(RemoteCall *proc) {
         gCHRemotePid = 0;
         gCHRemoteTask = 0;
         pthread_mutex_unlock(&gCHRemoteLock);
+        pthread_mutex_unlock(&gRemoteCallLock);
         return;
     }
     bool sameTarget = (pid > 0 && task != 0 &&
@@ -94,12 +110,23 @@ void ch_remote_set_session(RemoteCall *proc) {
     gCHRemotePid = pid;
     gCHRemoteTask = task;
     pthread_mutex_unlock(&gCHRemoteLock);
+    pthread_mutex_unlock(&gRemoteCallLock);
+}
+
+void ch_remote_lock_rc(void) {
+    pthread_mutex_lock(&gRemoteCallLock);
+}
+
+void ch_remote_unlock_rc(void) {
+    pthread_mutex_unlock(&gRemoteCallLock);
 }
 
 RemoteCall *ch_remote_get_session(void) {
+    pthread_mutex_lock(&gRemoteCallLock);
     pthread_mutex_lock(&gCHRemoteLock);
     RemoteCall *p = gCHRemoteProc;
     pthread_mutex_unlock(&gCHRemoteLock);
+    pthread_mutex_unlock(&gRemoteCallLock);
     return p;
 }
 
@@ -193,14 +220,337 @@ static uint64_t gRoundTripCount = 0;
 static uint64_t gMainCallCount = 0;
 static uint64_t gMainWaitUS = 0;
 
-// Sends a prepared invocation to SpringBoard's main thread and waits.
-static void r_invoke_on_main_wait(uint64_t inv, uint64_t performSel, uint64_t invokeSel)
+// Per-thread call status (see r_last_call_ok / r_last_main_ok).
+static __thread bool t_r_last_ok = false;
+// Whether the most recent r_call_stable/ch_r_call_addr actually reached the
+// target call (true) or was refused in preflight (false).
+static __thread bool t_r_call_sent = false;
+static __thread bool t_r_main_ok = false;
+// Whether the last main-thread dispatch got as far as handing the call to the
+// target queue: false means it failed during setup and nothing can have run.
+static __thread bool t_r_main_sent = false;
+static __thread bool t_r_async_maybe_ran = false;
+
+// Thread-local off-main dispatch mode. AX / accessibility queries can block
+// for a long time in AX IPC while the inspected app is launching/unresponsive.
+// Running them on SpringBoard's main thread freezes SpringBoard; running them
+// on the RemoteCall synthetic worker blocks that worker inside a single RC
+// call until the hard 10s timeout and quarantines the session until respring.
+// Instead, AX operations run as NSOperationQueue work items on a private
+// worker thread (or mainQueue for APIs that require the main thread) and the
+// synthetic worker polls isFinished in short calls with an overall deadline.
+// A stuck call therefore only abandons its invocation/worker and never breaks
+// the RemoteCall session.
+static __thread int t_r_side_dispatch = 0;
+static __thread const char *t_r_main_sel_name = NULL;
+
+void r_begin_side_dispatch(void) { t_r_side_dispatch++; }
+void r_end_side_dispatch(void) { if (t_r_side_dispatch > 0) t_r_side_dispatch--; }
+bool r_side_dispatch_active(void) { return t_r_side_dispatch > 0; }
+
+enum {
+    R_MAIN_EXEC_NOT_SENT = 0,
+    R_MAIN_EXEC_OK,
+    R_MAIN_EXEC_TIMEOUT,
+    R_MAIN_EXEC_BUSY,
+    R_MAIN_EXEC_FAILED,
+};
+
+#define R_MAIN_DISPATCH_TIMEOUT_MS 5000
+#define R_SIDE_QUEUE_POISON_LIMIT 4
+#define R_SIDE_QUEUE_POISON_COOLDOWN_NS (30ULL * 1000ULL * 1000ULL * 1000ULL)
+
+static pthread_mutex_t gMainExecLock = PTHREAD_MUTEX_INITIALIZER;
+static int gMainExecPid = 0;
+static uint64_t gMainExecGen = 0;
+static uint64_t gMainExecOpCls = 0;
+static uint64_t gMainExecQueueCls = 0;
+static uint64_t gMainExecMainQueue = 0;
+static uint64_t gMainExecSideQueue = 0;
+static int gMainExecSidePoisonCount = 0;
+static uint64_t gMainExecSidePoisonLastNs = 0;
+// Second side lane (selected when side dispatch nesting >= 2, used by the
+// state _accessibilityFrontMostApplication probe) so it does not queue behind
+// a long AX tree walk on lane 0.
+static uint64_t gMainExecSideQueueAlt = 0;
+static int gMainExecSidePoisonCountAlt = 0;
+static uint64_t gMainExecSidePoisonLastNsAlt = 0;
+static uint64_t gMainExecSelAlloc = 0;
+static uint64_t gMainExecSelInit = 0;
+static uint64_t gMainExecSelInitWithInvocation = 0;
+static uint64_t gMainExecSelAddOperation = 0;
+static uint64_t gMainExecSelIsFinished = 0;
+static uint64_t gMainExecSelRetain = 0;
+static uint64_t gMainExecSelRelease = 0;
+static uint64_t gMainExecSelMainQueue = 0;
+static uint64_t gMainExecSelMaxConcurrent = 0;
+static int gMainExecPendingPid = 0;
+static uint64_t gMainExecPendingGen = 0;
+static uint64_t gMainExecPendingOp = 0;
+static uint64_t gMainExecPendingInv = 0;
+
+static void r_main_exec_reset_if_needed(int pid, uint64_t gen)
 {
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    r_msg(inv, performSel, invokeSel, 0, 1, 0);
-    uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (gMainExecPid == pid && gMainExecGen == gen) return;
+    // Old target process is gone; its remote references died with it. Do not
+    // message those objects; intentionally leak a stuck side queue/worker.
+    gMainExecPid = pid;
+    gMainExecGen = gen;
+    gMainExecOpCls = 0;
+    gMainExecQueueCls = 0;
+    gMainExecMainQueue = 0;
+    gMainExecSideQueue = 0;
+    gMainExecSidePoisonCount = 0;
+    gMainExecSidePoisonLastNs = 0;
+    gMainExecSideQueueAlt = 0;
+    gMainExecSidePoisonCountAlt = 0;
+    gMainExecSidePoisonLastNsAlt = 0;
+    gMainExecSelAlloc = 0;
+    gMainExecSelInit = 0;
+    gMainExecSelInitWithInvocation = 0;
+    gMainExecSelAddOperation = 0;
+    gMainExecSelIsFinished = 0;
+    gMainExecSelRetain = 0;
+    gMainExecSelRelease = 0;
+    gMainExecSelMainQueue = 0;
+    gMainExecSelMaxConcurrent = 0;
+    gMainExecPendingPid = 0;
+    gMainExecPendingGen = 0;
+    gMainExecPendingOp = 0;
+    gMainExecPendingInv = 0;
+}
+
+static bool r_main_exec_resolve_locked(void)
+{
+    if (!gMainExecOpCls) gMainExecOpCls = r_class("NSInvocationOperation");
+    if (!gMainExecQueueCls) gMainExecQueueCls = r_class("NSOperationQueue");
+    if (!gMainExecSelAlloc) gMainExecSelAlloc = r_sel("alloc");
+    if (!gMainExecSelInit) gMainExecSelInit = r_sel("init");
+    if (!gMainExecSelInitWithInvocation) gMainExecSelInitWithInvocation = r_sel("initWithInvocation:");
+    if (!gMainExecSelAddOperation) gMainExecSelAddOperation = r_sel("addOperation:");
+    if (!gMainExecSelIsFinished) gMainExecSelIsFinished = r_sel("isFinished");
+    if (!gMainExecSelRetain) gMainExecSelRetain = r_sel("retain");
+    if (!gMainExecSelRelease) gMainExecSelRelease = r_sel("release");
+    if (!gMainExecSelMainQueue) gMainExecSelMainQueue = r_sel("mainQueue");
+    if (!gMainExecSelMaxConcurrent) gMainExecSelMaxConcurrent = r_sel("setMaxConcurrentOperationCount:");
+    return gMainExecOpCls && gMainExecQueueCls &&
+           gMainExecSelAlloc && gMainExecSelInit &&
+           gMainExecSelInitWithInvocation && gMainExecSelAddOperation &&
+           gMainExecSelIsFinished && gMainExecSelRetain &&
+           gMainExecSelRelease && gMainExecSelMainQueue &&
+           gMainExecSelMaxConcurrent;
+}
+
+// Returns OK when no pending main-queue operation remains (after cleanup),
+// BUSY when the previous timed-out operation is still running, or FAILED
+// when the session reply was lost.
+static int r_main_exec_reap_pending_locked(void)
+{
+    if (!gMainExecPendingOp) return R_MAIN_EXEC_OK;
+    uint64_t op = gMainExecPendingOp;
+    uint64_t inv = gMainExecPendingInv;
+    uint64_t fin = r_msg(op, gMainExecSelIsFinished, 0, 0, 0, 0);
+    if (!r_last_call_ok()) return R_MAIN_EXEC_FAILED;
+    if ((fin & 0xff) == 0) return R_MAIN_EXEC_BUSY;
+    gMainExecPendingPid = 0;
+    gMainExecPendingGen = 0;
+    gMainExecPendingOp = 0;
+    gMainExecPendingInv = 0;
+    r_msg(op, gMainExecSelRelease, 0, 0, 0, 0);
+    if (inv) r_msg(inv, gMainExecSelRelease, 0, 0, 0, 0);
+    return R_MAIN_EXEC_OK;
+}
+
+// Dispatches a prepared NSInvocation through NSOperationQueue as an
+// NSInvocationOperation and polls -isFinished with bounded short RemoteCall
+// calls. Never sends a long blocking performSelectorOnMainThread:waitUntilDone:
+// so a slow/stuck target can never wedge the synthetic worker or quarantine
+// the session. *sentOut is true once addOperation: may have run.
+static int r_invoke_on_queue(uint64_t inv, const char *selName, bool side, bool *sentOut)
+{
+    if (sentOut) *sentOut = false;
+    if (!r_is_objc_ptr(inv)) return R_MAIN_EXEC_NOT_SENT;
+    int pid = remote_call_current_pid();
+    uint64_t gen = remote_call_current_process_generation();
+    if (pid <= 0 || !gen) return R_MAIN_EXEC_NOT_SENT;
+
+    uint64_t callStartNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    pthread_mutex_lock(&gMainExecLock);
+    int result = R_MAIN_EXEC_NOT_SENT;
+    bool opCreated = false;
+    bool invRetained = false;
+    bool dispatched = false;
+    uint64_t op = 0;
+    bool altLane = side && t_r_side_dispatch >= 2;
+    int *sidePoison = altLane ? &gMainExecSidePoisonCountAlt : &gMainExecSidePoisonCount;
+    uint64_t *sideLastPoison = altLane ? &gMainExecSidePoisonLastNsAlt : &gMainExecSidePoisonLastNs;
+    uint64_t *sideQueue = altLane ? &gMainExecSideQueueAlt : &gMainExecSideQueue;
+    do {
+        r_main_exec_reset_if_needed(pid, gen);
+        if (!r_main_exec_resolve_locked()) break;
+        if (!side) {
+            int reap = r_main_exec_reap_pending_locked();
+            if (reap != R_MAIN_EXEC_OK) { result = reap; break; }
+        } else if (*sidePoison >= R_SIDE_QUEUE_POISON_LIMIT) {
+            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            if (*sideLastPoison != 0 &&
+                nowNs > *sideLastPoison &&
+                (nowNs - *sideLastPoison) >= R_SIDE_QUEUE_POISON_COOLDOWN_NS) {
+                // Re-enable side dispatch after a cooldown instead of
+                // disabling it permanently for this SpringBoard process.
+                *sidePoison = 0;
+                *sideLastPoison = 0;
+                *sideQueue = 0;
+            }
+        }
+        if (side && *sidePoison >= R_SIDE_QUEUE_POISON_LIMIT) {
+            result = R_MAIN_EXEC_BUSY;
+            break;
+        }
+        uint64_t queue = 0;
+        if (side) {
+            if (!*sideQueue) {
+                uint64_t qAlloc = r_msg(gMainExecQueueCls, gMainExecSelAlloc, 0, 0, 0, 0);
+                if (!r_last_call_ok() || !r_is_objc_ptr(qAlloc)) break;
+                uint64_t q = r_msg(qAlloc, gMainExecSelInit, 0, 0, 0, 0);
+                if (!r_last_call_ok() || !r_is_objc_ptr(q)) {
+                    if (r_is_objc_ptr(qAlloc)) {
+                        r_msg(qAlloc, gMainExecSelRelease, 0, 0, 0, 0);
+                    }
+                    break;
+                }
+                r_msg(q, gMainExecSelMaxConcurrent, 1, 0, 0, 0);
+                if (!r_last_call_ok()) {
+                    r_msg(q, gMainExecSelRelease, 0, 0, 0, 0);
+                    break;
+                }
+                *sideQueue = q;
+            }
+            queue = *sideQueue;
+        } else {
+            if (!gMainExecMainQueue) {
+                uint64_t q = r_msg(gMainExecQueueCls, gMainExecSelMainQueue, 0, 0, 0, 0);
+                if (!r_last_call_ok() || !r_is_objc_ptr(q)) break;
+                gMainExecMainQueue = q;
+            }
+            queue = gMainExecMainQueue;
+        }
+        uint64_t retained = r_msg(inv, gMainExecSelRetain, 0, 0, 0, 0);
+        if (!r_last_call_ok() || !r_is_objc_ptr(retained)) break;
+        invRetained = true;
+        uint64_t opAlloc = r_msg(gMainExecOpCls, gMainExecSelAlloc, 0, 0, 0, 0);
+        if (!r_last_call_ok() || !r_is_objc_ptr(opAlloc)) break;
+        op = r_msg(opAlloc, gMainExecSelInitWithInvocation, inv, 0, 0, 0);
+        if (!r_last_call_ok() || !r_is_objc_ptr(op)) {
+            if (r_is_objc_ptr(opAlloc)) {
+                r_msg(opAlloc, gMainExecSelRelease, 0, 0, 0, 0);
+            }
+            op = 0;
+            break;
+        }
+        opCreated = true;
+        r_msg(queue, gMainExecSelAddOperation, op, 0, 0, 0);
+        bool addOK = r_last_call_ok();
+        bool addSent = t_r_call_sent;
+        if (!addOK) {
+            if (addSent) {
+                dispatched = true;
+                if (sentOut) *sentOut = true;
+                result = R_MAIN_EXEC_TIMEOUT;
+            } else {
+                // Preflight refused before sending: nothing was queued, so do
+                // not leave a pending NSInvocationOperation behind.
+                result = R_MAIN_EXEC_NOT_SENT;
+            }
+            break;
+        }
+        dispatched = true;
+        if (sentOut) *sentOut = true;
+        uint64_t deadlineNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) +
+                              (uint64_t)R_MAIN_DISPATCH_TIMEOUT_MS * 1000000ULL;
+        uint64_t sleepUS = 500;
+        bool finished = false;
+        bool pollFailed = false;
+        for (;;) {
+            uint64_t fin = r_msg(op, gMainExecSelIsFinished, 0, 0, 0, 0);
+            if (!r_last_call_ok()) { pollFailed = true; break; }
+            if ((fin & 0xff) != 0) { finished = true; break; }
+            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            if (nowNs >= deadlineNs) break;
+            uint64_t remainMs = (deadlineNs - nowNs) / 1000000ULL;
+            uint64_t slMs = sleepUS / 1000ULL;
+            if (slMs < 1) slMs = 1;
+            if (slMs > remainMs) slMs = remainMs;
+            if (slMs == 0) slMs = 1;
+            usleep((useconds_t)(slMs * 1000ULL));
+            if (sleepUS < 8000) {
+                sleepUS = (sleepUS < 2000) ? sleepUS * 2 : 8000;
+            }
+        }
+        if (finished) {
+            if (side) *sidePoison = 0;
+            r_msg(inv, gMainExecSelRelease, 0, 0, 0, 0);
+            invRetained = false;
+            r_msg(op, gMainExecSelRelease, 0, 0, 0, 0);
+            op = 0;
+            opCreated = false;
+            result = R_MAIN_EXEC_OK;
+            break;
+        }
+        result = pollFailed ? R_MAIN_EXEC_FAILED : R_MAIN_EXEC_TIMEOUT;
+        break;
+    } while (0);
+
+    if (dispatched && result != R_MAIN_EXEC_OK) {
+        // The selector may still run. Do not reuse the invocation; leave the
+        // in-flight operation to finish (main) or leak it with the poisoned
+        // side queue. The helper's extra invocation retain protects it.
+        if (!side) {
+            gMainExecPendingPid = pid;
+            gMainExecPendingGen = gen;
+            gMainExecPendingOp = op;
+            gMainExecPendingInv = invRetained ? inv : 0;
+        } else {
+            *sideQueue = 0;
+            (*sidePoison)++;
+            *sideLastPoison = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        }
+        opCreated = false;
+        invRetained = false;
+    }
+    if (opCreated && op) {
+        r_msg(op, gMainExecSelRelease, 0, 0, 0, 0);
+    }
+    if (invRetained) {
+        r_msg(inv, gMainExecSelRelease, 0, 0, 0, 0);
+    }
+    pthread_mutex_unlock(&gMainExecLock);
+
+    uint64_t elapsedNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - callStartNs;
     __atomic_fetch_add(&gMainCallCount, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&gMainWaitUS, (t1 - t0) / 1000, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gMainWaitUS, elapsedNs / 1000, __ATOMIC_RELAXED);
+    if (result != R_MAIN_EXEC_OK) {
+        const char *why = result == R_MAIN_EXEC_TIMEOUT ? "timeout" :
+                          (result == R_MAIN_EXEC_BUSY ? "busy" : "failed");
+        ch_logf("[R_OBJC] main dispatch %s mode=%s sel=%s sent=%d after %llums\n",
+                why, side ? "side" : "main",
+                (selName && selName[0]) ? selName : "?",
+                (sentOut && *sentOut) ? 1 : 0,
+                (unsigned long long)(elapsedNs / 1000000ULL));
+    }
+    return result;
+}
+
+// Backwards-compatible boolean wrapper used by invocation/tweak helpers.
+static bool r_invoke_on_main_wait(uint64_t inv, const char *selName)
+{
+    pthread_mutex_lock(&gRemoteCallLock);
+    bool sent = false;
+    int rc = r_invoke_on_queue(inv, selName, r_side_dispatch_active(), &sent);
+    t_r_main_sent = sent;
+    t_r_main_ok = (rc == R_MAIN_EXEC_OK);
+    pthread_mutex_unlock(&gRemoteCallLock);
+    return rc == R_MAIN_EXEC_OK;
 }
 
 #define R_OBJC_CACHE_CAP 192
@@ -214,7 +564,6 @@ typedef struct {
 } RemoteObjCCacheEntry;
 
 static pthread_mutex_t gObjCCacheLock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t gRemoteCallLock = PTHREAD_MUTEX_INITIALIZER;
 static bool gCHQuiesced = false;
 static RemoteObjCCacheEntry gSelCache[R_OBJC_CACHE_CAP];
 static RemoteObjCCacheEntry gClassCache[R_OBJC_CACHE_CAP];
@@ -316,12 +665,37 @@ static void r_settle(void)
 }
 
 // respondsToSelector: and friends are pure queries: they mutate nothing, so
-// there is nothing for SpringBoard to settle after. Count them, never sleep.
+// there is nothing for SpringBoard to settle after — unless a fire-and-forget
+// dispatch is still outstanding (r_settle_owe). In that case the query may
+// depend on that dispatch, so pay the small settle to preserve ordering.
 static void r_settle_query(void)
 {
+    useconds_t sleepUS = 0;
+    bool report = false;
+    uint64_t msgs = 0, settles = 0, slept = 0;
     pthread_mutex_lock(&gSettleLock);
     gRemoteMsgCount++;
+    if (gSettleOwed) {
+        gSettleOwed = false;
+        if (gSettleUS) {
+            sleepUS = gSettleUS;
+            gSettleCount++;
+            gSettleSleptUS += gSettleUS;
+        }
+        if ((gRemoteMsgCount % 250) == 0) {
+            report = true;
+            settles = gSettleCount;
+            slept = gSettleSleptUS;
+        }
+    }
+    msgs = gRemoteMsgCount;
     pthread_mutex_unlock(&gSettleLock);
+
+    if (sleepUS) usleep(sleepUS);
+    if (report) {
+        ch_logf("[R_OBJC] %llu remote messages, %llu settles, %llu ms slept in settles\n",
+               msgs, settles, slept / 1000);
+    }
 }
 
 // Deliberately conservative allowlist of selectors that only read state.
@@ -377,8 +751,56 @@ static bool r_selector_is_pure_query(const char *selName)
         "isInScreenOffMode",
         "isIdleTimerDisabled",
         "isEqualToString:",
+        "isEqual:",
         "hasPrefix:",
         "length",
+        // UI state / foreground app resolution getters.
+        "sharedApplication",
+        "name",
+        "pid",
+        "processState",
+        "_accessibilityFrontMostApplication",
+        "_shim_activeSwitcherController",
+        "layoutStatePrimaryElement",
+        "primaryElement",
+        "workspaceEntity",
+        "applicationSceneEntity",
+        "application",
+        "frontmostApplication",
+        "_frontmostApplication",
+        "foregroundApplication",
+        "activeApplication",
+        // Overlay window/view setup and inspection.
+        "keyWindow",
+        "windowScene",
+        "connectedScenes",
+        "anyObject",
+        "mainWindowScene",
+        "_mainWindowScene",
+        "activeWindowScene",
+        "clearColor",
+        // Pasteboard reads.
+        "generalPasteboard",
+        "changeCount",
+        "string",
+        "items",
+        "numberOfItems",
+        // Accessibility tree reads (also called on SpringBoard's worker thread).
+        "primaryApp",
+        "explorerElements",
+        "visibleElements",
+        "nativeFocusableElements",
+        "isAccessibleElement",
+        "isValid",
+        "isVisible",
+        "traits",
+        "label",
+        "value",
+        "identifier",
+        "hint",
+        "isNativeFocused",
+        "frame",
+        "stringValue",
         NULL,
     };
     for (int i = 0; kPureQueries[i]; i++) {
@@ -461,23 +883,16 @@ void r_perf_reset(void)
     pthread_mutex_unlock(&gSettleLock);
 }
 
-// Per-thread call status (see r_last_call_ok / r_last_main_ok).
-static __thread bool t_r_last_ok = false;
-static __thread bool t_r_main_ok = false;
-
 bool r_last_call_ok(void) { return t_r_last_ok; }
 bool r_last_main_ok(void) { return t_r_main_ok; }
-// Whether the last r_msg_main_raw got as far as handing the call to the main
-// thread: false means it failed during setup and nothing can have run.
-static __thread bool t_r_main_sent = false;
 bool r_last_main_sent(void) { return t_r_main_sent; }
-static __thread bool t_r_async_maybe_ran = false;
 bool r_last_async_maybe_ran(void) { return t_r_async_maybe_ran; }
 
 static uint64_t r_call_stable(int timeout, const char *fnName,
                               uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                               uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
 {
+    t_r_call_sent = false;
     pthread_mutex_lock(&gRemoteCallLock);
     __atomic_fetch_add(&gRoundTripCount, 1, __ATOMIC_RELAXED);
     RemoteCall *proc = ch_remote_get_session();
@@ -500,6 +915,7 @@ static uint64_t r_call_stable(int timeout, const char *fnName,
     }
     uint64_t args[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
     proc.lastError = nil;
+    t_r_call_sent = true;
     uint64_t ret = (uint64_t)[proc doRemoteCallStableWithTimeout:timeout
                                                      functionName:(char *)fnName
                                                   functionPointer:fnPtr
@@ -510,10 +926,13 @@ static uint64_t r_call_stable(int timeout, const char *fnName,
     return ret;
 }
 
-// Whole-operation admission/drain gate. Lock order: gOpLock -> gRemoteCallLock
-// -> gCHRemoteLock. Lifecycle teardown/suspend calls ch_remote_begin_drain()
-// immediately on the main thread, then ch_remote_wait_drain()/quiesce(true) on
-// cleanupQueue so teardown waits for the entire operation (not just one RPC).
+// Whole-operation admission/drain gate. gOpLock and gRemoteCallLock are
+// never held at the same time by the quiesce path (a Swift caller may hold
+// gRemoteCallLock while a C helper briefly enters the operation gate), so
+// teardown cannot deadlock against an in-flight UI operation. Lifecycle
+// teardown/suspend calls ch_remote_begin_drain() immediately on the main
+// thread, then ch_remote_wait_drain()/quiesce(true) on cleanupQueue so
+// teardown waits for the entire operation (not just one RPC).
 bool ch_remote_begin_operation(void)
 {
     pthread_mutex_lock(&gOpLock);
@@ -560,15 +979,17 @@ void ch_remote_quiesce(bool on)
         while (gOpActiveCount > 0) {
             pthread_cond_wait(&gOpCond, &gOpLock);
         }
+        pthread_mutex_unlock(&gOpLock);
+        // No new operations are admitted (gOpDraining stays true). Wait for
+        // any in-flight RemoteCall RPC holding gRemoteCallLock.
         pthread_mutex_lock(&gRemoteCallLock);
         __atomic_store_n(&gCHQuiesced, true, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&gRemoteCallLock);
-        pthread_mutex_unlock(&gOpLock);
     } else {
-        pthread_mutex_lock(&gOpLock);
         pthread_mutex_lock(&gRemoteCallLock);
         __atomic_store_n(&gCHQuiesced, false, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&gRemoteCallLock);
+        pthread_mutex_lock(&gOpLock);
         gOpDraining = false;
         pthread_cond_broadcast(&gOpCond);
         pthread_mutex_unlock(&gOpLock);
@@ -580,11 +1001,9 @@ void ch_remote_quiesce(bool on)
 // admitted operation must not reopen admission while teardown is draining.
 void ch_remote_clear_quiesced(void)
 {
-    pthread_mutex_lock(&gOpLock);
     pthread_mutex_lock(&gRemoteCallLock);
     __atomic_store_n(&gCHQuiesced, false, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&gRemoteCallLock);
-    pthread_mutex_unlock(&gOpLock);
 }
 
 bool ch_remote_is_quiesced(void)
@@ -596,6 +1015,7 @@ uint64_t ch_r_call_addr(int timeout, uint64_t pcAddr, const char *fnName,
                         uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                         uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
 {
+    t_r_call_sent = false;
     pthread_mutex_lock(&gRemoteCallLock);
     __atomic_fetch_add(&gRoundTripCount, 1, __ATOMIC_RELAXED);
     RemoteCall *proc = ch_remote_get_session();
@@ -611,6 +1031,7 @@ uint64_t ch_r_call_addr(int timeout, uint64_t pcAddr, const char *fnName,
     }
     uint64_t args[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
     proc.lastError = nil;
+    t_r_call_sent = true;
     uint64_t ret = (uint64_t)[proc doRemoteCallStableWithTimeout:timeout
                                                      functionName:(char *)(fnName ?: "rc")
                                                   functionPointer:(void *)(uintptr_t)pcAddr
@@ -751,31 +1172,108 @@ uint64_t r_msg2(uint64_t obj, const char *selName,
     return r_msg(obj, sel, a0, a1, a2, a3);
 }
 
-static uint64_t r_method_signature(uint64_t obj, uint64_t sel)
+static uint64_t r_runtime_method_signature(uint64_t obj, uint64_t sel)
 {
     if (!r_is_objc_ptr(obj) || !sel) return 0;
-
-    uint64_t sigSel = r_sel("methodSignatureForSelector:");
-    uint64_t sig = r_msg_retained_return(obj, sigSel, sel, 0, 0, 0);
-    if (r_is_objc_ptr(sig)) return sig;
-
     uint64_t cls = r_call_stable(R_TIMEOUT, "object_getClass",
                                  obj, 0, 0, 0, 0, 0, 0, 0);
     if (!r_is_objc_ptr(cls)) return 0;
-
     uint64_t method = r_call_stable(R_TIMEOUT, "class_getInstanceMethod",
                                     cls, sel, 0, 0, 0, 0, 0, 0);
     if (!method) return 0;
-
     uint64_t types = r_call_stable(R_TIMEOUT, "method_getTypeEncoding",
                                    method, 0, 0, 0, 0, 0, 0, 0);
     if (!types) return 0;
-
     uint64_t NSMethodSignature = r_class("NSMethodSignature");
     if (!r_is_objc_ptr(NSMethodSignature)) return 0;
     return r_msg_retained_return(NSMethodSignature,
                                  r_sel("signatureWithObjCTypes:"),
                                  types, 0, 0, 0);
+}
+
+static uint64_t r_side_raw_zero_arg_msg(uint64_t obj, uint64_t sel, bool retainTarget, bool *okOut)
+{
+    if (okOut) *okOut = false;
+    if (!r_is_objc_ptr(obj) || !sel) return 0;
+    uint64_t sig = r_runtime_method_signature(obj, sel);
+    if (!r_is_objc_ptr(sig)) return 0;
+    uint64_t NSInvocation = r_class("NSInvocation");
+    if (!r_is_objc_ptr(NSInvocation)) { r_msg(sig, r_sel("release"), 0, 0, 0, 0); return 0; }
+    uint64_t inv = r_msg_retained_return(NSInvocation,
+                                         r_sel("invocationWithMethodSignature:"),
+                                         sig, 0, 0, 0);
+    if (!r_is_objc_ptr(inv)) { r_msg(sig, r_sel("release"), 0, 0, 0, 0); return 0; }
+    bool setupOK = true;
+    r_msg(inv, r_sel("setTarget:"), obj, 0, 0, 0);
+    setupOK = setupOK && r_last_call_ok();
+    r_msg(inv, r_sel("setSelector:"), sel, 0, 0, 0);
+    setupOK = setupOK && r_last_call_ok();
+    if (retainTarget) {
+        // Retaining the target is needed for objects whose return value must
+        // survive, but for -release it would move the final dealloc back onto
+        // the synthetic worker when this invocation is released below.
+        r_msg(inv, r_sel("retainArguments"), 0, 0, 0, 0);
+        setupOK = setupOK && r_last_call_ok();
+    }
+    uint64_t ret = 0;
+    if (setupOK) {
+        bool sent = false;
+        int exec = r_invoke_on_queue(inv, "side_zero_arg", true, &sent);
+        if (exec == R_MAIN_EXEC_OK) {
+            uint64_t retLen = r_msg(sig, r_sel("methodReturnLength"), 0, 0, 0, 0);
+            if (r_last_call_ok() && retLen > 0) {
+                uint64_t bufLen = (retLen > 8) ? retLen : 8;
+                uint64_t buf = r_call_stable(R_TIMEOUT, "malloc", bufLen, 0, 0, 0, 0, 0, 0, 0);
+                if (buf) {
+                    r_msg(inv, r_sel("getReturnValue:"), buf, 0, 0, 0);
+                    if (r_last_call_ok()) {
+                        ret = ch_remote_read64(buf);
+                        if (okOut) *okOut = true;
+                    }
+                    r_free(buf);
+                }
+            } else if (r_last_call_ok()) {
+                if (okOut) *okOut = true;
+            }
+        }
+    }
+    r_msg(inv, r_sel("release"), 0, 0, 0, 0);
+    r_msg(sig, r_sel("release"), 0, 0, 0, 0);
+    return ret;
+}
+
+static uint64_t r_side_retain_checked(uint64_t obj, bool *callCompleted)
+{
+    if (callCompleted) *callCompleted = false;
+    if (!r_is_objc_ptr(obj)) return 0;
+    uint64_t retainSel = r_sel("retain");
+    if (!retainSel) return 0;
+    if (r_side_dispatch_active()) {
+        pthread_mutex_lock(&gRemoteCallLock);
+        bool ok = false;
+        uint64_t retained = r_side_raw_zero_arg_msg(obj, retainSel, true, &ok);
+        pthread_mutex_unlock(&gRemoteCallLock);
+        if (callCompleted) *callCompleted = ok;
+        if (!ok || !r_is_objc_ptr(retained)) return 0;
+        return retained;
+    }
+    uint64_t retained = r_msg(obj, retainSel, 0, 0, 0, 0);
+    bool completed = r_last_call_ok();
+    if (callCompleted) *callCompleted = completed;
+    if (!completed || !r_is_objc_ptr(retained)) return 0;
+    return retained;
+}
+
+static uint64_t r_method_signature(uint64_t obj, uint64_t sel)
+{
+    if (!r_is_objc_ptr(obj) || !sel) return 0;
+    if (r_side_dispatch_active()) {
+        return r_runtime_method_signature(obj, sel);
+    }
+    uint64_t sigSel = r_sel("methodSignatureForSelector:");
+    uint64_t sig = r_msg_retained_return(obj, sigSel, sel, 0, 0, 0);
+    if (r_is_objc_ptr(sig)) return sig;
+    return r_runtime_method_signature(obj, sel);
 }
 
 static bool r_write_remote_arg(uint64_t remoteBuf, const void *arg, size_t argSize, size_t remoteSize)
@@ -874,6 +1372,10 @@ static int gInvKeepNext = 0;
 static void r_release_on_main_async(uint64_t obj)
 {
     if (!obj) return;
+    if (r_side_dispatch_active()) {
+        r_release(obj);
+        return;
+    }
     r_msg(obj, r_sel("performSelectorOnMainThread:withObject:waitUntilDone:"),
           r_sel("release"), 0, 0, 0);
 }
@@ -886,11 +1388,22 @@ static void r_inv_keep(int pid, uint64_t gen, uint64_t obj)
         gInvKeepPid = pid;
         gInvKeepGen = gen;
     }
-    r_msg(obj, r_sel("retain"), 0, 0, 0, 0);
+    if (r_side_dispatch_active()) {
+        bool retainOK = false;
+        uint64_t kept = r_side_retain_checked(obj, &retainOK);
+        if (!retainOK || !r_is_objc_ptr(kept)) return;
+    } else {
+        uint64_t kept = r_msg(obj, r_sel("retain"), 0, 0, 0, 0);
+        if (!r_last_call_ok() || !r_is_objc_ptr(kept)) return;
+    }
     uint64_t old = gInvKeep[gInvKeepNext];
     gInvKeep[gInvKeepNext] = obj;
     gInvKeepNext = (gInvKeepNext + 1) % R_INV_KEEP_CAP;
-    r_release_on_main_async(old);
+    if (r_side_dispatch_active()) {
+        r_release(old);
+    } else {
+        r_release_on_main_async(old);
+    }
 }
 
 static RemoteInvocationEntry *r_inv_entry(int pid, uint64_t gen, uint64_t obj, uint64_t cls, uint64_t sel)
@@ -924,7 +1437,7 @@ static RemoteInvocationEntry *r_inv_entry(int pid, uint64_t gen, uint64_t obj, u
         uint64_t numArgs = r_msg(sig, r_sel("numberOfArguments"), 0, 0, 0, 0);
         setupOK = setupOK && r_last_call_ok() && numArgs >= 2;
         numUserArgs = (numArgs > 2) ? (numArgs - 2) : 0;
-        if (numUserArgs > 4) numUserArgs = 4;
+        if (numUserArgs > 4) setupOK = false;
         retLen = r_msg(sig, r_sel("methodReturnLength"), 0, 0, 0, 0);
         setupOK = setupOK && r_last_call_ok();
         // Is the return type '@'? Not via remote_read: the type string lives
@@ -1033,17 +1546,26 @@ static RCachedResult r_msg_main_cached(uint64_t obj, uint64_t sel,
         }
         if (!argsSet) break;
 
-        uint64_t performSel = r_sel("performSelectorOnMainThread:withObject:waitUntilDone:");
-        uint64_t invokeSel = r_sel("invoke");
-        if (!performSel || !invokeSel) break;
-        // From here on the selector may have run: never fall back.
+        // From here on the selector may have run: never fall back to the slow
+        // path. Poll the NSOperation state in short calls instead of blocking
+        // the RemoteCall synthetic worker on SpringBoard's main queue.
         result = R_CACHED_FAILED;
         *retOut = 0;
-        r_invoke_on_main_wait(e->inv, performSel, invokeSel);
-        if (!t_r_last_ok) {
-            ch_logf("[R_OBJC] main-thread dispatch failed (completion unknown)\n");
+        bool sent = false;
+        int exec = r_invoke_on_queue(e->inv, t_r_main_sel_name,
+                                     r_side_dispatch_active(), &sent);
+        t_r_main_sent = sent;
+        if (exec != R_MAIN_EXEC_OK) {
+            // The invocation may still be pending/in flight. Evict it so a
+            // later call can never retarget it; the helper keeps its own
+            // invocation retain for a pending operation.
+            uint64_t badInv = e->inv;
+            memset(e, 0, sizeof(*e));
+            if (badInv) r_release_on_main_async(badInv);
+            t_r_last_ok = false;
             break;
         }
+        t_r_last_ok = true;
 
         uint64_t ret = 0;
         if (e->retLen) {
@@ -1078,26 +1600,36 @@ uint64_t r_msg_main_raw(uint64_t obj, uint64_t sel,
     uint64_t cachedRet = 0;
     RCachedResult cached = r_msg_main_cached(obj, sel, cachedArgs, cachedSizes, &cachedRet);
     if (cached != R_CACHED_NOT_DISPATCHED) {
-        t_r_main_sent = true;   // FAILED is only reported once the dispatch started
         t_r_main_ok = (cached == R_CACHED_OK);
         return cachedRet;
     }
     t_r_main_ok = false;
 
     uint64_t sig = r_method_signature(obj, sel);
-    if (!r_is_objc_ptr(sig) || !r_last_call_ok()) return 0;
+    if (!r_is_objc_ptr(sig) || !r_last_call_ok()) {
+        if (r_is_objc_ptr(sig)) r_msg(sig, r_sel("release"), 0, 0, 0, 0);
+        return 0;
+    }
 
     uint64_t NSInvocation = r_class("NSInvocation");
-    if (!r_is_objc_ptr(NSInvocation)) return 0;
+    if (!r_is_objc_ptr(NSInvocation)) {
+        r_msg(sig, r_sel("release"), 0, 0, 0, 0);
+        return 0;
+    }
 
     uint64_t inv = r_msg_retained_return(NSInvocation,
                                          r_sel("invocationWithMethodSignature:"),
                                          sig, 0, 0, 0);
-    if (!r_is_objc_ptr(inv) || !r_last_call_ok()) return 0;
+    if (!r_is_objc_ptr(inv) || !r_last_call_ok()) {
+        if (r_is_objc_ptr(inv)) r_msg(inv, r_sel("release"), 0, 0, 0, 0);
+        r_msg(sig, r_sel("release"), 0, 0, 0, 0);
+        return 0;
+    }
 
     uint64_t numArgs = r_msg2(sig, "numberOfArguments", 0, 0, 0, 0);
     if (!r_last_call_ok() || numArgs < 2 || numArgs > 6) {
         r_msg2(inv, "release", 0, 0, 0, 0);
+        r_msg(sig, r_sel("release"), 0, 0, 0, 0);
         return 0;
     }
     uint64_t maxUserArgs = (numArgs > 2) ? (numArgs - 2) : 0;
@@ -1128,29 +1660,29 @@ uint64_t r_msg_main_raw(uint64_t obj, uint64_t sel,
 
     if (!argsOK) {
         r_msg2(inv, "release", 0, 0, 0, 0);
+        r_msg(sig, r_sel("release"), 0, 0, 0, 0);
         return 0;
     }
 
     r_msg2(inv, "retainArguments", 0, 0, 0, 0);
     if (!r_last_call_ok()) {
         r_msg2(inv, "release", 0, 0, 0, 0);
+        r_msg(sig, r_sel("release"), 0, 0, 0, 0);
         return 0;
     }
 
-    uint64_t performSel = r_sel("performSelectorOnMainThread:withObject:waitUntilDone:");
-    uint64_t invokeSel = r_sel("invoke");
-    if (!performSel || !invokeSel) {
-        r_msg2(inv, "release", 0, 0, 0, 0);
-        return 0;
-    }
-    t_r_main_sent = true;
-    r_invoke_on_main_wait(inv, performSel, invokeSel);
-    if (!t_r_last_ok) {
+    bool sent = false;
+    t_r_main_sent = false;
+    int exec = r_invoke_on_queue(inv, t_r_main_sel_name,
+                                 r_side_dispatch_active(), &sent);
+    t_r_main_sent = sent;
+    if (exec != R_MAIN_EXEC_OK) {
         // The selector may or may not have run; report failure, don't retry.
-        ch_logf("[R_OBJC] main-thread dispatch failed (completion unknown)\n");
         r_msg2(inv, "release", 0, 0, 0, 0);
+        r_msg(sig, r_sel("release"), 0, 0, 0, 0);
         return 0;
     }
+    t_r_last_ok = true;
 
     uint64_t ret = 0;
     bool retOK = true;
@@ -1170,6 +1702,7 @@ uint64_t r_msg_main_raw(uint64_t obj, uint64_t sel,
     }
 
     r_msg2(inv, "release", 0, 0, 0, 0);
+    r_msg(sig, r_sel("release"), 0, 0, 0, 0);
     t_r_main_ok = retOK;
     return ret;
 }
@@ -1177,30 +1710,46 @@ uint64_t r_msg_main_raw(uint64_t obj, uint64_t sel,
 uint64_t r_msg_main(uint64_t obj, uint64_t sel,
                     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
+    t_r_main_sent = false;
+    // Keep the RemoteCall session pinned and serialize with the invocation
+    // cache / main-exec queue (lock order: gRemoteCallLock -> gInvLock ->
+    // gMainExecLock).
+    pthread_mutex_lock(&gRemoteCallLock);
+    uint64_t ret = 0;
     if (remote_call_uses_vphone_bridge()) {
-        uint64_t ret = r_call_stable(R_TIMEOUT, "objc_msgSend_main",
-                                     obj, sel, a0, a1, a2, a3, 0, 0);
+        ret = r_call_stable(R_TIMEOUT, "objc_msgSend_main",
+                            obj, sel, a0, a1, a2, a3, 0, 0);
         t_r_main_ok = t_r_last_ok;
-        return ret;
+    } else {
+        uint64_t args[4] = { a0, a1, a2, a3 };
+        ret = r_msg_main_raw(obj, sel,
+                             &args[0], sizeof(args[0]),
+                             &args[1], sizeof(args[1]),
+                             &args[2], sizeof(args[2]),
+                             &args[3], sizeof(args[3]));
     }
-
-    uint64_t args[4] = { a0, a1, a2, a3 };
-    return r_msg_main_raw(obj, sel,
-                          &args[0], sizeof(args[0]),
-                          &args[1], sizeof(args[1]),
-                          &args[2], sizeof(args[2]),
-                          &args[3], sizeof(args[3]));
+    pthread_mutex_unlock(&gRemoteCallLock);
+    return ret;
 }
 
 uint64_t r_msg2_main(uint64_t obj, const char *selName,
                      uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
+    t_r_main_sent = false;
     if (!obj || !selName) { t_r_main_ok = false; return 0; }
+    pthread_mutex_lock(&gRemoteCallLock);
     ch_debug_call("main", selName, obj, a0);
+    t_r_main_sel_name = selName;
     uint64_t sel = r_sel(selName);
-    if (!sel) { t_r_main_ok = false; return 0; }
+    if (!sel) {
+        t_r_main_ok = false;
+        pthread_mutex_unlock(&gRemoteCallLock);
+        return 0;
+    }
     r_settle_for(selName);
-    return r_msg_main(obj, sel, a0, a1, a2, a3);
+    uint64_t ret = r_msg_main(obj, sel, a0, a1, a2, a3);
+    pthread_mutex_unlock(&gRemoteCallLock);
+    return ret;
 }
 
 // Fire-and-forget variant: dispatches the call to main thread with
@@ -1215,80 +1764,82 @@ static bool r_msg2_main_async_args(uint64_t obj, const char *selName,
 {
     t_r_async_maybe_ran = false;
     if (!r_is_objc_ptr(obj) || !selName) return false;
+    pthread_mutex_lock(&gRemoteCallLock);
+    bool result = false;
+    uint64_t sig = 0, inv = 0;
     uint64_t sel = r_sel(selName);
-    if (!sel) return false;
+    if (!sel) goto out;
     r_settle_for(selName);
 
-    uint64_t sig = 0;
-    {
-        uint64_t sigSel = r_sel("methodSignatureForSelector:");
-        sig = r_msg(obj, sigSel, sel, 0, 0, 0);
-    }
-    if (!r_is_objc_ptr(sig)) return false;
+    sig = r_method_signature(obj, sel);
+    if (!r_is_objc_ptr(sig)) { sig = 0; goto out; }
 
     uint64_t NSInvocation = r_class("NSInvocation");
-    if (!r_is_objc_ptr(NSInvocation)) return false;
-    uint64_t inv = r_msg_retained_return(NSInvocation,
-                                         r_sel("invocationWithMethodSignature:"),
-                                         sig, 0, 0, 0);
-    if (!r_is_objc_ptr(inv)) return false;
+    if (!r_is_objc_ptr(NSInvocation)) goto out;
+    inv = r_msg_retained_return(NSInvocation,
+                                r_sel("invocationWithMethodSignature:"),
+                                sig, 0, 0, 0);
+    if (!r_is_objc_ptr(inv)) { inv = 0; goto out; }
 
-    uint64_t numArgs = r_msg2(sig, "numberOfArguments", 0, 0, 0, 0);
-    bool argsOK = t_r_last_ok;
-    uint64_t maxUserArgs = (numArgs > 2) ? (numArgs - 2) : 0;
-    if (maxUserArgs > 4) maxUserArgs = 4;
+    {
+        uint64_t numArgs = r_msg2(sig, "numberOfArguments", 0, 0, 0, 0);
+        bool argsOK = t_r_last_ok && numArgs >= 2;
+        uint64_t maxUserArgs = (numArgs > 2) ? (numArgs - 2) : 0;
+        if (maxUserArgs > 4) argsOK = false;
 
-    r_msg2(inv, "setTarget:", obj, 0, 0, 0);
-    argsOK = argsOK && t_r_last_ok;
-    r_msg2(inv, "setSelector:", sel, 0, 0, 0);
-    argsOK = argsOK && t_r_last_ok;
+        r_msg2(inv, "setTarget:", obj, 0, 0, 0);
+        argsOK = argsOK && t_r_last_ok;
+        r_msg2(inv, "setSelector:", sel, 0, 0, 0);
+        argsOK = argsOK && t_r_last_ok;
 
-    for (uint64_t i = 0; argsOK && i < maxUserArgs; i++) {
-        size_t argBufLen = (argSizes[i] > 8) ? argSizes[i] : 8;
-        uint64_t argBuf = r_call_stable(R_TIMEOUT, "malloc",
-                                        argBufLen, 0, 0, 0, 0, 0, 0, 0);
-        if (!argBuf) {
-            argsOK = false;
-            continue;
+        for (uint64_t i = 0; argsOK && i < maxUserArgs; i++) {
+            size_t argBufLen = (argSizes[i] > 8) ? argSizes[i] : 8;
+            uint64_t argBuf = r_call_stable(R_TIMEOUT, "malloc",
+                                            argBufLen, 0, 0, 0, 0, 0, 0, 0);
+            if (!argBuf) {
+                argsOK = false;
+                continue;
+            }
+            if (r_write_remote_arg(argBuf, argData[i], argSizes[i], argBufLen)) {
+                r_msg2(inv, "setArgument:atIndex:", argBuf, i + 2, 0, 0);
+                if (!t_r_last_ok) argsOK = false;
+            } else {
+                argsOK = false;
+            }
+            r_free(argBuf);
         }
-        if (r_write_remote_arg(argBuf, argData[i], argSizes[i], argBufLen)) {
-            r_msg2(inv, "setArgument:atIndex:", argBuf, i + 2, 0, 0);
-            if (!t_r_last_ok) argsOK = false;
-        } else {
-            argsOK = false;
+
+        if (argsOK) {
+            r_msg2(inv, "retainArguments", 0, 0, 0, 0);
+            argsOK = t_r_last_ok;
         }
-        r_free(argBuf);
+
+        uint64_t performSel = r_sel("performSelectorOnMainThread:withObject:waitUntilDone:");
+        uint64_t invokeSel = r_sel("invoke");
+        if (!argsOK || !performSel || !invokeSel) goto out;
+
+        r_msg(inv, performSel, invokeSel, 0, 0, 0);
+        bool ok = t_r_last_ok;
+        bool wasSent = t_r_call_sent;
+        t_r_async_maybe_ran = (wasSent && !ok);
+        if (!ok) {
+            ch_logf("[R_OBJC] async main-thread dispatch %s\n",
+                    wasSent ? "reply lost (completion unknown)" : "not sent");
+        }
+        result = ok;
     }
+out:
+    if (inv) r_msg2(inv, "release", 0, 0, 0, 0);
+    if (sig) r_msg(sig, r_sel("release"), 0, 0, 0, 0);
+    pthread_mutex_unlock(&gRemoteCallLock);
 
-    if (argsOK) {
-        r_msg2(inv, "retainArguments", 0, 0, 0, 0);
-        argsOK = t_r_last_ok;
+    if (result || t_r_async_maybe_ran) {
+        // performSelectorOnMainThread: retains the receiver until it has run;
+        // a lost reply may still leave the call queued on the main thread.
+        r_settle_owe();
     }
-
-    uint64_t performSel = r_sel("performSelectorOnMainThread:withObject:waitUntilDone:");
-    uint64_t invokeSel = r_sel("invoke");
-    if (!argsOK || !performSel || !invokeSel) {
-        r_msg2(inv, "release", 0, 0, 0, 0);
-        return false;
-    }
-
-    r_msg(inv, performSel, invokeSel, 0, 0, 0);
-    bool ok = t_r_last_ok;
-    t_r_async_maybe_ran = !ok;
-    if (!ok) ch_logf("[R_OBJC] async main-thread dispatch failed (completion unknown)\n");
-    // performSelectorOnMainThread: retains the receiver until it has run.
-    r_msg2(inv, "release", 0, 0, 0, 0);
-
-    // Fire-and-forget: the main thread may still be running this when we
-    // return, so the next remote interaction owes a settle. Record the debt
-    // for an UNKNOWN outcome too: a lost reply can mean the invocation is
-    // still queued on the main thread, and an unsettled dependent read or
-    // mutation would race it. A debt for a call that truly never ran only
-    // costs one settle delay — the safe side.
-    r_settle_owe();
-    return ok;
+    return result;
 }
-
 bool r_msg2_main_async(uint64_t obj, const char *selName,
                        uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
@@ -1315,12 +1866,21 @@ uint64_t r_msg2_main_raw(uint64_t obj, const char *selName,
                          const void *a2, size_t a2Size,
                          const void *a3, size_t a3Size)
 {
+    t_r_main_sent = false;
     if (!obj || !selName) { t_r_main_ok = false; return 0; }
+    pthread_mutex_lock(&gRemoteCallLock);
     ch_debug_call("main_raw", selName, obj, a0Size);
+    t_r_main_sel_name = selName;
     uint64_t sel = r_sel(selName);
-    if (!sel) { t_r_main_ok = false; return 0; }
+    if (!sel) {
+        t_r_main_ok = false;
+        pthread_mutex_unlock(&gRemoteCallLock);
+        return 0;
+    }
     r_settle_for(selName);
-    return r_msg_main_raw(obj, sel, a0, a0Size, a1, a1Size, a2, a2Size, a3, a3Size);
+    uint64_t ret = r_msg_main_raw(obj, sel, a0, a0Size, a1, a1Size, a2, a2Size, a3, a3Size);
+    pthread_mutex_unlock(&gRemoteCallLock);
+    return ret;
 }
 
 // Same flow as r_msg_main_raw, but copies the full method return buffer back
@@ -1334,13 +1894,15 @@ bool r_msg2_main_struct_ret(uint64_t obj, const char *selName,
                             const void *a3, size_t a3Size)
 {
     t_r_main_ok = false;
+    t_r_main_sent = false;
     if (!r_is_objc_ptr(obj) || !selName || !outBuf || outSize == 0) return false;
+    pthread_mutex_lock(&gRemoteCallLock);
     uint64_t sel = r_sel(selName);
-    if (!sel) return false;
+    if (!sel) { pthread_mutex_unlock(&gRemoteCallLock); return false; }
     r_settle_for(selName);
 
     uint64_t sig = r_method_signature(obj, sel);   // retained
-    if (!r_is_objc_ptr(sig)) return false;
+    if (!r_is_objc_ptr(sig)) { pthread_mutex_unlock(&gRemoteCallLock); return false; }
 
     bool ok = false;
     uint64_t inv = 0;
@@ -1354,9 +1916,9 @@ bool r_msg2_main_struct_ret(uint64_t obj, const char *selName,
 
     {
         uint64_t numArgs = r_msg2(sig, "numberOfArguments", 0, 0, 0, 0);
-        if (!t_r_last_ok) goto out;
+        if (!t_r_last_ok || numArgs < 2) goto out;
         uint64_t maxUserArgs = (numArgs > 2) ? (numArgs - 2) : 0;
-        if (maxUserArgs > 4) maxUserArgs = 4;
+        if (maxUserArgs > 4) goto out;
 
         r_msg2(inv, "setTarget:", obj, 0, 0, 0);
         bool argsOK = t_r_last_ok;
@@ -1386,15 +1948,15 @@ bool r_msg2_main_struct_ret(uint64_t obj, const char *selName,
         r_msg2(inv, "retainArguments", 0, 0, 0, 0);
         if (!t_r_last_ok) goto out;
 
-        uint64_t performSel = r_sel("performSelectorOnMainThread:withObject:waitUntilDone:");
-        uint64_t invokeSel = r_sel("invoke");
-        if (!performSel || !invokeSel) goto out;
-        r_invoke_on_main_wait(inv, performSel, invokeSel);
-        if (!t_r_last_ok) {
+        bool sent = false;
+        t_r_main_sent = false;
+        int exec = r_invoke_on_queue(inv, selName, r_side_dispatch_active(), &sent);
+        t_r_main_sent = sent;
+        if (exec != R_MAIN_EXEC_OK) {
             // The selector may or may not have run; report failure, don't retry.
-            ch_logf("[R_OBJC] main-thread dispatch failed (completion unknown)\n");
             goto out;
         }
+        t_r_last_ok = true;
 
         uint64_t retLen = r_msg2(sig, "methodReturnLength", 0, 0, 0, 0);
         if (!t_r_last_ok || retLen < outSize) goto out;
@@ -1412,6 +1974,7 @@ out:
     if (inv) r_msg2(inv, "release", 0, 0, 0, 0);
     r_msg(sig, r_sel("release"), 0, 0, 0, 0);
     t_r_main_ok = ok;
+    pthread_mutex_unlock(&gRemoteCallLock);
     return ok;
 }
 
@@ -1559,25 +2122,42 @@ uint64_t r_ivar_value(uint64_t obj, const char *ivarName)
 
 uint64_t r_msg2_main_retained(uint64_t obj, const char *selName)
 {
+    t_r_main_sent = false;
+    pthread_mutex_lock(&gRemoteCallLock);
     uint64_t value = r_msg2_main(obj, selName, 0, 0, 0, 0);
-    if (!r_last_main_ok() || !r_is_objc_ptr(value)) return 0;
-    // retain is an atomic refcount bump, safe from any thread (r_release is
-    // already off-main); a second main-thread hop only added ~5 round trips.
-    bool retainCompleted = false;
-    uint64_t retained = r_retain_checked(value, &retainCompleted);
-    if (!retained) {
-        if (retainCompleted) {
-            r_msg(value, r_sel("release"), 0, 0, 0, 0);
-        }
+    if (!r_last_main_ok() || !r_is_objc_ptr(value)) {
+        pthread_mutex_unlock(&gRemoteCallLock);
         return 0;
     }
+    bool retainCompleted = false;
+    uint64_t retained = r_side_retain_checked(value, &retainCompleted);
+    if (!retained) {
+        if (retainCompleted) {
+            r_release(value);
+        }
+        pthread_mutex_unlock(&gRemoteCallLock);
+        return 0;
+    }
+    pthread_mutex_unlock(&gRemoteCallLock);
     return retained;
 }
 
 void r_release(uint64_t obj)
 {
     if (!r_is_objc_ptr(obj)) return;
-    r_msg(obj, r_sel("release"), 0, 0, 0, 0);
+    uint64_t sel = r_sel("release");
+    if (!sel) return;
+    // While side dispatch is active (accessibility queries), destroy AX
+    // objects on the disposable side worker too: AXElement/NSString teardown
+    // can re-enter AX IPC and must never block the RemoteCall synthetic worker.
+    if (r_side_dispatch_active()) {
+        pthread_mutex_lock(&gRemoteCallLock);
+        bool ok = false;
+        (void)r_side_raw_zero_arg_msg(obj, sel, false, &ok);
+        pthread_mutex_unlock(&gRemoteCallLock);
+    } else {
+        r_msg(obj, sel, 0, 0, 0, 0);
+    }
 }
 
 int r_array_items_of_class(uint64_t array, uint64_t cls, uint64_t *out, int cap)
@@ -1641,9 +2221,7 @@ bool r_invocation_invoke_main(uint64_t inv, uint64_t target)
     // A lost setTarget: reply may mean the target is still the PREVIOUS one;
     // invoking now could re-run the call on that object. Don't.
     if (!r_last_call_ok()) return false;
-    r_invoke_on_main_wait(inv, r_sel("performSelectorOnMainThread:withObject:waitUntilDone:"),
-                          r_sel("invoke"));
-    return r_last_call_ok();
+    return r_invoke_on_main_wait(inv, "invoke");
 }
 
 bool r_read_nsstring(uint64_t str, char *out, size_t outLen)

@@ -37,11 +37,37 @@ NSString *lara_ui_app_terminate_json(NSString *bundleId);
 NSString *lara_sb_clipboard_set_json(NSString *text);
 NSString *lara_sb_clipboard_get_json(NSInteger maxBytes);
 NSString *lara_sb_clipboard_replace_begin_json(NSString *text);
-NSString *lara_sb_clipboard_replace_restore_json(uint64_t previousItems,
+NSString *lara_sb_clipboard_replace_restore_json(uint64_t snapshotToken,
                                                  int64_t expectedChangeCount);
+/// Release a snapshot returned by replace_begin without restoring it (used
+/// when type dispatch was aborted before restoration). Safe to call once.
+NSString *lara_sb_clipboard_replace_abort_json(uint64_t snapshotToken);
 
 /// SpringBoard LSApplicationWorkspace app launch/open URL helpers.
 NSString *lara_sb_open_app_json(NSString *bundleId);
 NSString *lara_sb_open_url_json(NSString *url);
+
+/// Set/read back UIApplication.sharedApplication.idleTimerDisabled on
+/// SpringBoard's main thread. Returns {ok, requested, readBack, error?}.
+NSString *lara_sb_set_idle_timer_json(BOOL disabled, BOOL allowDraining);
+
+/// SpringBoard HID injection helpers. These create and dispatch HID events
+/// inside SpringBoard's process (which has the HID dispatch entitlement) using
+/// the existing RemoteCall session; they never allocate executable memory.
+/// Values are normalized fixed-portrait digitizer coordinates (0...1).
+/// touch phase: 0 = down, 1 = move, 2 = up.
+NSString *lara_sb_hid_touch_phase_json(double nx, double ny, NSInteger phase);
+/// Dispatch a keyboard/consumer key event (usage page 0x07/0x0C, etc.).
+/// senderID 0 leaves the sender ID unset; pass 0x8000000817319372 to tag it.
+NSString *lara_sb_hid_key_event_json(uint32_t page, uint32_t usage, BOOL down,
+                                     uint64_t senderID);
+
+/// Accessibility tree of the current foreground application, queried inside
+/// SpringBoard via AXRuntime's AXUIElement APIs. Returns
+/// {available, provider, pid, nodes:[...], truncated, ...} or {error}.
+NSString *lara_ui_accessibility_tree_json(NSInteger maxDepth, NSInteger maxNodes,
+                                          BOOL includeInvisible);
+/// Returns {available, provider, reason?} without walking the tree.
+NSString *lara_ui_accessibility_probe_json(void);
 
 NS_ASSUME_NONNULL_END

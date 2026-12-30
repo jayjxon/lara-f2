@@ -89,6 +89,11 @@ static NSString * _Nullable gLastOperation;
 static BOOL gDispatchAttempted;
 static NSUInteger gDispatchAttemptCount;
 
+// Cancellation generation for long direct gestures / paste typing. Bumped by
+// background/lifecycle teardown so an in-flight sleep releases held input.
+static uint64_t gAutomationCancelGeneration = 0;
+static BOOL gLastTextClipboardRestored = YES;
+
 // HID constants. These mirror IOKit's HIDEventTypes.h private/public
 // definitions. Field IDs are magic numbers from the header and cannot be
 // compile-time checked here because no private headers are imported; they are
@@ -162,25 +167,48 @@ static uint64_t lara_automation_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-static void lara_automation_sleep_us(uint64_t microseconds) {
-    if (microseconds == 0) { return; }
+static uint64_t lara_automation_cancel_token(void) {
+    return __atomic_load_n(&gAutomationCancelGeneration, __ATOMIC_ACQUIRE);
+}
+
+static BOOL lara_automation_cancelled(uint64_t token) {
+    return __atomic_load_n(&gAutomationCancelGeneration, __ATOMIC_ACQUIRE) != token;
+}
+
+void lara_automation_cancel_active_gestures(void) {
+    __atomic_fetch_add(&gAutomationCancelGeneration, 1, __ATOMIC_RELEASE);
+}
+
+// Deadline-based sleep that also wakes promptly when the cancellation
+// generation advances. Returns NO when cancelled (not on timeout).
+static BOOL lara_automation_sleep_us_interruptible(uint64_t microseconds, uint64_t token) {
+    if (lara_automation_cancelled(token)) { return NO; }
+    if (microseconds == 0) { return YES; }
     struct timespec start;
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
-        usleep((useconds_t)MIN(microseconds, (uint64_t)UINT32_MAX));
-        return;
+        uint64_t remaining = microseconds;
+        while (remaining > 0) {
+            if (lara_automation_cancelled(token)) { return NO; }
+            uint64_t step = MIN(remaining, (uint64_t)50000);
+            usleep((useconds_t)step);
+            remaining -= step;
+        }
+        return !lara_automation_cancelled(token);
     }
     uint64_t startNs = (uint64_t)start.tv_sec * 1000000000ULL + (uint64_t)start.tv_nsec;
     uint64_t targetNs = startNs + microseconds * 1000ULL;
     for (;;) {
+        if (lara_automation_cancelled(token)) { return NO; }
         struct timespec now;
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { return; }
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { return NO; }
         uint64_t nowNs = (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
-        if (nowNs >= targetNs) { return; }
+        if (nowNs >= targetNs) { return YES; }
         uint64_t remaining = targetNs - nowNs;
+        uint64_t chunk = MIN(remaining, (uint64_t)50000000ULL);
         struct timespec req;
-        req.tv_sec = (time_t)(remaining / 1000000000ULL);
-        req.tv_nsec = (long)(remaining % 1000000000ULL);
-        if (nanosleep(&req, NULL) != 0 && errno != EINTR) { return; }
+        req.tv_sec = (time_t)(chunk / 1000000000ULL);
+        req.tv_nsec = (long)(chunk % 1000000000ULL);
+        if (nanosleep(&req, NULL) != 0 && errno != EINTR) { return NO; }
     }
 }
 
@@ -286,20 +314,21 @@ static void lara_automation_load_symbols_locked(void) {
                               (gHIDClientCreate || gHIDClientCreateSimple)) ? YES : NO;
 }
 
-// The simple client is designed for event dispatch; prefer it and fall back to
-// the general client constructor if it is missing or returns NULL. Report which
-// constructor was used so a device test can compare their behavior on iOS 27.
+// Prefer the general client constructor (the form used by successful iOS
+// event-injection implementations and by the SpringBoard fallback), then fall
+// back to the simple client if it is missing or returns NULL. Report which
+// constructor was used for diagnostics.
 static BOOL lara_automation_ensure_client_locked(void) {
     if (gHIDClient) { return YES; }
     IOHIDEventSystemClientRef client = NULL;
     NSString *constructor = nil;
-    if (gHIDClientCreateSimple) {
-        client = gHIDClientCreateSimple(kCFAllocatorDefault);
-        if (client) { constructor = @"simple"; }
-    }
-    if (!client && gHIDClientCreate) {
+    if (gHIDClientCreate) {
         client = gHIDClientCreate(kCFAllocatorDefault);
         if (client) { constructor = @"create"; }
+    }
+    if (!client && gHIDClientCreateSimple) {
+        client = gHIDClientCreateSimple(kCFAllocatorDefault);
+        if (client) { constructor = @"simple"; }
     }
     if (client) {
         gHIDClient = client;
@@ -801,6 +830,7 @@ NSString * _Nullable lara_automation_last_error(void) {
 BOOL lara_automation_tap(double x, double y) {
     @autoreleasepool {
         lara_automation_init_once();
+        uint64_t token = lara_automation_cancel_token();
         if (!isfinite(x) || !isfinite(y)) {
             lara_automation_set_diag(@"tap", @"coordinates are not finite");
             return NO;
@@ -816,14 +846,22 @@ BOOL lara_automation_tap(double x, double y) {
             return NO;
         }
         @synchronized(gGestureLock) {
+            if (lara_automation_cancelled(token)) {
+                lara_automation_set_diag(@"tap", @"tap cancelled");
+                return NO;
+            }
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseDown, normalized[0].x, normalized[0].y, 0)) {
                 lara_automation_set_diag(@"tap", @"failed to construct or dispatch touch down");
                 return NO;
             }
-            lara_automation_sleep_us(45000);
+            BOOL cancelled = !lara_automation_sleep_us_interruptible(45000, token);
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseUp, normalized[0].x, normalized[0].y, 0)) {
                 (void)lara_automation_touch_phase_locked(LaraTouchPhaseUp, normalized[0].x, normalized[0].y, 0);
                 lara_automation_set_diag(@"tap", @"failed to construct or dispatch touch up");
+                return NO;
+            }
+            if (cancelled) {
+                lara_automation_set_diag(@"tap", @"tap cancelled");
                 return NO;
             }
             lara_automation_set_diag(@"tap", nil);
@@ -835,6 +873,7 @@ BOOL lara_automation_tap(double x, double y) {
 BOOL lara_automation_long_press(double x, double y, double duration) {
     @autoreleasepool {
         lara_automation_init_once();
+        uint64_t token = lara_automation_cancel_token();
         if (!isfinite(x) || !isfinite(y) || !isfinite(duration)) {
             lara_automation_set_diag(@"longPress", @"parameters are not finite");
             return NO;
@@ -852,14 +891,23 @@ BOOL lara_automation_long_press(double x, double y, double duration) {
             return NO;
         }
         @synchronized(gGestureLock) {
+            if (lara_automation_cancelled(token)) {
+                lara_automation_set_diag(@"longPress", @"long press cancelled");
+                return NO;
+            }
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseDown, normalized[0].x, normalized[0].y, 0)) {
                 lara_automation_set_diag(@"longPress", @"failed to construct or dispatch touch down");
                 return NO;
             }
-            lara_automation_sleep_us((uint64_t)llround(duration * 1000000.0));
+            BOOL cancelled = !lara_automation_sleep_us_interruptible(
+                (uint64_t)llround(duration * 1000000.0), token);
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseUp, normalized[0].x, normalized[0].y, 0)) {
                 (void)lara_automation_touch_phase_locked(LaraTouchPhaseUp, normalized[0].x, normalized[0].y, 0);
                 lara_automation_set_diag(@"longPress", @"failed to construct or dispatch touch up");
+                return NO;
+            }
+            if (cancelled) {
+                lara_automation_set_diag(@"longPress", @"long press cancelled");
                 return NO;
             }
             lara_automation_set_diag(@"longPress", nil);
@@ -871,6 +919,7 @@ BOOL lara_automation_long_press(double x, double y, double duration) {
 BOOL lara_automation_swipe(double x1, double y1, double x2, double y2, double duration) {
     @autoreleasepool {
         lara_automation_init_once();
+        uint64_t token = lara_automation_cancel_token();
         if (!isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2) || !isfinite(duration)) {
             lara_automation_set_diag(@"swipe", @"parameters are not finite");
             return NO;
@@ -890,6 +939,10 @@ BOOL lara_automation_swipe(double x1, double y1, double x2, double y2, double du
         @synchronized(gGestureLock) {
             double ax = normalized[0].x, ay = normalized[0].y;
             double bx = normalized[1].x, by = normalized[1].y;
+            if (lara_automation_cancelled(token)) {
+                lara_automation_set_diag(@"swipe", @"swipe cancelled");
+                return NO;
+            }
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseDown, ax, ay, 0)) {
                 lara_automation_set_diag(@"swipe", @"failed to construct or dispatch touch down");
                 return NO;
@@ -898,11 +951,15 @@ BOOL lara_automation_swipe(double x1, double y1, double x2, double y2, double du
             uint64_t delayUs = (uint64_t)llround((duration * 1000000.0) / (double)(steps + 1));
             double lastX = ax, lastY = ay;
             BOOL failed = NO;
+            BOOL cancelled = NO;
             for (int i = 1; i <= steps; i++) {
                 double t = (double)i / (double)(steps + 1);
                 double nx = ax + (bx - ax) * t;
                 double ny = ay + (by - ay) * t;
-                lara_automation_sleep_us(delayUs);
+                if (!lara_automation_sleep_us_interruptible(delayUs, token)) {
+                    cancelled = YES;
+                    break;
+                }
                 if (!lara_automation_touch_phase_locked(LaraTouchPhaseMove, nx, ny, 0)) {
                     failed = YES;
                     break;
@@ -910,12 +967,21 @@ BOOL lara_automation_swipe(double x1, double y1, double x2, double y2, double du
                 lastX = nx;
                 lastY = ny;
             }
-            if (failed) {
-                (void)lara_automation_touch_phase_locked(LaraTouchPhaseUp, lastX, lastY, 0);
-                lara_automation_set_diag(@"swipe", @"failed to construct or dispatch touch move");
+            if (failed || cancelled) {
+                if (!lara_automation_touch_phase_locked(LaraTouchPhaseUp, lastX, lastY, 0)) {
+                    (void)lara_automation_touch_phase_locked(LaraTouchPhaseUp, lastX, lastY, 0);
+                }
+                lara_automation_set_diag(@"swipe", cancelled ? @"swipe cancelled"
+                                                              : @"failed to construct or dispatch touch move");
                 return NO;
             }
-            lara_automation_sleep_us(delayUs);
+            if (!lara_automation_sleep_us_interruptible(delayUs, token)) {
+                if (!lara_automation_touch_phase_locked(LaraTouchPhaseUp, lastX, lastY, 0)) {
+                    (void)lara_automation_touch_phase_locked(LaraTouchPhaseUp, lastX, lastY, 0);
+                }
+                lara_automation_set_diag(@"swipe", @"swipe cancelled");
+                return NO;
+            }
             if (!lara_automation_touch_phase_locked(LaraTouchPhaseUp, bx, by, 0)) {
                 (void)lara_automation_touch_phase_locked(LaraTouchPhaseUp, bx, by, 0);
                 lara_automation_set_diag(@"swipe", @"failed to construct or dispatch touch up");
@@ -930,19 +996,28 @@ BOOL lara_automation_swipe(double x1, double y1, double x2, double y2, double du
 BOOL lara_automation_press_home(void) {
     @autoreleasepool {
         lara_automation_init_once();
+        uint64_t token = lara_automation_cancel_token();
         if (!lara_automation_prepare_hid(NO, YES)) {
             lara_automation_set_diag(@"pressHome", @"HID keyboard preconditions unavailable (entitlement, symbols, or client)");
             return NO;
         }
         @synchronized(gGestureLock) {
+            if (lara_automation_cancelled(token)) {
+                lara_automation_set_diag(@"pressHome", @"pressHome cancelled");
+                return NO;
+            }
             if (!lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, LARA_HID_CONSUMER_HOME, YES)) {
                 lara_automation_set_diag(@"pressHome", @"failed to construct or dispatch Home key down");
                 return NO;
             }
-            lara_automation_sleep_us(30000);
+            BOOL cancelled = !lara_automation_sleep_us_interruptible(30000, token);
             if (!lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, LARA_HID_CONSUMER_HOME, NO)) {
                 (void)lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, LARA_HID_CONSUMER_HOME, NO);
                 lara_automation_set_diag(@"pressHome", @"failed to construct or dispatch Home key up");
+                return NO;
+            }
+            if (cancelled) {
+                lara_automation_set_diag(@"pressHome", @"pressHome cancelled");
                 return NO;
             }
             lara_automation_set_diag(@"pressHome", nil);
@@ -966,19 +1041,29 @@ BOOL lara_automation_press_button(const char * _Nullable name, double holdSecond
     if (holdSeconds > 5.0) { holdSeconds = 5.0; }
     @autoreleasepool {
         lara_automation_init_once();
+        uint64_t token = lara_automation_cancel_token();
         if (!lara_automation_prepare_hid(NO, YES)) {
             lara_automation_set_diag(@"pressButton", @"HID keyboard preconditions unavailable (entitlement, symbols, or client)");
             return NO;
         }
         @synchronized(gGestureLock) {
+            if (lara_automation_cancelled(token)) {
+                lara_automation_set_diag(@"pressButton", @"button press cancelled");
+                return NO;
+            }
             if (!lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, usage, YES)) {
                 lara_automation_set_diag(@"pressButton", @"failed to construct or dispatch button down");
                 return NO;
             }
-            lara_automation_sleep_us((uint64_t)(holdSeconds * 1000000.0));
+            BOOL cancelled = !lara_automation_sleep_us_interruptible(
+                (uint64_t)(holdSeconds * 1000000.0), token);
             if (!lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, usage, NO)) {
                 (void)lara_automation_key_locked(LARA_HID_PAGE_CONSUMER, usage, NO);
                 lara_automation_set_diag(@"pressButton", @"failed to construct or dispatch button up");
+                return NO;
+            }
+            if (cancelled) {
+                lara_automation_set_diag(@"pressButton", @"button press cancelled");
                 return NO;
             }
             lara_automation_set_diag(@"pressButton", nil);
@@ -993,21 +1078,32 @@ BOOL lara_automation_press_key(uint32_t page, uint32_t usage,
     if (page == 0 || page > 0xFF) { return NO; }
     if (usage == 0 || usage > 0xFFFF) { return NO; }
     if (modifierCount > 8) { return NO; }
+    if (modifierCount > 0 && !modifiers) { return NO; }
     if (!isfinite(holdSeconds) || holdSeconds <= 0.0) { holdSeconds = 0.05; }
     if (holdSeconds < 0.01) { holdSeconds = 0.01; }
     if (holdSeconds > 5.0) { holdSeconds = 5.0; }
     @autoreleasepool {
         lara_automation_init_once();
+        uint64_t token = lara_automation_cancel_token();
         if (!lara_automation_prepare_hid(NO, YES)) {
             lara_automation_set_diag(@"pressKey", @"HID keyboard preconditions unavailable (entitlement, symbols, or client)");
             return NO;
         }
         @synchronized(gGestureLock) {
+            if (lara_automation_cancelled(token)) {
+                lara_automation_set_diag(@"pressKey", @"key press cancelled");
+                return NO;
+            }
             uint32_t downMods[8];
             uint32_t downCount = 0;
             BOOL keyDown = NO;
             BOOL failure = NO;
+            BOOL cancelled = NO;
             for (uint32_t i = 0; i < modifierCount; i++) {
+                if (lara_automation_cancelled(token)) {
+                    cancelled = YES;
+                    break;
+                }
                 uint32_t mod = modifiers[i];
                 if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, mod, YES)) {
                     failure = YES;
@@ -1015,19 +1111,28 @@ BOOL lara_automation_press_key(uint32_t page, uint32_t usage,
                 }
                 downMods[downCount++] = mod;
             }
-            if (!failure) {
+            if (!failure && !cancelled) {
                 if (!lara_automation_key_locked(page, usage, YES)) {
                     failure = YES;
                 } else {
                     keyDown = YES;
-                    lara_automation_sleep_us((uint64_t)(holdSeconds * 1000000.0));
+                    cancelled = !lara_automation_sleep_us_interruptible(
+                        (uint64_t)(holdSeconds * 1000000.0), token);
                     if (!lara_automation_key_locked(page, usage, NO)) {
-                        (void)lara_automation_key_locked(page, usage, NO);
+                        if (!lara_automation_key_locked(page, usage, NO)) {
+                            failure = YES;
+                        }
                     }
                     keyDown = NO;
                 }
             }
-            if (keyDown) { (void)lara_automation_key_locked(page, usage, NO); }
+            if (keyDown) {
+                if (!lara_automation_key_locked(page, usage, NO)) {
+                    if (!lara_automation_key_locked(page, usage, NO)) {
+                        failure = YES;
+                    }
+                }
+            }
             for (uint32_t i = downCount; i > 0; i--) {
                 uint32_t mod = downMods[i - 1];
                 if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, mod, NO)) {
@@ -1036,6 +1141,10 @@ BOOL lara_automation_press_key(uint32_t page, uint32_t usage,
             }
             if (failure) {
                 lara_automation_set_diag(@"pressKey", @"failed to construct or dispatch key event");
+                return NO;
+            }
+            if (cancelled) {
+                lara_automation_set_diag(@"pressKey", @"key press cancelled");
                 return NO;
             }
             lara_automation_set_diag(@"pressKey", nil);
@@ -1196,9 +1305,17 @@ static LaraClipboardReadResultObj *lara_clipboard_read_locked(void) {
     return result;
 }
 
-static BOOL lara_automation_send_paste_text_locked(NSString *text) {
+static BOOL lara_automation_send_paste_text_locked(NSString *text, uint64_t token) {
+    if (lara_automation_cancelled(token)) {
+        lara_automation_set_diag(@"typeText", @"typeText cancelled");
+        return NO;
+    }
     if (!lara_automation_prepare_hid(NO, YES)) {
         lara_automation_set_diag(@"typeText", @"HID keyboard preconditions unavailable (entitlement, symbols, or client)");
+        return NO;
+    }
+    if (lara_automation_cancelled(token)) {
+        lara_automation_set_diag(@"typeText", @"typeText cancelled");
         return NO;
     }
 
@@ -1228,7 +1345,9 @@ static BOOL lara_automation_send_paste_text_locked(NSString *text) {
                     }
                 });
             }
-            (void)rollbackError;
+            if (rollbackError) {
+                @synchronized(gDiagnosticsLock) { gLastTextClipboardRestored = NO; }
+            }
         }
         lara_automation_set_diag(@"typeText", writeResult.errorMessage ?: @"pasteboard write verification failed");
         return NO;
@@ -1238,40 +1357,59 @@ static BOOL lara_automation_send_paste_text_locked(NSString *text) {
 
     BOOL keyOK = NO;
     NSString *keyFailure = nil;
-    @synchronized(gGestureLock) {
-        __block NSString *verifyError = nil;
-        if ([NSThread isMainThread]) {
-            verifyError = lara_clipboard_verify_matches_on_main(text, expectedChangeCount);
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                @autoreleasepool {
-                    verifyError = lara_clipboard_verify_matches_on_main(text, expectedChangeCount);
-                }
-            });
-        }
-        if (verifyError) {
-            keyFailure = [NSString stringWithFormat:@"pasteboard verification before paste failed: %@", verifyError];
-        } else {
+    // Verify the pasteboard on the main thread BEFORE taking gGestureLock:
+    // main-thread gesture entry points acquire gGestureLock, so holding it
+    // across dispatch_sync(main) would deadlock.
+    __block NSString *verifyError = nil;
+    if (lara_automation_cancelled(token)) {
+        keyFailure = @"typeText cancelled";
+    } else if ([NSThread isMainThread]) {
+        verifyError = lara_clipboard_verify_matches_on_main(text, expectedChangeCount);
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                verifyError = lara_clipboard_verify_matches_on_main(text, expectedChangeCount);
+            }
+        });
+    }
+    if (!keyFailure && verifyError) {
+        keyFailure = [NSString stringWithFormat:@"pasteboard verification before paste failed: %@", verifyError];
+    }
+    if (!keyFailure) {
+        @synchronized(gGestureLock) {
             BOOL cmdDown = NO, vDown = NO;
             do {
+                if (lara_automation_cancelled(token)) {
+                    keyFailure = @"typeText cancelled";
+                    break;
+                }
                 if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, YES)) {
                     keyFailure = @"failed to construct or dispatch Cmd key down";
                     break;
                 }
                 cmdDown = YES;
-                lara_automation_sleep_us(30000);
+                if (!lara_automation_sleep_us_interruptible(30000, token)) {
+                    keyFailure = @"typeText cancelled";
+                    break;
+                }
                 if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, YES)) {
                     keyFailure = @"failed to construct or dispatch V key down";
                     break;
                 }
                 vDown = YES;
-                lara_automation_sleep_us(30000);
+                if (!lara_automation_sleep_us_interruptible(30000, token)) {
+                    keyFailure = @"typeText cancelled";
+                    break;
+                }
                 if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, NO)) {
                     keyFailure = @"failed to construct or dispatch V key up";
                     break;
                 }
                 vDown = NO;
-                lara_automation_sleep_us(30000);
+                if (!lara_automation_sleep_us_interruptible(30000, token)) {
+                    keyFailure = @"typeText cancelled";
+                    break;
+                }
                 if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, NO)) {
                     keyFailure = @"failed to construct or dispatch Cmd key up";
                     break;
@@ -1279,16 +1417,27 @@ static BOOL lara_automation_send_paste_text_locked(NSString *text) {
                 cmdDown = NO;
                 keyOK = YES;
             } while (0);
-            if (vDown) { (void)lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, NO); }
-            if (cmdDown) { (void)lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, NO); }
+            if (vDown) {
+                if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, NO)) {
+                    (void)lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_V, NO);
+                }
+            }
+            if (cmdDown) {
+                if (!lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, NO)) {
+                    (void)lara_automation_key_locked(LARA_HID_PAGE_KEYBOARD, LARA_HID_KEY_CMD, NO);
+                }
+            }
         }
     }
 
     // Give the foreground app a short window to service the paste before
     // restoring the previous clipboard items (prevents the injected text from
     // staying pasteable). The restore only touches the clipboard if its
-    // changeCount still matches our verified write.
-    lara_automation_sleep_us(keyOK ? 150000 : 0);
+    // changeCount still matches our verified write. Cancellation cuts the wait
+    // short but still restores the clipboard.
+    if (keyOK) {
+        (void)lara_automation_sleep_us_interruptible(150000, token);
+    }
     __block NSString *restoreError = nil;
     if ([NSThread isMainThread]) {
         restoreError = lara_clipboard_restore_on_main(savedItems, expectedChangeCount);
@@ -1300,6 +1449,9 @@ static BOOL lara_automation_send_paste_text_locked(NSString *text) {
         });
     }
 
+    @synchronized(gDiagnosticsLock) {
+        gLastTextClipboardRestored = (restoreError == nil) ? YES : NO;
+    }
     if (!keyOK) {
         lara_automation_set_diag(@"typeText", keyFailure ?: @"HID keyboard dispatch failed");
         return NO;
@@ -1313,9 +1465,20 @@ static BOOL lara_automation_send_paste_text_locked(NSString *text) {
     return YES;
 }
 
+BOOL lara_automation_last_text_clipboard_restored(void) {
+    lara_automation_init_once();
+    @synchronized(gDiagnosticsLock) {
+        return gLastTextClipboardRestored;
+    }
+}
+
 BOOL lara_automation_type_text(const char * _Nullable text) {
+    lara_automation_init_once();
+    @synchronized(gDiagnosticsLock) {
+        // No clipboard mutation has happened yet for this attempt.
+        gLastTextClipboardRestored = YES;
+    }
     if (!text) {
-        lara_automation_init_once();
         lara_automation_set_diag(@"typeText", @"text is NULL");
         return NO;
     }
@@ -1330,11 +1493,12 @@ BOOL lara_automation_type_text(const char * _Nullable text) {
             lara_automation_set_diag(@"typeText", @"text must not be empty");
             return NO;
         }
+        uint64_t token = lara_automation_cancel_token();
         if (!lara_clipboard_lock()) {
             lara_automation_set_diag(@"typeText", @"clipboard is busy (main-thread call while another clipboard operation is in progress)");
             return NO;
         }
-        BOOL ok = lara_automation_send_paste_text_locked(string);
+        BOOL ok = lara_automation_send_paste_text_locked(string, token);
         lara_clipboard_unlock();
         return ok;
     }

@@ -24,6 +24,9 @@
 // Namespace the home-port remote helpers to avoid duplicate symbols with the
 // status-port CYRemoteCompat layer (both implement the same r_* API).
 #define r_alloc_str ch_r_alloc_str
+#define r_begin_side_dispatch ch_r_begin_side_dispatch
+#define r_end_side_dispatch ch_r_end_side_dispatch
+#define r_side_dispatch_active ch_r_side_dispatch_active
 #define r_array_items_of_class ch_r_array_items_of_class
 #define r_cfstr ch_r_cfstr
 #define r_class ch_r_class
@@ -83,6 +86,8 @@ void ch_remote_quiesce(bool on);
 void ch_remote_clear_quiesced(void);
 bool ch_remote_is_quiesced(void);
 void ch_remote_set_debug_calls(int on);
+void ch_remote_lock_rc(void);
+void ch_remote_unlock_rc(void);
 #endif
 
 // Log sink: prints to stdout and forwards to a Swift-installed callback so the
@@ -92,6 +97,12 @@ void ch_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 uint64_t r_alloc_str(const char *s);
 void     r_free(uint64_t ptr);
+// Thread-local opt-in: route r_msg*_main through a private background
+// NSOperationQueue worker instead of SpringBoard's main thread (for blocking
+// accessibility queries). Always pair begin/end.
+void     r_begin_side_dispatch(void);
+void     r_end_side_dispatch(void);
+bool     r_side_dispatch_active(void);
 uint64_t r_sel(const char *name);
 uint64_t r_class(const char *name);
 uint64_t r_msg(uint64_t obj, uint64_t sel,

@@ -67,6 +67,12 @@ BOOL lara_automation_press_key(uint32_t page, uint32_t usage,
                                const uint32_t * _Nullable modifiers,
                                uint32_t modifierCount, double holdSeconds);
 
+/// Signal in-flight direct HID gestures/typing to stop promptly (background
+/// teardown, lifecycle reset, session invalidation). Cancelled operations release
+/// any held touches/keys, restore the previous pasteboard where they wrote it,
+/// and return NO instead of holding a down event across teardown.
+void lara_automation_cancel_active_gestures(void);
+
 /// Paste text via a verified general-pasteboard write followed by HID Cmd+V.
 /// Rejects NULL/invalid/empty text, verifies the write via changeCount and
 /// read-back before dispatching Cmd+V, and restores the previous clipboard
@@ -76,6 +82,9 @@ BOOL lara_automation_press_key(uint32_t page, uint32_t usage,
 /// preconditions were met, the pasteboard write verified, and key dispatch was
 /// called (dispatch acceptance itself is unverified, see the caveat above).
 BOOL lara_automation_type_text(const char * _Nullable text);
+/// Whether the previous lara_automation_type_text() call restored the prior
+/// clipboard successfully (false when the restore failed or was skipped).
+BOOL lara_automation_last_text_clipboard_restored(void);
 
 /// Set the general pasteboard to UTF-8 text and verify the write via
 /// changeCount/read-back. Returns NO on invalid UTF-8 or verification failure.
